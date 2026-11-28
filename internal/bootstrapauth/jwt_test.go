@@ -209,6 +209,40 @@ func TestNewJWTValidatorRejectsBadConfig(t *testing.T) {
 		AllowedSubjects: []string{"system:serviceaccount:ns:worker", ""},
 	})
 	require.Error(t, err)
+
+	// Malformed JWKS URLs (non-HTTP schemes, userinfo, or fragments) are rejected up front
+	for _, badURL := range []string{"file:///etc/passwd", "https://user:pass@issuer.example/jwks", "https://issuer.example/jwks#frag"} {
+		_, err = NewJWTValidator(context.Background(), JWTConfig{
+			Issuer:   "i",
+			Audience: "a",
+			JWKSURL:  badURL,
+		})
+		require.Error(t, err, "expected JWKS URL %q to be rejected", badURL)
+	}
+
+	// Cross-origin JWKS redirects are refused by CheckRedirect
+	var targetHit bool
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHit = true
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	t.Cleanup(targetSrv.Close)
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL, http.StatusFound)
+	}))
+	t.Cleanup(redirectSrv.Close)
+
+	parsedOrigin, err := validateJWKSURL(redirectSrv.URL)
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, redirectSrv.URL, nil)
+	require.NoError(t, err)
+	rsp, err := newJWKSHTTPClient(parsedOrigin).Do(req)
+	if rsp != nil && rsp.Body != nil {
+		_ = rsp.Body.Close()
+	}
+	require.ErrorContains(t, err, "refusing cross-origin JWKS redirect")
+	assert.False(t, targetHit)
 }
 
 func TestJWTValidatorAllowedSubjects(t *testing.T) {

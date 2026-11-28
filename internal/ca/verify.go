@@ -59,10 +59,15 @@ func idFromCert(cert *x509.Certificate, prefix string, kind string) (string, err
 		return "", fmt.Errorf("peer SPIFFE identity %q is not a %s identity", id.String(), kind)
 	}
 
-	return strings.TrimPrefix(id.Path, prefix), nil
+	rawID := strings.TrimPrefix(id.Path, prefix)
+	if rawID == "" || strings.ContainsRune(rawID, '/') {
+		return "", fmt.Errorf("peer SPIFFE identity %q has an invalid %s ID segment", id.String(), kind)
+	}
+
+	return rawID, nil
 }
 
-// SPIFFEIDFromCert extracts the single spiffe:// URI SAN from a certificate
+// SPIFFEIDFromCert extracts and validates the single spiffe:// URI SAN from a certificate
 func SPIFFEIDFromCert(cert *x509.Certificate) (found *url.URL, err error) {
 	for _, u := range cert.URIs {
 		if u.Scheme != "spiffe" {
@@ -76,6 +81,11 @@ func SPIFFEIDFromCert(cert *x509.Certificate) (found *url.URL, err error) {
 
 	if found == nil {
 		return nil, errors.New("certificate has no SPIFFE URI")
+	}
+
+	err = validateSPIFFEURI(found)
+	if err != nil {
+		return nil, err
 	}
 
 	return found, nil

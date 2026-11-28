@@ -56,12 +56,13 @@ func PeerClientTLSConfig(holder *certholder.Holder) *tls.Config {
 
 // PeerServerTLSConfig builds the server TLS config for the host's peer server
 // It serves the host's workload certificate and requires every connecting peer to present a host certificate signed by a current trust anchor
+// Session tickets are disabled so resumed TLS 1.3 connections cannot skip VerifyPeerCertificate after a CA root rotation
 func PeerServerTLSConfig(holder *certholder.Holder) *tls.Config {
 	return &tls.Config{
-		MinVersion:     minTLSVersion,
-		GetCertificate: holder.GetCertificate,
-		ClientAuth:     tls.RequireAnyClientCert,
-		// #nosec G123 -- see RuntimeClientTLSConfig
-		VerifyPeerCertificate: ca.VerifyPeerSPIFFE(holder.Roots, ca.HostPrefix, nil),
+		MinVersion:             minTLSVersion,
+		GetCertificate:         holder.GetCertificate,
+		ClientAuth:             tls.RequireAnyClientCert,
+		SessionTicketsDisabled: true,
+		VerifyPeerCertificate:  ca.VerifyPeerSPIFFE(holder.Roots, ca.HostPrefix, nil),
 	}
 }

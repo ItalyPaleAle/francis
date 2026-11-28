@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jwx-go/jwkfetch/v4"
@@ -25,6 +28,13 @@ const jwksInitialFetchTimeout = 10 * time.Second
 
 // jwksShutdownTimeout bounds how long we wait for the background JWKS refresh workers to drain once the validator's context is done
 const jwksShutdownTimeout = 10 * time.Second
+
+// jwksHTTPTimeout and maxJWKSBodyBytes control individual JWKS HTTP fetches and response body sizes
+const (
+	jwksHTTPTimeout  = 15 * time.Second
+	maxJWKSBodyBytes = 1 << 20 // 1MB
+	maxJWKSRedirects = 3
+)
 
 // jwtChannelBindDomain domain-separates the Ed25519 proof-of-possession signature that binds a JWT bootstrap registration to its TLS session
 var jwtChannelBindDomain = []byte("francis-bootstrap-jwt-v1")
@@ -249,8 +259,23 @@ func checkSigningAlgorithm(raw []byte) error {
 
 // newCachedJWKS returns a key set backed by a remote JWKS endpoint that is refreshed in the background
 // The returned set always reflects the latest successful fetch, so the validator can hold on to it for its whole lifetime
-func newCachedJWKS(ctx context.Context, url string) (jwk.Set, error) {
-	cache, err := jwkfetch.NewCache(ctx, httprc.NewClient())
+func newCachedJWKS(ctx context.Context, rawURL string) (jwk.Set, error) {
+	parsedURL, err := validateJWKSURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+
+	httpClient := newJWKSHTTPClient(parsedURL)
+	whitelist := jwkfetch.NewMapWhitelist().Add(rawURL)
+	rcClient := httprc.NewClient(
+		httprc.WithHTTPClient(httpClient),
+		httprc.WithWhitelist(whitelist),
+	)
+
+	cache, err := jwkfetch.NewCache(ctx, rcClient,
+		jwkfetch.WithHTTPClient(httpClient),
+		jwkfetch.WithMaxBodySize(maxJWKSBodyBytes),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start the JWKS cache: %w", err)
 	}
@@ -259,16 +284,16 @@ func newCachedJWKS(ctx context.Context, url string) (jwk.Set, error) {
 	// The wait is bounded and a first fetch that does not land is not fatal, because an endpoint that is briefly unreachable must not stop the runtime from starting
 	registerCtx, cancel := context.WithTimeout(ctx, jwksInitialFetchTimeout)
 	defer cancel()
-	err = cache.Register(registerCtx, url)
+	err = cache.Register(registerCtx, rawURL)
 	if err != nil && !errors.Is(err, httprc.ErrNotReady()) {
 		shutdownJWKS(ctx, cache)
-		return nil, fmt.Errorf("failed to register JWKS endpoint %q: %w", url, err)
+		return nil, fmt.Errorf("failed to register JWKS endpoint %q: %w", rawURL, err)
 	}
 
-	set, err := cache.CachedSet(url)
+	set, err := cache.CachedSet(rawURL)
 	if err != nil {
 		shutdownJWKS(ctx, cache)
-		return nil, fmt.Errorf("failed to read the cached JWKS for %q: %w", url, err)
+		return nil, fmt.Errorf("failed to read the cached JWKS for %q: %w", rawURL, err)
 	}
 
 	// The cache owns background workers that must be released explicitly, and the caller's context is what bounds their lifetime
@@ -278,6 +303,47 @@ func newCachedJWKS(ctx context.Context, url string) (jwk.Set, error) {
 	}()
 
 	return set, nil
+}
+
+func validateJWKSURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid JWKS URL: %w", err)
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return nil, fmt.Errorf("invalid JWKS URL scheme %q: must be http or https", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, errors.New("invalid JWKS URL: missing host")
+	}
+	if u.User != nil || u.Fragment != "" {
+		return nil, errors.New("invalid JWKS URL: userinfo and fragments are not allowed")
+	}
+	return u, nil
+}
+
+func newJWKSHTTPClient(allowedOrigin *url.URL) *http.Client {
+	var transport http.RoundTripper
+	baseTransport, ok := http.DefaultTransport.(*http.Transport)
+	if ok {
+		transport = baseTransport.Clone()
+	}
+
+	return &http.Client{
+		Timeout:   jwksHTTPTimeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxJWKSRedirects {
+				return errors.New("JWKS fetch exceeded maximum redirects")
+			}
+
+			if req.URL.Scheme != allowedOrigin.Scheme || !strings.EqualFold(req.URL.Host, allowedOrigin.Host) {
+				return fmt.Errorf("refusing cross-origin JWKS redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+			}
+
+			return nil
+		},
+	}
 }
 
 // shutdownJWKS releases the background workers owned by a JWKS cache

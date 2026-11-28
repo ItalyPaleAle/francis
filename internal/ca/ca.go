@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -126,8 +127,9 @@ func (c *CA) CertPEM() []byte {
 // IssueWorkloadCert signs a short-lived leaf certificate for the given SPIFFE URI and public key
 // The leaf carries both server and client auth so a host can act as a peer server and a peer client with one certificate
 func (c *CA) IssueWorkloadCert(spiffeURI *url.URL, pub ed25519.PublicKey, ttl time.Duration) ([]byte, error) {
-	if spiffeURI == nil {
-		return nil, errors.New("SPIFFE URI is required")
+	err := validateSPIFFEURI(spiffeURI)
+	if err != nil {
+		return nil, err
 	}
 	if len(pub) != ed25519.PublicKeySize {
 		return nil, errors.New("invalid Ed25519 public key")
@@ -173,6 +175,40 @@ func RuntimeURI(runtimeID string) *url.URL {
 // HostURI returns the SPIFFE identity for a host
 func HostURI(hostID string) *url.URL {
 	return &url.URL{Scheme: "spiffe", Host: TrustDomain, Path: "/host/" + hostID}
+}
+
+// validateSPIFFEURI enforces that a SPIFFE identity belongs to TrustDomain with no userinfo, query, fragment, or multi-segment ID
+func validateSPIFFEURI(u *url.URL) error {
+	if u == nil {
+		return errors.New("SPIFFE URI is required")
+	}
+
+	if u.Scheme != "spiffe" {
+		return fmt.Errorf("invalid SPIFFE URI %q: scheme must be spiffe", u.String())
+	}
+	if u.Host != TrustDomain {
+		return fmt.Errorf("invalid SPIFFE URI %q: trust domain must be %q", u.String(), TrustDomain)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("invalid SPIFFE URI %q: userinfo, query, and fragment are not allowed", u.String())
+	}
+
+	switch {
+	case strings.HasPrefix(u.Path, HostPrefix):
+		id := strings.TrimPrefix(u.Path, HostPrefix)
+		if id == "" || strings.ContainsRune(id, '/') {
+			return fmt.Errorf("invalid SPIFFE host URI %q: host ID must be a single non-empty path segment", u.String())
+		}
+	case strings.HasPrefix(u.Path, RuntimePrefix):
+		id := strings.TrimPrefix(u.Path, RuntimePrefix)
+		if id == "" || strings.ContainsRune(id, '/') {
+			return fmt.Errorf("invalid SPIFFE runtime URI %q: runtime ID must be a single non-empty path segment", u.String())
+		}
+	default:
+		return fmt.Errorf("invalid SPIFFE URI %q: unknown namespace", u.String())
+	}
+
+	return nil
 }
 
 // serialFromKey derives a stable, positive serial number from a public key so the CA certificate stays deterministic
