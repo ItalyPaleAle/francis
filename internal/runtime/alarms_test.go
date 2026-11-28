@@ -1112,3 +1112,45 @@ func TestRunLeaseRenewalOnlyRenewsOwnedLeases(t *testing.T) {
 	err = <-done
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestHaltingActorReleasesJobLeaseWithoutDeadLettering(t *testing.T) {
+	rt, prov := newTestRuntime(t)
+	c := connectTestHost(t, rt, prov, "10.0.0.95:1", protocol.ActorHostType{
+		ActorType:   "T",
+		MaxAttempts: 0,
+	})
+	rt.ensureAlarmProcessor()
+	t.Cleanup(func() {
+		rt.alarmProcessor.Close()
+		rt.alarmWg.Wait()
+	})
+
+	aref := ref.NewAlarmRef("T", "a1", "retry-job")
+	jobID, _, _, err := prov.DispatchJob(t.Context(), aref, components.SetAlarmReq{
+		AlarmProperties: ref.AlarmProperties{DueTime: time.Now().Add(-time.Second)},
+		Kind:            components.AlarmKindJob,
+		JobMethod:       "run",
+	})
+	require.NoError(t, err)
+	leases, err := prov.FetchAndLeaseUpcomingAlarms(t.Context(), components.FetchAndLeaseUpcomingAlarmsReq{
+		Hosts: []string{c.hostID},
+	})
+	require.NoError(t, err)
+	require.Len(t, leases, 1)
+
+	dispatched := make(chan struct{}, 1)
+	rt.sendToHost = func(_ context.Context, _ *hostConn, env *protocol.Envelope) (*protocol.Envelope, error) {
+		dispatched <- struct{}{}
+		return env.ErrorReply(protocol.NewError(protocol.ErrCodeActorHalted, "actor is halted")), nil
+	}
+
+	err = rt.enqueueAlarms(leases[0])
+	require.NoError(t, err)
+	<-dispatched
+
+	// Even with MaxAttempts == 0, ErrCodeActorHalted must release the lease rather than dead-lettering the job
+	require.Eventually(t, func() bool {
+		info, gErr := prov.GetJob(t.Context(), jobID)
+		return gErr == nil && info.Status == components.JobStatusPending
+	}, 2*time.Second, 10*time.Millisecond)
+}

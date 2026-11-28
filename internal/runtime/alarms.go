@@ -244,6 +244,8 @@ const (
 	executeAlarmStatusAbandoned
 	// executeAlarmStatusReleased means the owning host declined a job occurrence (its capacity group was full, or the handler returned ErrJobRejected) and it must be handed back for another host to run
 	executeAlarmStatusReleased
+	// executeAlarmStatusStalePlacement means the target actor was halting, draining, or no longer hosted on the target when the dispatch arrived, so the lease is released without spending an attempt or forcing RemoveActor
+	executeAlarmStatusStalePlacement
 )
 
 // executeAlarm is the alarm processor callback invoked when an alarm is due
@@ -403,9 +405,9 @@ func (rt *Runtime) executeActiveAlarm(lease *ref.AlarmLease) {
 		}
 
 		log.Error("Fatal error executing alarm - alarm will be removed", slog.Any("error", err))
-		delErr := rt.provider.DeleteLeasedAlarm(ctx, lease)
-		if delErr != nil && !errors.Is(delErr, components.ErrNoAlarm) {
-			log.Error("Error deleting leased alarm after fatal error", slog.Any("error", delErr))
+		err = rt.provider.DeleteLeasedAlarm(ctx, lease)
+		if err != nil && !errors.Is(err, components.ErrNoAlarm) {
+			log.Error("Error deleting leased alarm after fatal error", slog.Any("error", err))
 		}
 		return
 
@@ -423,9 +425,9 @@ func (rt *Runtime) executeActiveAlarm(lease *ref.AlarmLease) {
 		draining := rt.alarmsDraining
 		rt.activeAlarmsLock.RUnlock()
 		if !draining {
-			enqErr := rt.alarmProcessor.Enqueue(lease)
-			if enqErr != nil {
-				log.Error("Error re-enqueueing alarm", slog.Any("error", enqErr))
+			err = rt.alarmProcessor.Enqueue(lease)
+			if err != nil {
+				log.Error("Error re-enqueueing alarm", slog.Any("error", err))
 			} else {
 				isRetrying = true
 			}
@@ -439,12 +441,24 @@ func (rt *Runtime) executeActiveAlarm(lease *ref.AlarmLease) {
 		rt.releaseForReroute(ctx, lease, jobInfo.hostID, log)
 		return
 
+	case executeAlarmStatusStalePlacement:
+		// The actor was halting or no longer hosted on the target before the handler could run
+		// Drop the cached placement and release the lease so the next poll re-resolves without spending an attempt
+		log.Debug("Alarm lease released after stale placement or halting actor", slog.Any("error", err))
+		rt.deletePlacement(lease.ActorRef().String())
+		relCtx, relCancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
+		err = rt.provider.ReleaseAlarmLease(relCtx, lease)
+		relCancel()
+		if err != nil && !errors.Is(err, components.ErrNoAlarm) {
+			log.Warn("Failed to release alarm lease after stale placement", slog.Any("error", err))
+		}
+		return
+
 	case executeAlarmStatusCompleted:
 		rt.metrics.alarmsExecuted.Add(ctx, 1)
-		var compErr error
-		reEnqueue, compErr = rt.completeAlarm(ctx, lease, jobInfo, log)
-		if compErr != nil {
-			log.Error("Error completing alarm", slog.Any("error", compErr))
+		reEnqueue, err = rt.completeAlarm(ctx, lease, jobInfo, log)
+		if err != nil {
+			log.Error("Error completing alarm", slog.Any("error", err))
 		}
 		return
 
@@ -574,6 +588,16 @@ func (rt *Runtime) classifyAlarmError(conn *hostConn, actorType string, lease *r
 	case protocol.ErrCodeCapacityExhausted, protocol.ErrCodeJobRejected:
 		// The host declined the occurrence: re-route it to another host rather than retrying here or dead-lettering
 		return executeAlarmStatusReleased
+	case protocol.ErrCodeActorHalted,
+		protocol.ErrCodeActorNotActive,
+		protocol.ErrCodeActorNotHosted,
+		protocol.ErrCodeHostDraining,
+		protocol.ErrCodeHostMismatch,
+		protocol.ErrCodeSessionSuperseded,
+		protocol.ErrCodeRetryLater,
+		protocol.ErrCodeOverloaded:
+		// Placement shifted or the actor was mid-deactivation before the handler ran, matching host/local's lease release without spending an attempt
+		return executeAlarmStatusStalePlacement
 	case protocol.ErrCodeActorTypeUnsupported, protocol.ErrCodeInvokeModeUnsupported, protocol.ErrCodeJobPermanentFailure:
 		// These errors can never succeed on retry
 		// For jobs, a permanent-failure also skips the remaining retries
