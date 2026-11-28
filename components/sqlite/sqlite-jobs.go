@@ -73,7 +73,7 @@ func (s *SQLiteProvider) insertJob(ctx context.Context, q querier, aRef ref.Alar
 			alarm_lease_id, alarm_lease_expiration_time)
 		VALUES
 			(?, ?, ?, ?, ?, ?, ?, ?, ?, 'job', ?, NULL, NULL)
-		ON CONFLICT (actor_type, actor_id, alarm_name) DO NOTHING`,
+		ON CONFLICT (alarm_kind, actor_type, actor_id, alarm_name) DO NOTHING`,
 		alarmID, aRef.ActorType, aRef.ActorID, aRef.Name,
 		req.DueTime.UnixMilli(), interval, cron, ttl, req.Data, req.JobMethod,
 	)
@@ -90,7 +90,7 @@ func (s *SQLiteProvider) insertJob(ctx context.Context, q querier, aRef ref.Alar
 	// Read the durable row back so an idempotency conflict can reuse an eligible unleased occurrence
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	err = q.
-		QueryRowContext(ctx, `SELECT alarm_id, alarm_due_time, alarm_lease_id, alarm_lease_expiration_time FROM `+s.tablePrefix+`alarms WHERE actor_type = ? AND actor_id = ? AND alarm_name = ?`,
+		QueryRowContext(ctx, `SELECT alarm_id, alarm_due_time, alarm_lease_id, alarm_lease_expiration_time FROM `+s.tablePrefix+`alarms WHERE actor_type = ? AND actor_id = ? AND alarm_name = ? AND alarm_kind = 'job'`,
 			aRef.ActorType, aRef.ActorID, aRef.Name,
 		).
 		Scan(&stored.alarmID, &stored.dueTime, &stored.leaseID, &stored.leaseExpirationTime)

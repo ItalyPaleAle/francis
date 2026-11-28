@@ -17,7 +17,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/italypaleale/francis/actor"
+	"github.com/italypaleale/francis/internal/ca"
 	"github.com/italypaleale/francis/internal/tracing"
+	"github.com/italypaleale/francis/internal/types"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
 )
@@ -168,6 +170,13 @@ func (s *Server) serveSession(ctx context.Context, session *webtransport.Session
 	// The QUIC server admits a few more streams than this so the excess can be rejected in-band
 	inFlight := make(chan struct{}, s.cfg.MaxInFlightRequests)
 
+	// Extract the authenticated caller host identity from the mTLS peer certificate once per session
+	var callerHostID string
+	peerCerts := session.SessionState().ConnectionState.TLS.PeerCertificates
+	if len(peerCerts) > 0 {
+		callerHostID, _ = ca.HostIDFromCert(peerCerts[0])
+	}
+
 	// Each invocation arrives on its own stream and is handled concurrently
 	for {
 		stream, err := session.AcceptStream(sessCtx)
@@ -176,7 +185,7 @@ func (s *Server) serveSession(ctx context.Context, session *webtransport.Session
 		}
 
 		// The stream's context is canceled when the caller abandons the invocation or the session closes, so a handler never outlives its caller
-		go s.handleStream(stream.Context(), stream, inFlight)
+		go s.handleStream(types.WithCallerHostID(stream.Context(), callerHostID), stream, inFlight)
 	}
 }
 

@@ -6895,6 +6895,64 @@ func (s Suite) TestJobs(t *testing.T) {
 		err = s.p.DeleteJob(ctx, "JOB", "missing-actor", "11111111-1111-7111-8111-111111111111", components.DeleteJobReq{})
 		require.ErrorIs(t, err, components.ErrNoJob)
 	})
+
+	t.Run("plain alarms and job idempotency keys do not collide", func(t *testing.T) {
+		ctx := t.Context()
+		err := s.p.Seed(ctx, jobSeed())
+		require.NoError(t, err)
+
+		sharedRef := ref.NewAlarmRef("JOB", "ns-actor", "shared-name")
+		due := s.p.Now().Add(time.Minute)
+
+		// Store a plain alarm and a job with the exact same (actor_type, actor_id, name)
+		_, err = s.p.SetAlarm(ctx, sharedRef, components.SetAlarmReq{
+			AlarmProperties: ref.AlarmProperties{
+				DueTime: due,
+				Data:    []byte("alarm-payload"),
+			},
+		})
+		require.NoError(t, err)
+
+		jobID, created, _, err := s.p.DispatchJob(ctx, sharedRef, components.SetAlarmReq{
+			AlarmProperties: ref.AlarmProperties{
+				DueTime: due.Add(time.Minute),
+				Data:    []byte("job-payload"),
+			},
+			Kind:      components.AlarmKindJob,
+			JobMethod: "runJob",
+		})
+		require.NoError(t, err)
+		assert.True(t, created, "DispatchJob must not coalesce onto a plain alarm")
+
+		// Updating the plain alarm must leave the job untouched
+		_, err = s.p.SetAlarm(ctx, sharedRef, components.SetAlarmReq{
+			AlarmProperties: ref.AlarmProperties{
+				DueTime: due.Add(2 * time.Minute),
+				Data:    []byte("alarm-updated"),
+			},
+		})
+		require.NoError(t, err)
+
+		gotAlarm, err := s.p.GetAlarm(ctx, sharedRef)
+		require.NoError(t, err)
+		assert.Equal(t, components.AlarmKindAlarm, gotAlarm.Kind)
+		assert.Equal(t, []byte("alarm-updated"), gotAlarm.Data)
+
+		gotJob, err := s.p.GetJob(ctx, jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "runJob", gotJob.Method)
+
+		// Deleting the plain alarm removes only the plain alarm while preserving the live job
+		err = s.p.DeleteAlarm(ctx, sharedRef)
+		require.NoError(t, err)
+
+		_, err = s.p.GetAlarm(ctx, sharedRef)
+		require.ErrorIs(t, err, components.ErrNoAlarm)
+
+		gotJob, err = s.p.GetJob(ctx, jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "runJob", gotJob.Method)
+	})
 }
 
 func (s Suite) TestBackupRestore(t *testing.T) {

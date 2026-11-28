@@ -383,8 +383,35 @@ type inflightCall struct {
 	perr *protocol.Error
 }
 
+type inflightKey struct {
+	peerHostID string
+	requestID  string
+	actorType  string
+	actorID    string
+	method     string
+	readOnly   bool
+	activeOnly bool
+}
+
+func makeInflightKey(ctx context.Context, req protocol.InvokeActorRequest) inflightKey {
+	return inflightKey{
+		peerHostID: types.CallerHostID(ctx),
+		requestID:  req.RequestID,
+		actorType:  req.ActorType,
+		actorID:    req.ActorID,
+		method:     req.Method,
+		readOnly:   req.ReadOnly,
+		activeOnly: req.ActiveOnly,
+	}
+}
+
 // PeerInvokeObject executes an object invocation for an actor owned by this host, on behalf of a peer caller
 func (m *Manager) PeerInvokeObject(ctx context.Context, resolver PlacementResolver, req protocol.InvokeActorRequest) (protocol.InvokeActorResponse, *protocol.Error) {
+	err := ref.ValidateComponents(req.ActorType, req.ActorID)
+	if err != nil {
+		return protocol.InvokeActorResponse{}, protocol.NewError(protocol.ErrCodeBadRequest, err.Error())
+	}
+
 	// If the caller provided a request ID, coalesce any concurrent duplicate into the in-flight execution so the actor runs at most once even when the caller retried after losing the response
 	if req.RequestID != "" {
 		return m.peerInvokeObjectDedup(ctx, resolver, req)
@@ -393,7 +420,7 @@ func (m *Manager) PeerInvokeObject(ctx context.Context, resolver PlacementResolv
 	return m.peerInvokeObjectCore(ctx, resolver, req)
 }
 
-// peerInvokeObjectDedup coalesces concurrent PeerInvokeObject calls carrying the same RequestID while decoupling cancellation from any single stream
+// peerInvokeObjectDedup coalesces concurrent PeerInvokeObject calls carrying the same scoped inflightKey while decoupling cancellation from any single stream
 // An abandoned stream returns right away when another caller is still waiting, and the underlying execution is only canceled once the last waiting caller gives up
 func (m *Manager) peerInvokeObjectDedup(ctx context.Context, resolver PlacementResolver, req protocol.InvokeActorRequest) (protocol.InvokeActorResponse, *protocol.Error) {
 	err := ctx.Err()
@@ -401,9 +428,11 @@ func (m *Manager) peerInvokeObjectDedup(ctx context.Context, resolver PlacementR
 		return protocol.InvokeActorResponse{}, InvokeErrorToProtocol(err)
 	}
 
-	// Attach to an existing execution for this RequestID, or start one on a detached context so one caller abandoning its stream never cancels a live retry
-	call := m.attachInflightCall(ctx, resolver, req)
-	defer m.detachInflightCall(req.RequestID, call)
+	key := makeInflightKey(ctx, req)
+
+	// Attach to an existing execution for this scoped key, or start one on a detached context so one caller abandoning its stream never cancels a live retry
+	call := m.attachInflightCall(ctx, resolver, key, req)
+	defer m.detachInflightCall(key, call)
 
 	select {
 	case <-call.done:
@@ -413,12 +442,12 @@ func (m *Manager) peerInvokeObjectDedup(ctx context.Context, resolver PlacementR
 	}
 }
 
-// attachInflightCall joins an existing in-flight execution for req.RequestID or starts a new one
-func (m *Manager) attachInflightCall(ctx context.Context, resolver PlacementResolver, req protocol.InvokeActorRequest) *inflightCall {
+// attachInflightCall joins an existing in-flight execution for key or starts a new one
+func (m *Manager) attachInflightCall(ctx context.Context, resolver PlacementResolver, key inflightKey, req protocol.InvokeActorRequest) *inflightCall {
 	m.inflightMu.Lock()
 	defer m.inflightMu.Unlock()
 
-	existing, ok := m.inflightCalls[req.RequestID]
+	existing, ok := m.inflightCalls[key]
 	if ok {
 		existing.refs++
 		return existing
@@ -432,17 +461,17 @@ func (m *Manager) attachInflightCall(ctx context.Context, resolver PlacementReso
 		refs:   1,
 	}
 	if m.inflightCalls == nil {
-		m.inflightCalls = map[string]*inflightCall{}
+		m.inflightCalls = map[inflightKey]*inflightCall{}
 	}
-	m.inflightCalls[req.RequestID] = call
+	m.inflightCalls[key] = call
 
 	go func() {
 		resp, perr := m.peerInvokeObjectCore(callCtx, resolver, req)
 
 		m.inflightMu.Lock()
-		cur, exists := m.inflightCalls[req.RequestID]
+		cur, exists := m.inflightCalls[key]
 		if exists && cur == call {
-			delete(m.inflightCalls, req.RequestID)
+			delete(m.inflightCalls, key)
 		}
 		m.inflightMu.Unlock()
 
@@ -457,14 +486,14 @@ func (m *Manager) attachInflightCall(ctx context.Context, resolver PlacementReso
 }
 
 // detachInflightCall releases one caller's hold on a shared execution, canceling and awaiting it once the last caller has left
-func (m *Manager) detachInflightCall(requestID string, call *inflightCall) {
+func (m *Manager) detachInflightCall(key inflightKey, call *inflightCall) {
 	m.inflightMu.Lock()
 	call.refs--
 	last := call.refs <= 0
 	if last {
-		cur, ok := m.inflightCalls[requestID]
+		cur, ok := m.inflightCalls[key]
 		if ok && cur == call {
-			delete(m.inflightCalls, requestID)
+			delete(m.inflightCalls, key)
 		}
 	}
 	m.inflightMu.Unlock()
@@ -544,6 +573,11 @@ func (m *Manager) peerInvokeObjectCore(ctx context.Context, resolver PlacementRe
 // PeerInvokeStream executes a streamed invocation for an actor owned by this host, on behalf of a peer caller
 // It reads the request body from body and writes the response through w, which emits the response frame on its first write
 func (m *Manager) PeerInvokeStream(ctx context.Context, resolver PlacementResolver, req protocol.InvokeActorRequest, body io.Reader, w actor.StreamResponseWriter) *protocol.Error {
+	err := ref.ValidateComponents(req.ActorType, req.ActorID)
+	if err != nil {
+		return protocol.NewError(protocol.ErrCodeBadRequest, err.Error())
+	}
+
 	r := ref.NewActorRef(req.ActorType, req.ActorID)
 
 	// Claim the actor for this host before activating it, unless this is an active-only invocation
@@ -579,7 +613,6 @@ func (m *Manager) PeerInvokeStream(ctx context.Context, resolver PlacementResolv
 
 	// An active-only invocation must not activate the actor here
 	// This host is authoritative about whether it is active
-	var err error
 	switch {
 	case req.ActiveOnly && req.ReadOnly:
 		_, err = m.LockAndPeekActive(ctx, r, invoke)

@@ -185,7 +185,7 @@ func classifyOperation(method string, err error) operationDisposition {
 		if errors.Is(err, components.ErrNoAlarm) {
 			return operationExpected
 		}
-	case "GetJob", "DeleteJob", "GetTerminalJob", "RetryDeadJob":
+	case "GetJob", "DeleteJob", "GetTerminalJob", "RetryDeadJob", "GetLiveJobPayload":
 		if errors.Is(err, components.ErrNoJob) {
 			return operationExpected
 		}
@@ -630,6 +630,15 @@ func (w *providerWrapper) ListWorkflowEvents(ctx context.Context, req components
 	spanCtx, span, start := w.beginOp(ctx, "ListWorkflowEvents")
 	res, err = w.base.ListWorkflowEvents(spanCtx, req)
 	w.finishOp(spanCtx, span, "ListWorkflowEvents", start, err)
+
+	return res, err
+}
+
+// GetLiveJobPayload implements components.ManagementProvider
+func (w *providerWrapper) GetLiveJobPayload(ctx context.Context, alarmRef ref.AlarmRef) (res []byte, err error) {
+	spanCtx, span, start := w.beginOp(ctx, "GetLiveJobPayload")
+	res, err = w.base.GetLiveJobPayload(spanCtx, alarmRef)
+	w.finishOp(spanCtx, span, "GetLiveJobPayload", start, err)
 
 	return res, err
 }

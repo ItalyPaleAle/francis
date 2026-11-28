@@ -98,6 +98,7 @@ func (a *ActiveActor) Clone() *ActiveActor {
 }
 
 type AlarmKey struct {
+	Kind      string
 	ActorType string
 	ActorID   string
 	Name      string
@@ -105,6 +106,16 @@ type AlarmKey struct {
 
 func NewAlarmKey(actorType string, actorID string, name string) AlarmKey {
 	return AlarmKey{
+		Kind:      string(components.AlarmKindAlarm),
+		ActorType: actorType,
+		ActorID:   actorID,
+		Name:      name,
+	}
+}
+
+func NewJobAlarmKey(actorType string, actorID string, name string) AlarmKey {
+	return AlarmKey{
+		Kind:      string(components.AlarmKindJob),
 		ActorType: actorType,
 		ActorID:   actorID,
 		Name:      name,
@@ -143,7 +154,13 @@ func (a *Alarm) GetActorKey() ActorKey {
 }
 
 func (a *Alarm) GetAlarmKey() AlarmKey {
+	kind := a.Kind
+	if kind == "" {
+		kind = string(components.AlarmKindAlarm)
+	}
+
 	return AlarmKey{
+		Kind:      kind,
 		ActorType: a.ActorType,
 		ActorID:   a.ActorID,
 		Name:      a.Name,

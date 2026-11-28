@@ -1248,3 +1248,79 @@ func TestPeerStreamInvocationMidStreamFailure(t *testing.T) {
 	require.Error(t, readErr, "a mid-stream failure must surface as a read error, not a clean EOF")
 	assert.ErrorIs(t, readErr, ErrStreamReset)
 }
+
+func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *testing.T) {
+	addr := freeUDPAddr(t)
+	cas, err := ca.CABundle([][]byte{peerTestPSK})
+	require.NoError(t, err)
+	pool := ca.NewCertPool(cas)
+
+	srvHolder := newHostHolder(t, cas[0], pool, "host-old")
+	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-caller"))
+
+	var activeHostID atomic.Pointer[string]
+	oldID := "host-old"
+	activeHostID.Store(&oldID)
+
+	ps := NewServer(ServerConfig{
+		Bind:          addr,
+		TLSConfig:     hosttls.PeerServerTLSConfig(srvHolder),
+		HostID:        func() string { return *activeHostID.Load() },
+		Handler:       echoHandler,
+		StreamHandler: echoStreamHandler,
+		Log:           slog.New(slog.DiscardHandler),
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		_ = ps.Run(ctx)
+	}()
+
+	pc := NewClient(ClientConfig{
+		TLSConfig:   cliTLS,
+		DialTimeout: 5 * time.Second,
+		Log:         slog.New(slog.DiscardHandler),
+	})
+	defer pc.Close()
+
+	// Warm the pooled session against host-old
+	var perr *protocol.Error
+	require.Eventually(t, func() bool {
+		reqCtx, reqCancel := context.WithTimeout(ctx, 2*time.Second)
+		_, perr = pc.InvokeObject(reqCtx, addr, protocol.InvokeActorRequest{
+			TargetHostID: "host-old",
+			ActorType:    "T",
+			ActorID:      "a1",
+			Method:       "echo",
+		})
+		reqCancel()
+		return perr == nil
+	}, 5*time.Second, 50*time.Millisecond)
+
+	// Rotate the server's identity at the same address to host-new while the pooled QUIC session to host-old is still open
+	newHolder := newHostHolder(t, cas[0], pool, "host-new")
+	srvHolder.SetCertificate(newHolder.Certificate())
+	newID := "host-new"
+	activeHostID.Store(&newID)
+
+	// Calling TargetHostID = "host-new" must evict the stale host-old session, redial immediately, and succeed
+	reqCtx, reqCancel := context.WithTimeout(ctx, 3*time.Second)
+	_, perr = pc.InvokeObject(reqCtx, addr, protocol.InvokeActorRequest{
+		TargetHostID: "host-new",
+		ActorType:    "T",
+		ActorID:      "a1",
+		Method:       "echo",
+	})
+	reqCancel()
+	require.Nil(t, perr)
+
+	// Shutting down the server closes the session and triggers automatic map cleanup via AfterFunc
+	cancel()
+	require.Eventually(t, func() bool {
+		pc.sessionsMu.RLock()
+		n := len(pc.sessions)
+		pc.sessionsMu.RUnlock()
+		return n == 0
+	}, 5*time.Second, 25*time.Millisecond)
+}

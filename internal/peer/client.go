@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/alphadose/haxmap"
 	"github.com/italypaleale/go-kit/utils"
 	"github.com/quic-go/webtransport-go"
 	"go.opentelemetry.io/otel/trace"
@@ -59,8 +59,8 @@ type Client struct {
 	peerID      func(cert *x509.Certificate) (string, error)
 	log         *slog.Logger
 
-	// sessions pool is a lock-free map: dead sessions are detected via their context and atomically replaced, never deleted, so a concurrent redial can never be clobbered
-	sessions *haxmap.Map[string, *webtransport.Session]
+	sessionsMu sync.RWMutex
+	sessions   map[string]*webtransport.Session
 }
 
 // NewClient returns a Client that dials peers using the given configuration
@@ -84,7 +84,7 @@ func NewClient(cfg ClientConfig) *Client {
 		connectPath: cfg.ConnectPath,
 		peerID:      cfg.PeerID,
 		log:         cfg.Log,
-		sessions:    haxmap.New[string, *webtransport.Session](),
+		sessions:    make(map[string]*webtransport.Session),
 	}
 }
 
@@ -112,16 +112,12 @@ func (c *Client) InvokeObject(ctx context.Context, address string, req protocol.
 		span.End()
 	}()
 
-	// Reuse a live pooled session to the peer, dialing one if necessary
-	session, err := c.session(ctx, address)
-	if err != nil {
+	// Reuse a live pooled session to the peer, evicting and redialing once if a reused session carries a stale host certificate
+	session, dialErr, pinErr := c.pinnedSession(ctx, address, req.TargetHostID)
+	if dialErr != nil {
 		// A connection that cannot be established is treated as stale placement so the caller re-resolves it
-		return protocol.InvokeActorResponse{}, protocol.NewErrorf(protocol.ErrCodeRetryLater, "failed to connect to peer %s: %v", address, err)
-	}
-
-	// Pin the session to the host identity placement told us to dial before sending any payload to it
-	pinErr := c.verifyPeerHostID(session, req.TargetHostID)
-	if pinErr != nil {
+		return protocol.InvokeActorResponse{}, protocol.NewErrorf(protocol.ErrCodeRetryLater, "failed to connect to peer %s: %v", address, dialErr)
+	} else if pinErr != nil {
 		return protocol.InvokeActorResponse{}, pinErr
 	}
 
@@ -219,15 +215,11 @@ func (c *Client) InvokeStream(ctx context.Context, address string, req protocol.
 		span.End()
 	}()
 
-	// Reuse a live pooled session to the peer, dialing one if necessary
-	session, err := c.session(ctx, address)
-	if err != nil {
-		return "", nil, protocol.NewErrorf(protocol.ErrCodeRetryLater, "failed to connect to peer %s: %v", address, err)
-	}
-
-	// Pin the session to the host identity placement told us to dial before streaming any payload to it
-	pinErr := c.verifyPeerHostID(session, req.TargetHostID)
-	if pinErr != nil {
+	// Reuse a live pooled session to the peer, evicting and redialing once if a reused session carries a stale host certificate
+	session, dialErr, pinErr := c.pinnedSession(ctx, address, req.TargetHostID)
+	if dialErr != nil {
+		return "", nil, protocol.NewErrorf(protocol.ErrCodeRetryLater, "failed to connect to peer %s: %v", address, dialErr)
+	} else if pinErr != nil {
 		return "", nil, pinErr
 	}
 
@@ -356,66 +348,97 @@ func (c *Client) verifyPeerHostID(session *webtransport.Session, expectedHostID 
 	return nil
 }
 
-// session returns a live pooled session for the peer address, dialing and pooling a new one when there is none or the pooled one has died
-func (c *Client) session(ctx context.Context, address string) (*webtransport.Session, error) {
-	// Reject early once the client is closed
-	if c.closed.Load() {
-		return nil, errClientClosed
-	}
-
-	// Fast path: reuse the pooled session while it is still alive
-	existing, ok := c.sessions.Get(address)
-	if ok && existing.Context().Err() == nil {
-		return c.guard(address, existing)
-	}
-
-	// Either nothing is pooled or the pooled session is dead, so dial a replacement
-	created, err := c.dial(ctx, address)
+// pinnedSession returns a live session verified against expectedHostID
+// When a pooled session fails host-ID verification (for example after an IP/port is reused by a restarted host), it is evicted and closed and one fresh dial is attempted immediately
+func (c *Client) pinnedSession(ctx context.Context, address string, expectedHostID string) (*webtransport.Session, error, *protocol.Error) {
+	session, reused, err := c.session(ctx, address)
 	if err != nil {
-		return nil, err
+		return nil, err, nil
 	}
 
-	// Replace the specific dead session we observed
-	// If another goroutine already replaced it, use theirs
-	if ok {
-		swapped := c.sessions.CompareAndSwap(address, existing, created)
-		if swapped {
-			_ = existing.CloseWithError(0, "")
-			return c.guard(address, created)
-		}
-
-		_ = created.CloseWithError(0, "")
-		current, _ := c.sessions.Get(address)
-		return c.guard(address, current)
+	perr := c.verifyPeerHostID(session, expectedHostID)
+	if perr == nil {
+		return session, nil, nil
 	}
 
-	// Nothing was pooled, so store ours unless another goroutine won the race
-	actual, loaded := c.sessions.GetOrSet(address, created)
-	if loaded {
-		_ = created.CloseWithError(0, "")
-		return c.guard(address, actual)
+	// Evict and close the mismatched session so future calls never reuse it
+	c.evictSession(address, session)
+	_ = session.CloseWithError(0, "peer host ID mismatch")
+	if !reused {
+		return nil, nil, perr
 	}
 
-	return c.guard(address, created)
+	// Redial once when the mismatch came from a stale pooled session
+	session, _, err = c.session(ctx, address)
+	if err != nil {
+		return nil, err, nil
+	}
+
+	perr = c.verifyPeerHostID(session, expectedHostID)
+	if perr != nil {
+		c.evictSession(address, session)
+		_ = session.CloseWithError(0, "peer host ID mismatch")
+		return nil, nil, perr
+	}
+
+	return session, nil, nil
 }
 
-// guard reclaims a session that was pooled concurrently with Close, so Close can never leak a connection
-// If the client closed while we were dialing or storing, the just-pooled session is removed and closed here, and exactly one of guard or Close ends up closing it because both go through GetAndDel
-func (c *Client) guard(address string, session *webtransport.Session) (*webtransport.Session, error) {
+// evictSession removes target from c.sessions only when it is still the pooled entry for address
+func (c *Client) evictSession(address string, target *webtransport.Session) {
+	c.sessionsMu.Lock()
+	cur, ok := c.sessions[address]
+	if ok && cur == target {
+		delete(c.sessions, address)
+	}
+	c.sessionsMu.Unlock()
+}
+
+// session returns a live pooled session for the peer address, reporting whether an existing pooled session was reused
+func (c *Client) session(ctx context.Context, address string) (*webtransport.Session, bool, error) {
 	if c.closed.Load() {
-		s, ok := c.sessions.GetAndDel(address)
-		if ok {
-			_ = s.CloseWithError(0, "")
-		}
-
-		return nil, errClientClosed
+		return nil, false, errClientClosed
 	}
 
-	if session == nil {
-		return nil, fmt.Errorf("no session available for peer %s", address)
+	// Fast path: concurrent read lock while reusing a live pooled session
+	c.sessionsMu.RLock()
+	existing, ok := c.sessions[address]
+	c.sessionsMu.RUnlock()
+	if ok && existing != nil && existing.Context().Err() == nil {
+		return existing, true, nil
 	}
 
-	return session, nil
+	created, err := c.dial(ctx, address)
+	if err != nil {
+		return nil, false, err
+	}
+
+	c.sessionsMu.Lock()
+	if c.closed.Load() {
+		c.sessionsMu.Unlock()
+		_ = created.CloseWithError(0, "")
+		return nil, false, errClientClosed
+	}
+
+	cur, hasCur := c.sessions[address]
+	if hasCur && cur != nil && cur.Context().Err() == nil {
+		c.sessionsMu.Unlock()
+		_ = created.CloseWithError(0, "")
+		return cur, true, nil
+	}
+
+	c.sessions[address] = created
+	c.sessionsMu.Unlock()
+	if hasCur && cur != nil {
+		_ = cur.CloseWithError(0, "")
+	}
+
+	// Automatically prune the pooled entry once the session's context closes so churned addresses never leak map entries
+	context.AfterFunc(created.Context(), func() {
+		c.evictSession(address, created)
+	})
+
+	return created, false, nil
 }
 
 // dial opens a new WebTransport session to the peer at address
@@ -446,7 +469,7 @@ func (c *Client) dial(ctx context.Context, address string) (*webtransport.Sessio
 
 // Close tears down all pooled sessions and the dialer
 func (c *Client) Close() {
-	// Flag the client closed so session() pools nothing more and reclaims any in-flight session via guard
+	// Flag the client closed so session() pools nothing more
 	c.closed.Store(true)
 
 	// Close the dialer so no new connection can be established
@@ -455,18 +478,17 @@ func (c *Client) Close() {
 		_ = c.transport.Close()
 	}
 
-	// Snapshot the pooled addresses, then remove and close each session
-	// A session pooled concurrently is reclaimed by exactly one of this drain or its own guard, since both use GetAndDel
-	addresses := make([]string, 0, c.sessions.Len())
-	c.sessions.ForEach(func(address string, _ *webtransport.Session) bool {
-		addresses = append(addresses, address)
-		return true
-	})
-
-	for _, address := range addresses {
-		session, ok := c.sessions.GetAndDel(address)
-		if ok {
-			_ = session.CloseWithError(0, "")
+	c.sessionsMu.Lock()
+	toClose := make([]*webtransport.Session, 0, len(c.sessions))
+	for address, session := range c.sessions {
+		delete(c.sessions, address)
+		if session != nil {
+			toClose = append(toClose, session)
 		}
+	}
+	c.sessionsMu.Unlock()
+
+	for _, session := range toClose {
+		_ = session.CloseWithError(0, "")
 	}
 }

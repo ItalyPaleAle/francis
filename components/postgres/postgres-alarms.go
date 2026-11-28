@@ -34,7 +34,8 @@ func (p *PostgresProvider) GetAlarm(ctx context.Context, req ref.AlarmRef) (res 
 			WHERE
 				actor_type = $1
 				AND actor_id = $2
-				AND alarm_name = $3`,
+				AND alarm_name = $3
+				AND alarm_kind = 'alarm'`,
 			req.ActorType, req.ActorID, req.Name,
 		).
 		Scan(&res.DueTime, &interval, &cron, &res.Data, &res.TTL, &kind, &jobMethod)
@@ -89,10 +90,10 @@ func (p *PostgresProvider) SetAlarm(ctx context.Context, alarmRef ref.AlarmRef, 
 			INSERT INTO `+p.tablePrefix+`alarms
 				(alarm_id, actor_type, actor_id, alarm_name,
 				alarm_due_time, alarm_interval, alarm_ttl_time, alarm_data,
-				alarm_lease_id, alarm_lease_expiration_time)
+				alarm_kind, alarm_lease_id, alarm_lease_expiration_time)
 			VALUES
-				($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL)
-			ON CONFLICT (actor_type, actor_id, alarm_name) DO UPDATE SET
+				($1, $2, $3, $4, $5, $6, $7, $8, 'alarm', NULL, NULL)
+			ON CONFLICT (alarm_kind, actor_type, actor_id, alarm_name) DO UPDATE SET
 				alarm_id = EXCLUDED.alarm_id,
 				alarm_due_time = EXCLUDED.alarm_due_time,
 				alarm_interval = EXCLUDED.alarm_interval,
@@ -157,7 +158,8 @@ func (p *PostgresProvider) DeleteAlarm(ctx context.Context, ref ref.AlarmRef) er
 		WHERE
 			actor_type = $1
 			AND actor_id = $2
-			AND alarm_name = $3`,
+			AND alarm_name = $3
+			AND alarm_kind = 'alarm'`,
 		ref.ActorType, ref.ActorID, ref.Name,
 	)
 	if err != nil {

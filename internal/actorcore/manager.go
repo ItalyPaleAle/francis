@@ -99,8 +99,8 @@ type Manager struct {
 
 	// inflightMu guards inflightCalls
 	inflightMu sync.Mutex
-	// inflightCalls coalesces concurrent peer requests that carry the same RequestID so a retry arriving while the first execution is still in progress shares the result rather than running the actor a second time
-	inflightCalls map[string]*inflightCall
+	// inflightCalls coalesces concurrent peer requests scoped by caller, RequestID, target actor, method, and invocation flags
+	inflightCalls map[inflightKey]*inflightCall
 }
 
 // NewManager returns a Manager ready to register actors
@@ -126,7 +126,7 @@ func NewManager(opts Options) *Manager {
 		actorTypeLockMode:      map[string]LockMode{},
 		Actors:                 haxmap.New[string, *ActiveActor](defaultActorsMapSize),
 		forceHalt:              make(chan struct{}),
-		inflightCalls:          map[string]*inflightCall{},
+		inflightCalls:          map[inflightKey]*inflightCall{},
 	}
 }
 

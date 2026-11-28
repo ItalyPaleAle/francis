@@ -531,6 +531,23 @@ func (p *Provider) ListRuntimes(_ context.Context) ([]components.RuntimeInfo, er
 	return res, nil
 }
 
+// GetLiveJobPayload implements components.ManagementProvider
+func (p *Provider) GetLiveJobPayload(_ context.Context, alarmRef ref.AlarmRef) ([]byte, error) {
+	key := NewJobAlarmKey(alarmRef.ActorType, alarmRef.ActorID, alarmRef.Name)
+
+	p.Mu.RLock()
+	defer p.Mu.RUnlock()
+
+	a, ok := p.Alarms[key]
+	if !ok {
+		return nil, components.ErrNoJob
+	}
+	if len(a.Data) == 0 {
+		return nil, nil
+	}
+	return slices.Clone(a.Data), nil
+}
+
 // cleanupExpiredRuntimes removes the runtime memberships whose lease expired
 func (p *Provider) cleanupExpiredRuntimes() {
 	now := p.Clock.Now()

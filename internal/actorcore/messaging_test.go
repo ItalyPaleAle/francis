@@ -24,6 +24,7 @@ import (
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/types"
 	"github.com/italypaleale/francis/protocol"
 )
 
@@ -1038,7 +1039,7 @@ func TestManagerPeerInvokeObject(t *testing.T) {
 		require.Eventually(t, func() bool {
 			m.inflightMu.Lock()
 			defer m.inflightMu.Unlock()
-			c := m.inflightCalls[req.RequestID]
+			c := m.inflightCalls[makeInflightKey(t.Context(), req)]
 			return c != nil && c.refs == 2
 		}, 5*time.Second, 10*time.Millisecond, "retry should attach to the in-flight execution")
 
@@ -1109,7 +1110,7 @@ func TestManagerPeerInvokeObject(t *testing.T) {
 		require.Eventually(t, func() bool {
 			m.inflightMu.Lock()
 			defer m.inflightMu.Unlock()
-			c := m.inflightCalls[req.RequestID]
+			c := m.inflightCalls[makeInflightKey(t.Context(), req)]
 			return c != nil && c.refs == 2
 		}, 5*time.Second, 10*time.Millisecond, "second caller should attach to the in-flight execution")
 
@@ -1345,4 +1346,97 @@ func TestGetOrCreateActorConcurrentColdStart(t *testing.T) {
 			require.Same(t, stored, a, "all concurrent cold-start callers must receive the single stored instance")
 		}
 	}
+}
+
+type peekFuncActor struct {
+	invokeFn func(context.Context, string, actor.Envelope) (any, error)
+	peekFn   func(context.Context, string, actor.Envelope) (any, error)
+}
+
+func (p *peekFuncActor) Invoke(ctx context.Context, method string, data actor.Envelope) (any, error) {
+	return p.invokeFn(ctx, method, data)
+}
+
+func (p *peekFuncActor) Peek(ctx context.Context, method string, data actor.Envelope) (any, error) {
+	return p.peekFn(ctx, method, data)
+}
+
+func TestPeerInvokeScopesDedupAndValidatesComponents(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var invokeCount atomic.Int32
+	var peekCount atomic.Int32
+
+	m := newMessagingManager(t, func(_ string, _ *actor.Service) actor.Actor {
+		return &peekFuncActor{
+			invokeFn: func(_ context.Context, _ string, _ actor.Envelope) (any, error) {
+				if invokeCount.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return "mutated", nil
+			},
+			peekFn: func(_ context.Context, _ string, _ actor.Envelope) (any, error) {
+				peekCount.Add(1)
+				return "peeked", nil
+			},
+		}
+	})
+	resolver := &fakeResolver{localHostID: "h1"}
+
+	// Reject malformed actor components on both PeerInvokeObject and PeerInvokeStream
+	_, badPerr := m.PeerInvokeObject(t.Context(), resolver, protocol.InvokeActorRequest{
+		ActorType: "bad/type",
+		ActorID:   "a1",
+		Method:    "work",
+	})
+	require.NotNil(t, badPerr)
+	assert.Equal(t, protocol.ErrCodeBadRequest, badPerr.Code)
+
+	streamPerr := m.PeerInvokeStream(t.Context(), resolver, protocol.InvokeActorRequest{
+		ActorType: "testactor",
+		ActorID:   "bad/id",
+		Method:    "work",
+	}, nil, nil)
+	require.NotNil(t, streamPerr)
+	assert.Equal(t, protocol.ErrCodeBadRequest, streamPerr.Code)
+
+	// Hold an Invoke turn from caller-A with RequestID "shared-id"
+	invokeDone := make(chan *protocol.Error, 1)
+	go func() {
+		_, pErr := m.PeerInvokeObject(types.WithCallerHostID(t.Context(), "caller-A"), resolver, protocol.InvokeActorRequest{
+			ActorType: "testactor",
+			ActorID:   "a1",
+			Method:    "work",
+			RequestID: "shared-id",
+		})
+		invokeDone <- pErr
+	}()
+	<-started
+
+	// A call with the same RequestID from caller-B targeting a2 must NOT coalesce onto caller-A's a1 execution
+	otherActorDone := make(chan *protocol.Error, 1)
+	go func() {
+		_, pErr := m.PeerInvokeObject(types.WithCallerHostID(t.Context(), "caller-B"), resolver, protocol.InvokeActorRequest{
+			ActorType: "testactor",
+			ActorID:   "a2",
+			Method:    "work",
+			RequestID: "shared-id",
+			ReadOnly:  true,
+		})
+		otherActorDone <- pErr
+	}()
+
+	select {
+	case pErr := <-otherActorDone:
+		require.Nil(t, pErr)
+		assert.Equal(t, int32(1), peekCount.Load())
+	case <-time.After(2 * time.Second):
+		t.Fatal("distinct actor/caller/readOnly call wrongly coalesced onto unrelated RequestID")
+	}
+
+	close(release)
+	pErr := <-invokeDone
+	require.Nil(t, pErr)
+	assert.Equal(t, int32(1), invokeCount.Load())
 }

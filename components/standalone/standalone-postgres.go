@@ -526,7 +526,7 @@ func (s *StandalonePostgresBacked) loadAlarms(ctx context.Context, tx pgx.Tx) er
 			a.JobMethod = *jobMethod
 		}
 
-		key := internal.NewAlarmKey(a.ActorType, a.ActorID, a.Name)
+		key := a.GetAlarmKey()
 		s.Alarms[key] = &a
 		s.AlarmsByID[a.ID] = &a
 	}

@@ -12,6 +12,7 @@ import (
 	sqltransactions "github.com/italypaleale/go-sql-utils/transactions/sql"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/internal/ref"
 )
 
 func (s *SQLiteProvider) ListHostDetails(ctx context.Context, req components.ListHostDetailsReq) (components.ListHostDetailsRes, error) {
@@ -896,4 +897,30 @@ func (s *SQLiteProvider) ListRuntimes(ctx context.Context) ([]components.Runtime
 	}
 
 	return res, nil
+}
+
+// GetLiveJobPayload implements components.ManagementProvider
+func (s *SQLiteProvider) GetLiveJobPayload(ctx context.Context, alarmRef ref.AlarmRef) ([]byte, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	var data []byte
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := s.db.QueryRowContext(queryCtx, `
+		SELECT alarm_data
+		FROM `+s.tablePrefix+`alarms
+		WHERE
+			actor_type = ?
+			AND actor_id = ?
+			AND alarm_name = ?
+			AND alarm_kind = 'job'`,
+		alarmRef.ActorType, alarmRef.ActorID, alarmRef.Name,
+	).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, components.ErrNoJob
+	} else if err != nil {
+		return nil, fmt.Errorf("error querying live job payload: %w", err)
+	}
+
+	return data, nil
 }

@@ -55,7 +55,7 @@ func (p *PostgresProvider) DispatchJob(ctx context.Context, aRef ref.AlarmRef, r
 				alarm_lease_id, alarm_lease_expiration_time)
 			VALUES
 				($1, $2, $3, $4, $5, $6, $7, $8, $9, 'job', $10, NULL, NULL)
-			ON CONFLICT (actor_type, actor_id, alarm_name) DO UPDATE
+			ON CONFLICT (alarm_kind, actor_type, actor_id, alarm_name) DO UPDATE
 			SET alarm_id = stored.alarm_id
 			RETURNING alarm_id`,
 		// alarm_due_time and alarm_ttl_time are stored as UTC

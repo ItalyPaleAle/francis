@@ -130,13 +130,11 @@ func TestGetInstance(t *testing.T) {
 		ts.provider.EXPECT().GetState(mock.Anything, orchRef).Return(encodeMsgpack(t, map[string]any{
 			"pendingStart": map[string]any{"version": 3, "workflow": "wf", "createdAt": testNow},
 		}), nil)
-		ts.provider.EXPECT().GetAlarm(mock.Anything, ref.NewAlarmRef(orchRef.ActorType, "i1", workflow.StartJobName)).Return(components.GetAlarmRes{
-			AlarmProperties: ref.AlarmProperties{Data: encodeMsgpack(t, map[string]any{
-				"input":                 []byte(`"hello"`),
-				"version":               3,
-				"definitionFingerprint": "fp-3",
-			})},
-		}, nil)
+		ts.provider.EXPECT().GetLiveJobPayload(mock.Anything, ref.NewAlarmRef(orchRef.ActorType, "i1", workflow.StartJobName)).Return(encodeMsgpack(t, map[string]any{
+			"input":                 []byte(`"hello"`),
+			"version":               3,
+			"definitionFingerprint": "fp-3",
+		}), nil)
 
 		res := decodeJSON(t, ts.do(t, http.MethodGet, "/api/v1/workflows/wf/instances/i1", testReadOnlyToken, ""), http.StatusOK)
 		assert.Equal(t, "pending", res["status"])
@@ -151,7 +149,7 @@ func TestGetInstance(t *testing.T) {
 		ts.provider.EXPECT().GetState(mock.Anything, orchRef).Return(encodeMsgpack(t, map[string]any{
 			"pendingStart": map[string]any{"version": 1},
 		}), nil)
-		ts.provider.EXPECT().GetAlarm(mock.Anything, mock.Anything).Return(components.GetAlarmRes{}, components.ErrNoAlarm)
+		ts.provider.EXPECT().GetLiveJobPayload(mock.Anything, mock.Anything).Return(nil, components.ErrNoJob)
 
 		decodeError(t, ts.do(t, http.MethodGet, "/api/v1/workflows/wf/instances/i1", testReadOnlyToken, ""), http.StatusNotFound, CodeNotFound)
 	})
@@ -290,7 +288,7 @@ func TestControlInstance(t *testing.T) {
 			ts := newTestServer(t)
 			if tc.status == workflow.StatusPending {
 				ts.provider.EXPECT().GetState(mock.Anything, orchRef).Return(encodeMsgpack(t, map[string]any{"pendingStart": map[string]any{"version": 1}}), nil)
-				ts.provider.EXPECT().GetAlarm(mock.Anything, mock.Anything).Return(components.GetAlarmRes{}, nil)
+				ts.provider.EXPECT().GetLiveJobPayload(mock.Anything, mock.Anything).Return(nil, nil)
 			} else {
 				ts.provider.EXPECT().GetState(mock.Anything, orchRef).Return(journal(t, tc.status, nil), nil)
 			}

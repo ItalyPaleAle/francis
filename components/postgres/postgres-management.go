@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/internal/ref"
 )
 
 // queryArgs collects the arguments of a query built dynamically, handing out their placeholders
@@ -874,6 +875,32 @@ func (p *PostgresProvider) ListRuntimes(ctx context.Context) ([]components.Runti
 	}
 
 	return res, nil
+}
+
+// GetLiveJobPayload implements components.ManagementProvider
+func (p *PostgresProvider) GetLiveJobPayload(ctx context.Context, alarmRef ref.AlarmRef) ([]byte, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	var data []byte
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := p.db.QueryRow(queryCtx, `
+		SELECT alarm_data
+		FROM `+p.tablePrefix+`alarms
+		WHERE
+			actor_type = $1
+			AND actor_id = $2
+			AND alarm_name = $3
+			AND alarm_kind = 'job'`,
+		alarmRef.ActorType, alarmRef.ActorID, alarmRef.Name,
+	).Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, components.ErrNoJob
+	} else if err != nil {
+		return nil, fmt.Errorf("error querying live job payload: %w", err)
+	}
+
+	return data, nil
 }
 
 // derefDuration returns the value of d, or zero if d is nil

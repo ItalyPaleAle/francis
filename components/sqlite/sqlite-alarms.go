@@ -38,7 +38,8 @@ func (s *SQLiteProvider) GetAlarm(ctx context.Context, req ref.AlarmRef) (res co
 			WHERE
 				actor_type = ?
 				AND actor_id = ?
-				AND alarm_name = ?`,
+				AND alarm_name = ?
+				AND alarm_kind = 'alarm'`,
 			req.ActorType, req.ActorID, req.Name,
 		).
 		Scan(&dueTime, &interval, &cron, &res.Data, &ttlTime, &kind, &jobMethod)
@@ -119,10 +120,10 @@ func (s *SQLiteProvider) setAlarm(ctx context.Context, q querier, alarmRef ref.A
 			`INSERT INTO `+s.tablePrefix+`alarms
 				(alarm_id, actor_type, actor_id, alarm_name,
 				alarm_due_time, alarm_interval, alarm_ttl_time, alarm_data,
-				alarm_lease_id, alarm_lease_expiration_time)
+				alarm_kind, alarm_lease_id, alarm_lease_expiration_time)
 			VALUES
-				(?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
-			ON CONFLICT (actor_type, actor_id, alarm_name) DO UPDATE SET
+				(?, ?, ?, ?, ?, ?, ?, ?, 'alarm', NULL, NULL)
+			ON CONFLICT (alarm_kind, actor_type, actor_id, alarm_name) DO UPDATE SET
 				alarm_id = EXCLUDED.alarm_id,
 				alarm_due_time = EXCLUDED.alarm_due_time,
 				alarm_interval = EXCLUDED.alarm_interval,
@@ -163,7 +164,7 @@ func (s *SQLiteProvider) setAndLeaseAlarm(ctx context.Context, alarmRef ref.Alar
 				QueryRowContext(ctx,
 					`SELECT alarm_id, alarm_due_time, alarm_lease_id, alarm_lease_expiration_time
 					FROM `+s.tablePrefix+`alarms
-					WHERE actor_type = ? AND actor_id = ? AND alarm_name = ?`,
+					WHERE actor_type = ? AND actor_id = ? AND alarm_name = ? AND alarm_kind = 'alarm'`,
 					alarmRef.ActorType, alarmRef.ActorID, alarmRef.Name,
 				).
 				Scan(&stored.alarmID, &stored.dueTime, &stored.leaseID, &stored.leaseExpirationTime)
@@ -229,7 +230,8 @@ func (s *SQLiteProvider) DeleteAlarm(ctx context.Context, ref ref.AlarmRef) erro
 		WHERE
 			actor_type = ?
 			AND actor_id = ?
-			AND alarm_name = ?`,
+			AND alarm_name = ?
+			AND alarm_kind = 'alarm'`,
 		ref.ActorType, ref.ActorID, ref.Name,
 	)
 	if err != nil {

@@ -18,7 +18,7 @@ func (p *Provider) DispatchJob(ctx context.Context, aRef ref.AlarmRef, req compo
 		return p.dispatchAndLeaseJob(ctx, aRef, req)
 	}
 
-	key := NewAlarmKey(aRef.ActorType, aRef.ActorID, aRef.Name)
+	key := NewJobAlarmKey(aRef.ActorType, aRef.ActorID, aRef.Name)
 
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
@@ -100,7 +100,7 @@ func (p *Provider) DispatchJob(ctx context.Context, aRef ref.AlarmRef, req compo
 
 // dispatchAndLeaseJob atomically persists a new idempotent job with any required actor placement and lease
 func (p *Provider) dispatchAndLeaseJob(ctx context.Context, aRef ref.AlarmRef, req components.SetAlarmReq) (string, bool, *ref.AlarmLease, error) {
-	key := NewAlarmKey(aRef.ActorType, aRef.ActorID, aRef.Name)
+	key := NewJobAlarmKey(aRef.ActorType, aRef.ActorID, aRef.Name)
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 

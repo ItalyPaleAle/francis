@@ -558,7 +558,7 @@ func (s *StandaloneSQLiteBacked) loadAlarms(ctx context.Context, tx *sql.Tx) err
 			a.JobMethod = jobMethod.String
 		}
 
-		key := internal.NewAlarmKey(a.ActorType, a.ActorID, a.Name)
+		key := a.GetAlarmKey()
 		s.Alarms[key] = &a
 		s.AlarmsByID[a.ID] = &a
 	}

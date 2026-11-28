@@ -10,6 +10,7 @@ import (
 	"context"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/internal/ref"
 	mock "github.com/stretchr/testify/mock"
 )
 
@@ -375,6 +376,74 @@ func (_c *MockManagementProvider_GetHostDetails_Call) Return(hostDetails compone
 }
 
 func (_c *MockManagementProvider_GetHostDetails_Call) RunAndReturn(run func(ctx context.Context, hostID string) (components.HostDetails, error)) *MockManagementProvider_GetHostDetails_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetLiveJobPayload provides a mock function for the type MockManagementProvider
+func (_mock *MockManagementProvider) GetLiveJobPayload(ctx context.Context, ref1 ref.AlarmRef) ([]byte, error) {
+	ret := _mock.Called(ctx, ref1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetLiveJobPayload")
+	}
+
+	var r0 []byte
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, ref.AlarmRef) ([]byte, error)); ok {
+		return returnFunc(ctx, ref1)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, ref.AlarmRef) []byte); ok {
+		r0 = returnFunc(ctx, ref1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]byte)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, ref.AlarmRef) error); ok {
+		r1 = returnFunc(ctx, ref1)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockManagementProvider_GetLiveJobPayload_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetLiveJobPayload'
+type MockManagementProvider_GetLiveJobPayload_Call struct {
+	*mock.Call
+}
+
+// GetLiveJobPayload is a helper method to define mock.On call
+//   - ctx context.Context
+//   - ref1 ref.AlarmRef
+func (_e *MockManagementProvider_Expecter) GetLiveJobPayload(ctx any, ref1 any) *MockManagementProvider_GetLiveJobPayload_Call {
+	return &MockManagementProvider_GetLiveJobPayload_Call{Call: _e.mock.On("GetLiveJobPayload", ctx, ref1)}
+}
+
+func (_c *MockManagementProvider_GetLiveJobPayload_Call) Run(run func(ctx context.Context, ref1 ref.AlarmRef)) *MockManagementProvider_GetLiveJobPayload_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 ref.AlarmRef
+		if args[1] != nil {
+			arg1 = args[1].(ref.AlarmRef)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockManagementProvider_GetLiveJobPayload_Call) Return(bytes []byte, err error) *MockManagementProvider_GetLiveJobPayload_Call {
+	_c.Call.Return(bytes, err)
+	return _c
+}
+
+func (_c *MockManagementProvider_GetLiveJobPayload_Call) RunAndReturn(run func(ctx context.Context, ref1 ref.AlarmRef) ([]byte, error)) *MockManagementProvider_GetLiveJobPayload_Call {
 	_c.Call.Return(run)
 	return _c
 }

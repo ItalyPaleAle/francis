@@ -606,13 +606,14 @@ func (s *Server) loadInstance(r *http.Request, aRef ref.ActorRef) (*workflow.Ins
 		return view, nil, nil
 	}
 
-	alarm, err := s.backend.Provider().GetAlarm(r.Context(), ref.NewAlarmRef(aRef.ActorType, aRef.ActorID, workflow.StartJobName))
-	if errors.Is(err, components.ErrNoAlarm) {
+	rawStart, err := s.backend.Provider().GetLiveJobPayload(r.Context(), ref.NewAlarmRef(aRef.ActorType, aRef.ActorID, workflow.StartJobName))
+	if errors.Is(err, components.ErrNoJob) {
 		return nil, nil, errNotFound("workflow instance '%s' does not exist", aRef.ActorID)
 	} else if err != nil {
 		return nil, nil, s.fail(r, "failed to read the workflow start job", err)
 	}
-	start, err := workflow.DecodeStartPayload(alarm.Data)
+
+	start, err := workflow.DecodeStartPayload(rawStart)
 	if err != nil {
 		return nil, nil, s.fail(r, "failed to decode the workflow start job", err)
 	}

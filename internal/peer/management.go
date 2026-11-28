@@ -40,18 +40,16 @@ func (c *Client) SendManagement(ctx context.Context, address string, expectedHos
 		span.End()
 	}()
 
-	// Reuse a live pooled session to the peer, dialing one if necessary
-	session, err := c.session(ctx, address)
-	if err != nil {
-		return protocol.NewErrorf(protocol.ErrCodeHostUnavailable, "failed to connect to host %s at %s: %v", expectedHostID, address, err)
-	}
-
 	// Management requests are always aimed at a specific host, so the peer identity must match
 	if expectedHostID == "" {
 		return protocol.NewError(protocol.ErrCodeBadRequest, "management requests require the target host ID")
 	}
-	pinErr := c.verifyPeerHostID(session, expectedHostID)
-	if pinErr != nil {
+
+	// Reuse a live pooled session to the peer, evicting and redialing once if a reused session carries a stale host certificate
+	session, dialErr, pinErr := c.pinnedSession(ctx, address, expectedHostID)
+	if dialErr != nil {
+		return protocol.NewErrorf(protocol.ErrCodeHostUnavailable, "failed to connect to host %s at %s: %v", expectedHostID, address, dialErr)
+	} else if pinErr != nil {
 		return pinErr
 	}
 

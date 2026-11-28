@@ -68,6 +68,9 @@ type ManagementProvider interface {
 	// Events are only returned while the actor's state is live, so expired or deleted state returns no events
 	ListWorkflowEvents(ctx context.Context, req ListWorkflowEventsReq) (ListWorkflowEventsRes, error)
 
+	// GetLiveJobPayload returns the raw payload of a live (pending or active) job identified by its actor ref and idempotency name, or ErrNoJob when absent
+	GetLiveJobPayload(ctx context.Context, ref ref.AlarmRef) ([]byte, error)
+
 	// RegisterRuntime records or renews the membership of a runtime replica, extending its lease to now+ttl
 	// It returns ErrRuntimeIDInUse if another address currently holds a live lease for the same runtime ID
 	RegisterRuntime(ctx context.Context, req RegisterRuntimeReq) error
