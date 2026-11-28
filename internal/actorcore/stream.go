@@ -34,6 +34,12 @@ func (m *Manager) LockAndStream(parentCtx context.Context, r ref.ActorRef, activ
 			run = m.LockAndPeek
 		}
 		_, rErr := run(parentCtx, r, func(ctx context.Context, act *ActiveActor) (any, error) {
+			// Close the pipe reader if the turn context is canceled so a blocked Write receives the cancellation cause and releases the actor turn lock immediately
+			stopWatch := context.AfterFunc(ctx, func() {
+				_ = pr.CloseWithError(context.Cause(ctx))
+			})
+			defer stopWatch()
+
 			return nil, fn(ctx, act, w)
 		})
 
@@ -49,7 +55,7 @@ func (m *Manager) LockAndStream(parentCtx context.Context, r ref.ActorRef, activ
 		}
 	}()
 
-	// Wait until the actor flushes its first bytes (content type known) or returns without writing
+	// Wait until the actor flushes its first bytes (content type known), returns without writing, or the caller context is canceled
 	select {
 	case ct := <-w.ready:
 		return ct, pr, nil
@@ -61,6 +67,9 @@ func (m *Manager) LockAndStream(parentCtx context.Context, r ref.ActorRef, activ
 
 		// The actor returned successfully without writing a body, so the response is empty
 		return "", pr, nil
+	case <-parentCtx.Done():
+		_ = pr.CloseWithError(context.Cause(parentCtx))
+		return "", nil, context.Cause(parentCtx)
 	}
 }
 

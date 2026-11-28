@@ -454,6 +454,8 @@ func TestRemoveActorWaitsForInFlightOccurrence(t *testing.T) {
 
 	removeReq, err := protocol.NewRequest(protocol.KindRemoveActor, protocol.RemoveActorRequest{ActorType: "T", ActorID: "a1"})
 	require.NoError(t, err)
+	removeReq.HostID = c.hostID
+	removeReq.SessionID = c.sessionID
 
 	// The host's removal reaches the runtime before the host's reply does, which is the order an actor that halts itself at the end of its handler produces
 	// The reply is held back until the removal is parked on the runtime's clock, so the removal cannot win the race by luck
@@ -515,6 +517,8 @@ func TestRemoveActorStopsWaitingForStuckOccurrence(t *testing.T) {
 
 	removeReq, err := protocol.NewRequest(protocol.KindRemoveActor, protocol.RemoveActorRequest{ActorType: "T", ActorID: "a1"})
 	require.NoError(t, err)
+	removeReq.HostID = c.hostID
+	removeReq.SessionID = c.sessionID
 	removed := make(chan *protocol.Envelope, 1)
 	go func() {
 		removed <- rt.dispatch(t.Context(), c, removeReq)

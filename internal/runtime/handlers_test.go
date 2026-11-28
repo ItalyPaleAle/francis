@@ -99,7 +99,11 @@ func registerTestHost(t *testing.T, prov *standalone.StandaloneMemory, address s
 	for i, at := range actorTypes {
 		ats[i] = components.ActorHostType{ActorType: at, IdleTimeout: time.Minute}
 	}
-	res, err := prov.RegisterHost(t.Context(), components.RegisterHostReq{Address: address, ActorTypes: ats})
+	res, err := prov.RegisterHost(t.Context(), components.RegisterHostReq{
+		Address:    address,
+		ActorTypes: ats,
+		SessionID:  "s1",
+	})
 	require.NoError(t, err)
 	return res.HostID
 }
@@ -110,6 +114,8 @@ func dispatchReq(t *testing.T, rt *Runtime, c *hostConn, kind string, payload an
 
 	env, err := protocol.NewRequest(kind, payload)
 	require.NoError(t, err)
+	env.HostID = c.hostID
+	env.SessionID = c.sessionID
 	return rt.dispatch(t.Context(), c, env)
 }
 
@@ -172,6 +178,7 @@ func TestHandleHealthCheck(t *testing.T) {
 			UpdateActorHost(mock.Anything, "h1", components.UpdateActorHostReq{
 				UpdateLastHealthCheck: true,
 				Retry:                 true,
+				SessionID:             "s1",
 			}).
 			Return(nil).
 			Once()
@@ -503,6 +510,8 @@ func TestDispatchUnknownKind(t *testing.T) {
 	c := &hostConn{hostID: hostID, sessionID: "s1"}
 
 	env := protocol.NewEnvelope("totally.unknown", nil)
+	env.HostID = c.hostID
+	env.SessionID = c.sessionID
 	resp := rt.dispatch(t.Context(), c, env)
 	requireError(t, resp, protocol.ErrCodeBadRequest)
 }
@@ -512,10 +521,58 @@ func TestDispatchSupersededSession(t *testing.T) {
 	hostID := registerTestHost(t, prov, "10.0.0.8:1", "T")
 	c := &hostConn{hostID: hostID, sessionID: "s1"}
 
-	// A request carrying a different session ID is rejected
+	// A request carrying a different or empty session ID is rejected
 	env, err := protocol.NewRequest(protocol.KindHealthCheck, protocol.HealthCheckRequest{})
 	require.NoError(t, err)
+	env.HostID = c.hostID
 	env.SessionID = "stale-session"
 	resp := rt.dispatch(t.Context(), c, env)
 	requireError(t, resp, protocol.ErrCodeSessionSuperseded)
+
+	emptySessionEnv, err := protocol.NewRequest(protocol.KindHealthCheck, protocol.HealthCheckRequest{})
+	require.NoError(t, err)
+	emptySessionEnv.HostID = c.hostID
+	resp = rt.dispatch(t.Context(), c, emptySessionEnv)
+	requireError(t, resp, protocol.ErrCodeSessionSuperseded)
+
+	// Once a newer connection supersedes c in HostManager, c is rejected even when req.SessionID matches c.sessionID
+	rt.hosts.Register(c)
+	c2 := &hostConn{hostID: hostID, sessionID: "s2"}
+	rt.hosts.Register(c2)
+	sameOldEnv, err := protocol.NewRequest(protocol.KindHealthCheck, protocol.HealthCheckRequest{})
+	require.NoError(t, err)
+	sameOldEnv.HostID = c.hostID
+	sameOldEnv.SessionID = c.sessionID
+	resp = rt.dispatch(t.Context(), c, sameOldEnv)
+	requireError(t, resp, protocol.ErrCodeSessionSuperseded)
+
+	// A cross-replica reattach updates the provider's SessionID, so a stale connection on an old runtime replica cannot mark the host draining
+	reattachRes, err := prov.RegisterHost(t.Context(), components.RegisterHostReq{
+		Address:        "10.0.0.8:1",
+		ExistingHostID: hostID,
+		SessionID:      "s3-on-replica-2",
+	})
+	require.NoError(t, err)
+	require.True(t, reattachRes.Reattached)
+
+	staleReplicaResp := dispatchReq(t, rt, c2, protocol.KindStartDrain, protocol.StartDrainRequest{})
+	requireError(t, staleReplicaResp, protocol.ErrCodeSessionSuperseded)
+	hosts, err := prov.ListHosts(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, hosts, 1, "superseded session on old runtime must not mark the new session draining")
+}
+
+func TestFailedRegistrationMissingPubKeyDoesNotLeakInHostManager(t *testing.T) {
+	rt, _ := newTestRuntime(t)
+	c := &hostConn{}
+	req, err := protocol.NewRequest(protocol.KindRegisterHost, protocol.RegisterHostRequest{
+		Address: "10.0.0.99:1",
+		Auth:    protocol.RegisterAuth{Method: "psk"},
+		// Omit WorkloadPubKey so certificate issuance is rejected
+	})
+	require.NoError(t, err)
+
+	resp := rt.handleRegister(t.Context(), c, req, nil, []byte("proof"))
+	requireError(t, resp, protocol.ErrCodeBadRequest)
+	assert.Zero(t, rt.hosts.Count(), "failed registration must not leak a hostConn in HostManager")
 }

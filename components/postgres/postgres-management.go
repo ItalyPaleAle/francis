@@ -173,7 +173,7 @@ func (p *PostgresProvider) markHostDrainingInTx(ctx context.Context, tx pgx.Tx, 
 	}
 	if draining {
 		res.AlreadyDraining = true
-		err = p.setActorHostDraining(ctx, req.HostID, tx)
+		err = p.setActorHostDraining(ctx, req.HostID, "", tx)
 		return res, err
 	}
 

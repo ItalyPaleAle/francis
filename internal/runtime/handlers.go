@@ -189,12 +189,17 @@ func (rt *Runtime) handleAuthBegin(ctx context.Context, stream *webtransport.Str
 
 // dispatch routes a request to its handler and returns the response envelope
 func (rt *Runtime) dispatch(ctx context.Context, c *hostConn, req *protocol.Envelope) *protocol.Envelope {
-	// Reject stale sessions: a request must carry the session ID and host ID we assigned at registration
-	if req.SessionID != "" && req.SessionID != c.sessionID {
+	// Reject stale or malformed sessions: every post-registration request must carry the session ID and host ID we assigned, and the session must still be active in HostManager
+	if req.SessionID == "" || req.SessionID != c.sessionID {
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeSessionSuperseded, "session has been superseded"))
 	}
-	if req.HostID != "" && req.HostID != c.hostID {
+	if req.HostID == "" || req.HostID != c.hostID {
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeHostMismatch, "request is for a different host"))
+	}
+
+	cur, hasCur := rt.hosts.Get(c.hostID)
+	if (c.registered.Load() && (!hasCur || cur != c)) || (hasCur && cur != c) {
+		return req.ErrorReply(protocol.NewError(protocol.ErrCodeSessionSuperseded, "session has been superseded"))
 	}
 
 	// Span each request as a server span that continues the host's distributed trace
@@ -329,6 +334,17 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 		existingID = reattachID
 	}
 
+	// Reject missing workload public keys before touching the provider when we already know a certificate must be issued
+	if issueCert && len(payload.WorkloadPubKey) == 0 {
+		return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "registration is missing the workload public key"))
+	}
+
+	// Serialize concurrent reattaches for the same host ID so the provider registration and HostManager entry commit in the same order
+	if existingID != "" {
+		unlockReg := rt.hosts.LockRegistration(existingID)
+		defer unlockReg()
+	}
+
 	// Mint the session ID up front so the provider records this session as the owner of the registration
 	sessionID := uuid.NewV4().String()
 
@@ -362,14 +378,43 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 		issueCert = true
 	}
 
-	// Record the host identity and session on the connection
+	// Build the response and mint any required workload certificate before adding c to HostManager
+	healthCheckPolicy := rt.provider.HealthCheckPolicy()
+	resp := protocol.RegisterHostResponse{
+		HostID:                res.HostID,
+		SessionID:             sessionID,
+		ProtocolVersion:       negotiatedVersion,
+		HealthCheckDeadlineMs: healthCheckPolicy.Deadline().Milliseconds(),
+		Reattached:            res.Reattached,
+		CABundlePEM:           rt.caBundlePEM(),
+		ServerProof:           pskServerProof,
+	}
+
+	if issueCert {
+		if len(payload.WorkloadPubKey) == 0 {
+			return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "registration is missing the workload public key"))
+		}
+		der, notAfter, certErr := rt.issueWorkloadCert(res.HostID, payload.WorkloadPubKey)
+		if certErr != nil {
+			rt.log.ErrorContext(ctx, "Failed to issue workload certificate", slog.Any("error", certErr))
+			return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to issue workload certificate"))
+		}
+		resp.WorkloadCertDER = der
+		resp.CertNotAfterMs = notAfter.UnixMilli()
+	}
+
+	out, err := req.ReplyWith(protocol.KindRegisterHostResponse, resp)
+	if err != nil {
+		return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to encode registration response"))
+	}
+
+	// Record the host identity and session on the connection and publish it into HostManager
 	c.hostID = res.HostID
 	c.sessionID = sessionID
 	c.address = payload.Address
 	c.setActorTypes(payload.ActorTypes)
 	c.protocolVersion = negotiatedVersion
 
-	// Track the session, superseding any prior session for the same host
 	superseded := rt.hosts.Register(c)
 	if superseded != nil {
 		rt.log.InfoContext(ctx, "Superseding host session",
@@ -383,36 +428,6 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 		rt.metrics.hostsConnected.Add(ctx, 1)
 	}
 
-	// Build the response, always sending the current trust bundle so the host can pick up a root rotation
-	healthCheckPolicy := rt.provider.HealthCheckPolicy()
-	resp := protocol.RegisterHostResponse{
-		HostID:                c.hostID,
-		SessionID:             c.sessionID,
-		ProtocolVersion:       c.protocolVersion,
-		HealthCheckDeadlineMs: healthCheckPolicy.Deadline().Milliseconds(),
-		Reattached:            res.Reattached,
-		CABundlePEM:           rt.caBundlePEM(),
-		ServerProof:           pskServerProof,
-	}
-
-	// Issue a workload certificate for every bootstrap and any reconnect that received a new identity
-	if issueCert {
-		if len(payload.WorkloadPubKey) == 0 {
-			return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "registration is missing the workload public key"))
-		}
-		der, notAfter, certErr := rt.issueWorkloadCert(c.hostID, payload.WorkloadPubKey)
-		if certErr != nil {
-			rt.log.ErrorContext(ctx, "Failed to issue workload certificate", slog.Any("error", certErr))
-			return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to issue workload certificate"))
-		}
-		resp.WorkloadCertDER = der
-		resp.CertNotAfterMs = notAfter.UnixMilli()
-	}
-
-	out, err := req.ReplyWith(protocol.KindRegisterHostResponse, resp)
-	if err != nil {
-		return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to encode registration response"))
-	}
 	return out
 }
 
@@ -464,15 +479,20 @@ func (rt *Runtime) handleRenewCert(_ context.Context, c *hostConn, req *protocol
 
 // handleStartDrain marks a host draining before it begins halting its local actors, while keeping its existing placements intact
 func (rt *Runtime) handleStartDrain(parentCtx context.Context, c *hostConn, req *protocol.Envelope) *protocol.Envelope {
-	// Mark the host draining so it is no longer selected for new placement or alarm work by this runtime
-	// ConnectedHostIDs excludes draining hosts and handleLookupActor returns retry-later for any actor resolved onto one
+	// Mark the host draining locally and persist the draining flag conditionally on c.sessionID so a superseded session on an old replica cannot poison a newer session's registration
 	c.setDraining()
 
-	// Persist the draining flag so no runtime replica has the provider place a new actor on the host
 	ctx, cancel := context.WithTimeout(parentCtx, rt.providerRequestTimeout)
 	defer cancel()
-	err := rt.provider.UpdateActorHost(ctx, c.hostID, components.UpdateActorHostReq{Draining: true})
-	if err != nil && !errors.Is(err, components.ErrHostUnregistered) {
+	err := rt.provider.UpdateActorHost(ctx, c.hostID, components.UpdateActorHostReq{
+		Draining:  true,
+		SessionID: c.sessionID,
+	})
+	switch {
+	case errors.Is(err, components.ErrHostSuperseded):
+		c.close(sessionErrorSuperseded, "session superseded on another runtime")
+		return req.ErrorReply(protocol.NewError(protocol.ErrCodeSessionSuperseded, "session has been superseded"))
+	case err != nil && !errors.Is(err, components.ErrHostUnregistered):
 		rt.log.WarnContext(ctx, "Failed to persist host draining state",
 			slog.String("hostId", c.hostID),
 			slog.Any("error", err),
@@ -523,6 +543,7 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 	updateReq := components.UpdateActorHostReq{
 		UpdateLastHealthCheck: true,
 		Retry:                 payload.Retry,
+		SessionID:             c.sessionID,
 	}
 
 	// A non-nil actor type list replaces the host's supported types
@@ -535,9 +556,13 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 	ctx, cancel := context.WithTimeout(parentCtx, rt.providerRequestTimeout)
 	defer cancel()
 	err = rt.provider.UpdateActorHost(ctx, c.hostID, updateReq)
-	if errors.Is(err, components.ErrHostUnregistered) {
+	switch {
+	case errors.Is(err, components.ErrHostSuperseded):
+		c.close(sessionErrorSuperseded, "session superseded on another runtime")
+		return req.ErrorReply(protocol.NewError(protocol.ErrCodeSessionSuperseded, "session has been superseded"))
+	case errors.Is(err, components.ErrHostUnregistered):
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeHostUnregistered, "host registration is no longer valid"))
-	} else if err != nil {
+	case err != nil:
 		rt.log.ErrorContext(ctx, "Failed to persist health check", slog.Any("error", err))
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to persist health check"))
 	}

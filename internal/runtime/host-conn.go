@@ -41,6 +41,9 @@ type hostConn struct {
 	// While draining the host must not be selected for new placement or alarm work
 	draining atomic.Bool
 
+	// registered records that this connection entered HostManager, so dispatch rejects it once superseded or removed
+	registered atomic.Bool
+
 	log *slog.Logger
 }
 

@@ -234,7 +234,7 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 		if req.Retry {
 			// Note: we run this outside of a transaction to avoid 2 extra roundtrips
 			// The extra consistency offered by a transaction is not necessary here
-			ok, err := s.actorHostHealthCheckedWithin(ctx, hostID, s.cfg.HealthCheckPolicy().Budget())
+			ok, err := s.actorHostHealthCheckedWithin(ctx, hostID, req.SessionID, s.cfg.HealthCheckPolicy().Budget())
 			switch {
 			case err != nil:
 				// Fall through to the write, which produces the definitive answer
@@ -245,7 +245,7 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 			}
 		}
 
-		err := s.updateActorHostLastHealthCheck(ctx, hostID, s.db)
+		err := s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, s.db)
 		if err != nil {
 			return fmt.Errorf("failed to update last health check: %w", err)
 		}
@@ -256,7 +256,7 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 	_, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (zero struct{}, rErr error) {
 		// Update the last health check if needed
 		if req.UpdateLastHealthCheck {
-			rErr = s.updateActorHostLastHealthCheck(ctx, hostID, tx)
+			rErr = s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, tx)
 			if rErr != nil {
 				return zero, fmt.Errorf("failed to update last health check: %w", rErr)
 			}
@@ -264,7 +264,7 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 
 		// Mark the host draining, which only applies to a host that is still registered and healthy
 		if req.Draining {
-			rErr = s.setActorHostDraining(ctx, hostID, tx)
+			rErr = s.setActorHostDraining(ctx, hostID, req.SessionID, tx)
 			if rErr != nil {
 				return zero, fmt.Errorf("failed to mark host draining: %w", rErr)
 			}
@@ -285,15 +285,22 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 						SELECT 1 FROM `+s.tablePrefix+`hosts
 						WHERE
 							host_id = ?
+							AND (? = '' OR host_session_id = ?)
 							AND host_last_health_check >= ?
 					)`,
 					hostID,
+					req.SessionID,
+					req.SessionID,
 					now-s.cfg.HostHealthCheckDeadline.Milliseconds(),
 				).Scan(&ok)
 				if rErr != nil {
 					return zero, fmt.Errorf("error checking host health: %w", rErr)
 				}
 				if !ok {
+					if req.SessionID != "" {
+						return zero, s.updateHostMissError(ctx, tx, hostID, req.SessionID, now)
+					}
+
 					// Host doesn't exist, or exists but is un-healthy
 					return zero, components.ErrHostUnregistered
 				}
@@ -317,7 +324,7 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 
 // actorHostHealthCheckedWithin reports whether the host's last health check is within window and the host is still admitted to the cluster
 // The predicates match those of updateActorHostLastHealthCheck so a positive result is one the update would have accepted
-func (s *SQLiteProvider) actorHostHealthCheckedWithin(ctx context.Context, hostID string, window time.Duration) (bool, error) {
+func (s *SQLiteProvider) actorHostHealthCheckedWithin(ctx context.Context, hostID string, sessionID string, window time.Duration) (bool, error) {
 	now := s.clock.Now().UnixMilli()
 
 	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -330,6 +337,7 @@ func (s *SQLiteProvider) actorHostHealthCheckedWithin(ctx context.Context, hostI
 			SELECT 1 FROM `+s.tablePrefix+`hosts
 			WHERE
 				host_id = ?
+				AND (? = '' OR host_session_id = ?)
 				AND host_last_health_check >= ?
 				AND NOT EXISTS (
 					SELECT 1 FROM `+s.tablePrefix+`cluster_config
@@ -338,6 +346,8 @@ func (s *SQLiteProvider) actorHostHealthCheckedWithin(ctx context.Context, hostI
 				)
 		)`,
 		hostID,
+		sessionID,
+		sessionID,
 		now-window.Milliseconds(),
 		now,
 	).Scan(&ok)
@@ -348,7 +358,7 @@ func (s *SQLiteProvider) actorHostHealthCheckedWithin(ctx context.Context, hostI
 	return ok, nil
 }
 
-func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, db querier) error {
+func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, db querier) error {
 	now := s.clock.Now().UnixMilli()
 
 	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -361,6 +371,7 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 			host_last_health_check = ?
 		WHERE
 			host_id = ?
+			AND (? = '' OR host_session_id = ?)
 			AND host_last_health_check >= ?
 			AND NOT EXISTS (
 				SELECT 1 FROM `+s.tablePrefix+`cluster_config
@@ -369,6 +380,8 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 			)`,
 			now,
 			hostID,
+			sessionID,
+			sessionID,
 			now-s.cfg.HostHealthCheckDeadline.Milliseconds(),
 			now,
 		)
@@ -376,15 +389,18 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 		return fmt.Errorf("error executing query: %w", err)
 	}
 
-	// Check how many rows were updated.
-	// Because we added a check for the last health check, if the host hadn't been updated in too long,
-	// it may have been considered un-healthy already, and no row would be updated.
-	// A live exclusive-access lease also blocks the update, which is how a locked cluster evicts running hosts: the failed health check surfaces as ErrHostUnregistered and the host shuts down.
+	// Check how many rows were updated
+	// Because we added a check for the last health check, if the host hadn't been updated in too long, it may have been considered unhealthy already
+	// A live exclusive-access lease also blocks the update, which is how a locked cluster evicts running hosts: the failed health check surfaces as ErrHostUnregistered and the host shuts down
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("error counting affected rows: %w", err)
 	}
 	if affected == 0 {
+		if sessionID != "" {
+			return s.updateHostMissError(ctx, db, hostID, sessionID, now)
+		}
+
 		return components.ErrHostUnregistered
 	}
 
@@ -392,7 +408,7 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 }
 
 // setActorHostDraining marks a registered, healthy host as draining
-func (s *SQLiteProvider) setActorHostDraining(ctx context.Context, hostID string, db querier) error {
+func (s *SQLiteProvider) setActorHostDraining(ctx context.Context, hostID string, sessionID string, db querier) error {
 	now := s.clock.Now().UnixMilli()
 
 	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -403,24 +419,59 @@ func (s *SQLiteProvider) setActorHostDraining(ctx context.Context, hostID string
 		SET host_draining = 1, host_drain_token = ''
 		WHERE
 			host_id = ?
+			AND (? = '' OR host_session_id = ?)
 			AND host_last_health_check >= ?`,
 		hostID,
+		sessionID,
+		sessionID,
 		now-s.cfg.HostHealthCheckDeadline.Milliseconds(),
 	)
 	if err != nil {
 		return fmt.Errorf("error executing query: %w", err)
 	}
 
-	// No row means the host doesn't exist, or exists but is un-healthy
+	// No row means the host does not exist, is unhealthy, or is now owned by a different session
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("error counting affected rows: %w", err)
 	}
 	if affected == 0 {
+		if sessionID != "" {
+			return s.updateHostMissError(ctx, db, hostID, sessionID, now)
+		}
+
 		return components.ErrHostUnregistered
 	}
 
 	return nil
+}
+
+// updateHostMissError distinguishes a healthy host owned by another session (ErrHostSuperseded) from an unregistered, unhealthy, or cluster-locked host (ErrHostUnregistered)
+func (s *SQLiteProvider) updateHostMissError(ctx context.Context, db querier, hostID string, sessionID string, now int64) error {
+	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	var superseded bool
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := db.QueryRowContext(queryCtx,
+		`SELECT EXISTS (
+			SELECT 1 FROM `+s.tablePrefix+`hosts
+			WHERE
+				host_id = ?
+				AND host_last_health_check >= ?
+				AND (host_session_id IS NULL OR host_session_id != ?)
+		)`,
+		hostID,
+		now-s.cfg.HostHealthCheckDeadline.Milliseconds(),
+		sessionID,
+	).Scan(&superseded)
+	if err != nil {
+		return fmt.Errorf("error checking host session ownership: %w", err)
+	}
+
+	if superseded {
+		return components.ErrHostSuperseded
+	}
+	return components.ErrHostUnregistered
 }
 
 func (s *SQLiteProvider) UnregisterHost(ctx context.Context, hostID string, opts components.UnregisterHostOpts) error {

@@ -237,6 +237,8 @@ type UpdateActorHostReq struct {
 	// Actors already active on the host stay resolvable until the host removes them
 	// The flag cannot be cleared through UpdateActorHost: it is reset only when the host registers or reattaches again
 	Draining bool
+	// SessionID, when non-empty, makes the update conditional on the registration still being owned by this session (returning ErrHostSuperseded otherwise)
+	SessionID string
 }
 
 // UnregisterHostOpts contains options for UnregisterHost.

@@ -210,18 +210,22 @@ func (s *runtimeDrainFailover) Run(t *testing.T) {
 	}
 	defer release()
 
-	// Pin Host 0 onto Runtime 0 and place the actor on Host 0 deterministically before bringing Runtime 1 and Host 1 back up
-	s.cluster.Runtime(1).Stop(t)
+	// Stop both hosts while both runtimes are still up so Host 1 unregisters cleanly from the database before we stop Runtime 1 and pin Host 0 onto Runtime 0
 	s.cluster.Host(1).Stop(t)
 	s.cluster.Host(0).Stop(t)
+	s.cluster.Runtime(1).Stop(t)
 	s.cluster.Host(0).Run(t)
 	shared.SetHostLabel(s.cluster.Service(0), "h0")
 
-	env, err := s.cluster.Service(0).Invoke(ctx, drainGuardActorType, actorID, "place", nil)
-	require.NoError(t, err)
 	var owner string
-	err = env.Decode(&owner)
-	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		env, iErr := s.cluster.Service(0).Invoke(ctx, drainGuardActorType, actorID, "place", nil)
+		if iErr != nil {
+			return false
+		}
+		dErr := env.Decode(&owner)
+		return dErr == nil
+	}, 10*time.Second, 50*time.Millisecond, "initial placement on Host 0 should succeed")
 	require.Equal(t, "h0", owner)
 
 	s.cluster.Runtime(1).Run(t)
@@ -256,7 +260,7 @@ func (s *runtimeDrainFailover) Run(t *testing.T) {
 
 	// Before Host 0's health check deadline elapses, Host 1 (via Runtime 1) must not be able to activate a second copy of the actor concurrently
 	probeCtx, probeCancel := context.WithTimeout(ctx, 800*time.Millisecond)
-	_, err = s.cluster.Service(1).Invoke(probeCtx, drainGuardActorType, actorID, "ping", nil)
+	_, err := s.cluster.Service(1).Invoke(probeCtx, drainGuardActorType, actorID, "ping", nil)
 	probeCancel()
 	require.Error(t, err, "surviving runtime must not re-place the actor onto Host 1 while Host 0 is still mid-drain within its health deadline")
 	assert.False(t, s.overlapped.Load(), "actor turns must never overlap across Host 0 and Host 1")

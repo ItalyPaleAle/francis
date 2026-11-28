@@ -214,7 +214,7 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 		if req.Retry {
 			// Note: we run this outside of a transaction to avoid 2 extra roundtrips
 			// The extra consistency offered by a transaction is not necessary here
-			ok, err := p.actorHostHealthCheckedWithin(ctx, hostID, p.cfg.HealthCheckPolicy().Budget())
+			ok, err := p.actorHostHealthCheckedWithin(ctx, hostID, req.SessionID, p.cfg.HealthCheckPolicy().Budget())
 			switch {
 			case err != nil:
 				// Fall through to the write, which produces the definitive answer
@@ -225,7 +225,7 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 			}
 		}
 
-		err := p.updateActorHostLastHealthCheck(ctx, hostID, p.db)
+		err := p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, p.db)
 		if err != nil {
 			return fmt.Errorf("failed to update last health check: %w", err)
 		}
@@ -236,7 +236,7 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 	_, err := postgrestransactions.ExecuteInTransaction(ctx, p.log, p.db, p.timeout, func(ctx context.Context, tx pgx.Tx) (zero struct{}, rErr error) {
 		// Update the last health check if needed
 		if req.UpdateLastHealthCheck {
-			rErr = p.updateActorHostLastHealthCheck(ctx, hostID, tx)
+			rErr = p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, tx)
 			if rErr != nil {
 				return zero, fmt.Errorf("failed to update last health check: %w", rErr)
 			}
@@ -244,7 +244,7 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 
 		// Mark the host draining, which only applies to a host that is still registered and healthy
 		if req.Draining {
-			rErr = p.setActorHostDraining(ctx, hostID, tx)
+			rErr = p.setActorHostDraining(ctx, hostID, req.SessionID, tx)
 			if rErr != nil {
 				return zero, fmt.Errorf("failed to mark host draining: %w", rErr)
 			}
@@ -264,15 +264,21 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 						SELECT 1 FROM `+p.tablePrefix+`hosts
 						WHERE
 							host_id = $1
+							AND ($3 = '' OR host_session_id = $3)
 							AND host_last_health_check >= ((now() AT TIME ZONE 'utc') - $2::interval)
 					)`,
 					hostID,
 					p.cfg.HostHealthCheckDeadline,
+					req.SessionID,
 				).Scan(&ok)
 				if rErr != nil {
 					return zero, fmt.Errorf("error checking host health: %w", rErr)
 				}
 				if !ok {
+					if req.SessionID != "" {
+						return zero, p.updateHostMissError(ctx, tx, hostID, req.SessionID)
+					}
+
 					// Host doesn't exist, or exists but is un-healthy
 					return zero, components.ErrHostUnregistered
 				}
@@ -296,7 +302,7 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 
 // actorHostHealthCheckedWithin reports whether the host's last health check is within window and the host is still admitted to the cluster
 // The predicates match those of updateActorHostLastHealthCheck so a positive result is one the update would have accepted
-func (p *PostgresProvider) actorHostHealthCheckedWithin(ctx context.Context, hostID string, window time.Duration) (bool, error) {
+func (p *PostgresProvider) actorHostHealthCheckedWithin(ctx context.Context, hostID string, sessionID string, window time.Duration) (bool, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
@@ -307,6 +313,7 @@ func (p *PostgresProvider) actorHostHealthCheckedWithin(ctx context.Context, hos
 			SELECT 1 FROM `+p.tablePrefix+`hosts
 			WHERE
 				host_id = $1
+				AND ($3 = '' OR host_session_id = $3)
 				AND host_last_health_check >= ((now() AT TIME ZONE 'utc') - $2::interval)
 				AND NOT EXISTS (
 					SELECT 1 FROM `+p.tablePrefix+`cluster_config
@@ -316,6 +323,7 @@ func (p *PostgresProvider) actorHostHealthCheckedWithin(ctx context.Context, hos
 		)`,
 		hostID,
 		window,
+		sessionID,
 	).Scan(&ok)
 	if err != nil {
 		return false, fmt.Errorf("error executing query: %w", err)
@@ -324,7 +332,7 @@ func (p *PostgresProvider) actorHostHealthCheckedWithin(ctx context.Context, hos
 	return ok, nil
 }
 
-func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, db postgresadapter.PGXQuerier) error {
+func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, db postgresadapter.PGXQuerier) error {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
@@ -335,6 +343,7 @@ func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, h
 			host_last_health_check = now() AT TIME ZONE 'utc'
 		WHERE
 			host_id = $1
+			AND ($3 = '' OR host_session_id = $3)
 			AND host_last_health_check >= ((now() AT TIME ZONE 'utc') - $2::interval)
 			AND NOT EXISTS (
 				SELECT 1 FROM `+p.tablePrefix+`cluster_config
@@ -343,16 +352,20 @@ func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, h
 			)`,
 			hostID,
 			p.cfg.HostHealthCheckDeadline,
+			sessionID,
 		)
 	if err != nil {
 		return fmt.Errorf("error executing query: %w", err)
 	}
 
-	// Check how many rows were updated.
-	// Because we added a check for the last health check, if the host hadn't been updated in too long,
-	// it may have been considered un-healthy already, and no row would be updated.
-	// A live exclusive-access lease also blocks the update, which is how a locked cluster evicts running hosts: the failed health check surfaces as ErrHostUnregistered and the host shuts down.
+	// Check how many rows were updated
+	// Because we added a check for the last health check, if the host hadn't been updated in too long, it may have been considered unhealthy already
+	// A live exclusive-access lease also blocks the update, which is how a locked cluster evicts running hosts: the failed health check surfaces as ErrHostUnregistered and the host shuts down
 	if res.RowsAffected() == 0 {
+		if sessionID != "" {
+			return p.updateHostMissError(ctx, db, hostID, sessionID)
+		}
+
 		return components.ErrHostUnregistered
 	}
 
@@ -360,7 +373,7 @@ func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, h
 }
 
 // setActorHostDraining marks a registered, healthy host as draining
-func (p *PostgresProvider) setActorHostDraining(ctx context.Context, hostID string, db postgresadapter.PGXQuerier) error {
+func (p *PostgresProvider) setActorHostDraining(ctx context.Context, hostID string, sessionID string, db postgresadapter.PGXQuerier) error {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
@@ -369,20 +382,54 @@ func (p *PostgresProvider) setActorHostDraining(ctx context.Context, hostID stri
 		SET host_draining = true, host_drain_token = ''
 		WHERE
 			host_id = $1
+			AND ($3 = '' OR host_session_id = $3)
 			AND host_last_health_check >= ((now() AT TIME ZONE 'utc') - $2::interval)`,
 		hostID,
 		p.cfg.HostHealthCheckDeadline,
+		sessionID,
 	)
 	if err != nil {
 		return fmt.Errorf("error executing query: %w", err)
 	}
 
-	// No row means the host doesn't exist or exists but is un-healthy
+	// No row means the host does not exist, is unhealthy, or is now owned by a different session
 	if res.RowsAffected() == 0 {
+		if sessionID != "" {
+			return p.updateHostMissError(ctx, db, hostID, sessionID)
+		}
+
 		return components.ErrHostUnregistered
 	}
 
 	return nil
+}
+
+// updateHostMissError distinguishes a healthy host owned by another session (ErrHostSuperseded) from an unregistered, unhealthy, or cluster-locked host (ErrHostUnregistered)
+func (p *PostgresProvider) updateHostMissError(ctx context.Context, db postgresadapter.PGXQuerier, hostID string, sessionID string) error {
+	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	var superseded bool
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := db.QueryRow(queryCtx,
+		`SELECT EXISTS (
+			SELECT 1 FROM `+p.tablePrefix+`hosts
+			WHERE
+				host_id = $1
+				AND host_last_health_check >= ((now() AT TIME ZONE 'utc') - $2::interval)
+				AND host_session_id IS DISTINCT FROM $3
+		)`,
+		hostID,
+		p.cfg.HostHealthCheckDeadline,
+		sessionID,
+	).Scan(&superseded)
+	if err != nil {
+		return fmt.Errorf("error checking host session ownership: %w", err)
+	}
+
+	if superseded {
+		return components.ErrHostSuperseded
+	}
+	return components.ErrHostUnregistered
 }
 
 func (p *PostgresProvider) UnregisterHost(ctx context.Context, hostID string, opts components.UnregisterHostOpts) error {

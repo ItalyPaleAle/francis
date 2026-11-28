@@ -4,17 +4,49 @@ import (
 	"sync"
 )
 
+type hostRegLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // HostManager tracks the hosts currently connected to this runtime replica, keyed by host ID
 // It is the in-memory source of truth for which hosts this runtime owns sessions for
 type HostManager struct {
 	mu    sync.RWMutex
 	hosts map[string]*hostConn
+
+	regLocksMu sync.Mutex
+	regLocks   map[string]*hostRegLock
 }
 
 // NewHostManager returns an empty HostManager
 func NewHostManager() *HostManager {
 	return &HostManager{
-		hosts: make(map[string]*hostConn),
+		hosts:    make(map[string]*hostConn),
+		regLocks: make(map[string]*hostRegLock),
+	}
+}
+
+// LockRegistration serializes concurrent reattach handshakes for the same host ID so DB session commits and HostManager registration occur in the same order
+func (m *HostManager) LockRegistration(hostID string) func() {
+	m.regLocksMu.Lock()
+	entry, ok := m.regLocks[hostID]
+	if !ok {
+		entry = &hostRegLock{}
+		m.regLocks[hostID] = entry
+	}
+	entry.refs++
+	m.regLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.regLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(m.regLocks, hostID)
+		}
+		m.regLocksMu.Unlock()
 	}
 }
 
@@ -22,6 +54,8 @@ func NewHostManager() *HostManager {
 // If a different session already existed for the host, it is returned so the caller can close the superseded one
 // The newest valid session always wins
 func (m *HostManager) Register(c *hostConn) (superseded *hostConn) {
+	c.registered.Store(true)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 

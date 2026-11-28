@@ -154,6 +154,10 @@ func classifyOperation(method string, err error) operationDisposition {
 		if errors.Is(err, components.ErrHostUnregistered) || errors.Is(err, components.ErrHostSuperseded) {
 			return operationExpected
 		}
+	case "UpdateActorHost":
+		if errors.Is(err, components.ErrHostSuperseded) {
+			return operationExpected
+		}
 	case "GetHostDetails", "ClearHostDraining":
 		if errors.Is(err, components.ErrHostUnregistered) {
 			return operationExpected

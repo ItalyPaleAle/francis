@@ -364,6 +364,7 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 	p.Mu.RLock()
 	h, ok := p.Hosts[hostID]
 	healthy := ok && p.IsHostHealthy(h)
+	superseded := healthy && req.SessionID != "" && h.SessionID != req.SessionID
 
 	// A live exclusive-access lease blocks the health-check update, which is how a locked cluster evicts running hosts: the failed health check surfaces as ErrHostUnregistered and the host shuts down
 	leaseBlocksHealthCheck := req.UpdateLastHealthCheck && p.Cluster.LeaseLive(nowMs)
@@ -374,10 +375,15 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 	)
 	// A retry does not need another write when the last committed health check is already fresh enough
 	// Keeping this behavior uniform lets callers use the same retry contract with every provider
-	healthCheckFresh := req.Retry && req.UpdateLastHealthCheck && req.ActorTypes == nil && !req.Draining &&
-		healthy && p.Clock.Since(h.LastHealthCheck) <= p.Cfg.HealthCheckPolicy().Budget()
+	healthCheckFresh := req.Retry &&
+		req.UpdateLastHealthCheck &&
+		req.ActorTypes == nil &&
+		!req.Draining &&
+		healthy &&
+		!superseded &&
+		p.Clock.Since(h.LastHealthCheck) <= p.Cfg.HealthCheckPolicy().Budget()
 
-	if healthy {
+	if healthy && !superseded && !leaseBlocksHealthCheck {
 		// Update last health check if requested
 		// We clone the host instead of mutating it in place, so nothing changes in memory until the change has been persisted
 		if req.UpdateLastHealthCheck || req.Draining {
@@ -414,7 +420,9 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 	}
 	p.Mu.RUnlock()
 
-	if !healthy || leaseBlocksHealthCheck {
+	if superseded {
+		return components.ErrHostSuperseded
+	} else if !healthy || leaseBlocksHealthCheck {
 		// Host doesn't exist, exists but is un-healthy, or is being evicted by a live exclusive-access lease
 		return components.ErrHostUnregistered
 	}

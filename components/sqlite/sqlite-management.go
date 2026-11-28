@@ -160,7 +160,7 @@ func (s *SQLiteProvider) MarkHostDraining(ctx context.Context, req components.Ma
 		}
 		if draining != 0 {
 			res.AlreadyDraining = true
-			txErr = s.setActorHostDraining(ctx, req.HostID, tx)
+			txErr = s.setActorHostDraining(ctx, req.HostID, "", tx)
 			return res, txErr
 		}
 
