@@ -82,9 +82,36 @@ func (s Suite) TestClusterAdmission(t *testing.T) {
 		require.ErrorIs(t, err, components.ErrMaxHostsMismatch)
 
 		// Once the cluster is empty, the new limit can be claimed
-		require.NoError(t, s.p.AdvanceClock(2*time.Minute))
+		err = s.p.AdvanceClock(2 * time.Minute)
+		require.NoError(t, err)
 		_, err = s.p.RegisterHost(t.Context(), clusterRegisterReq("10.0.0.2:1000"))
 		require.NoError(t, err)
+	})
+
+	t.Run("reattach fallback enforces host limit and limit agreement", func(t *testing.T) {
+		err := s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+		maxHosts.SetMaxHosts(1)
+
+		res, err := s.p.RegisterHost(t.Context(), clusterRegisterReq("10.0.0.1:1000"))
+		require.NoError(t, err)
+
+		// A live reattach to the existing host ID succeeds at the limit
+		reattachReq := clusterRegisterReq("10.0.0.1:1000")
+		reattachReq.ExistingHostID = res.HostID
+		reattachRes, err := s.p.RegisterHost(t.Context(), reattachReq)
+		require.NoError(t, err)
+		assert.True(t, reattachRes.Reattached)
+
+		// A fallback reattach with an unknown or expired ExistingHostID must still enforce MaxHosts and limit agreement
+		fallbackFull := clusterRegisterReq("10.0.0.2:1000")
+		fallbackFull.ExistingHostID = "00000000-0000-7000-8000-000000000000"
+		_, err = s.p.RegisterHost(t.Context(), fallbackFull)
+		require.ErrorIs(t, err, components.ErrClusterFull)
+
+		maxHosts.SetMaxHosts(2)
+		_, err = s.p.RegisterHost(t.Context(), fallbackFull)
+		require.ErrorIs(t, err, components.ErrMaxHostsMismatch)
 	})
 
 	t.Run("exclusive lease blocks registration and evicts hosts", func(t *testing.T) {

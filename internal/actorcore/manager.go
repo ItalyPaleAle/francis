@@ -495,6 +495,20 @@ func (m *Manager) AbandonAll() error {
 	return m.haltSnapshot(snapshot, true)
 }
 
+// HaltAllUserActors gracefully halts every non-built-in actor active on the host so Service.HaltAll never interrupts framework-managed built-in actors
+func (m *Manager) HaltAllUserActors() error {
+	var snapshot []*ActiveActor
+	for _, act := range m.Actors.Iterator() {
+		if act == nil || ref.IsBuiltInActorType(act.ActorType()) {
+			continue
+		}
+
+		snapshot = append(snapshot, act)
+	}
+
+	return m.haltSnapshot(snapshot, false)
+}
+
 func (m *Manager) haltAll(abandon bool) error {
 	var snapshot []*ActiveActor
 	for _, act := range m.Actors.Iterator() {

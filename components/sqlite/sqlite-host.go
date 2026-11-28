@@ -173,7 +173,12 @@ func (s *SQLiteProvider) reattachHost(ctx context.Context, req components.Regist
 			activeHostID = req.ExistingHostID
 			reattached = true
 		} else {
-			// The existing registration was not found (already cleaned up): create a new one
+			// Falling back to a brand-new registration adds a host, so enforce full cluster admission (exclusive lease, MaxHosts, and limit agreement)
+			err = s.enforceClusterAdmission(ctx, tx, now)
+			if err != nil {
+				return zero, err
+			}
+
 			queryCtx, cancel = context.WithTimeout(ctx, s.timeout)
 			defer cancel()
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input

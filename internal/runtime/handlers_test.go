@@ -576,3 +576,28 @@ func TestFailedRegistrationMissingPubKeyDoesNotLeakInHostManager(t *testing.T) {
 	requireError(t, resp, protocol.ErrCodeBadRequest)
 	assert.Zero(t, rt.hosts.Count(), "failed registration must not leak a hostConn in HostManager")
 }
+
+func TestHandleRegisterRejectsMalformedAddresses(t *testing.T) {
+	rt, _ := newTestRuntime(t)
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	for _, bad := range []protocol.RegisterHostRequest{
+		{Address: "127.0.0.1:7000/runtime/v1/peer#"},
+		{Address: "127.0.0.1:7000?foo=bar"},
+		{Address: "0.0.0.0:7000"},
+		{Address: "[::]:7000"},
+		{Address: "127.0.0.1:0"},
+		{
+			Address:    "client-only-123.invalid:0",
+			ActorTypes: []protocol.ActorHostType{{ActorType: "T"}},
+		},
+	} {
+		bad.Auth = protocol.RegisterAuth{Method: "psk"}
+		bad.WorkloadPubKey = pub
+		req, reqErr := protocol.NewRequest(protocol.KindRegisterHost, bad)
+		require.NoError(t, reqErr)
+		resp := rt.handleRegister(t.Context(), &hostConn{}, req, nil, []byte("proof"))
+		requireError(t, resp, protocol.ErrCodeBadRequest)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/italypaleale/francis/internal/builtinkey"
 	"github.com/italypaleale/francis/internal/ref"
 )
 
@@ -281,9 +282,29 @@ func (s *Service) dispatch(ctx context.Context, actorType string, actorID string
 	return s.host.Dispatch(ctx, actorType, actorID, method, input, properties)
 }
 
-// GetJob returns the information for a job by its ID, spanning both live and terminal jobs.
-// Returns ErrJobNotFound if the job cannot be found.
+// GetJob returns the information for a job by its ID, spanning both live and terminal jobs
+// Returns ErrJobNotFound if the job cannot be found, or ErrActorTypeReserved if it belongs to a built-in actor
 func (s *Service) GetJob(ctx context.Context, jobID string) (JobInfo, error) {
+	info, err := s.getJob(ctx, jobID)
+	if err != nil {
+		return JobInfo{}, err
+	}
+
+	if ref.IsBuiltInActorType(info.ActorType) {
+		return JobInfo{}, ErrActorTypeReserved
+	}
+
+	return info, nil
+}
+
+// BuiltInGetJob returns a job by ID without filtering out built-in actor types, reserved for framework-internal packages
+func BuiltInGetJob(key builtinkey.Key, ctx context.Context, s *Service, jobID string) (JobInfo, error) {
+	key.MustBeValid()
+
+	return s.getJob(ctx, jobID)
+}
+
+func (s *Service) getJob(ctx context.Context, jobID string) (JobInfo, error) {
 	if !s.ready() {
 		return JobInfo{}, ErrServiceNotInitialized
 	}
@@ -328,10 +349,30 @@ func (s *Service) deleteJob(ctx context.Context, actorType string, actorID strin
 	return s.host.DeleteJob(ctx, actorType, actorID, jobID, opts...)
 }
 
-// RetryJob re-dispatches a dead-lettered job, scheduled to run as soon as possible.
-// It returns the ID of the newly dispatched job and removes the dead-letter record.
-// Returns ErrJobNotFound if the dead job cannot be found.
+// RetryJob re-dispatches a dead-lettered job, scheduled to run as soon as possible
+// It returns the ID of the newly dispatched job and removes the dead-letter record
+// Returns ErrJobNotFound if the dead job cannot be found, or ErrActorTypeReserved if it belongs to a built-in actor
 func (s *Service) RetryJob(ctx context.Context, jobID string) (newJobID string, err error) {
+	info, err := s.getJob(ctx, jobID)
+	if err != nil {
+		return "", err
+	}
+
+	if ref.IsBuiltInActorType(info.ActorType) {
+		return "", ErrActorTypeReserved
+	}
+
+	return s.retryJob(ctx, jobID)
+}
+
+// BuiltInRetryJob retries a dead-lettered job without filtering out built-in actor types, reserved for framework-internal packages
+func BuiltInRetryJob(key builtinkey.Key, ctx context.Context, s *Service, jobID string) (string, error) {
+	key.MustBeValid()
+
+	return s.retryJob(ctx, jobID)
+}
+
+func (s *Service) retryJob(ctx context.Context, jobID string) (string, error) {
 	if !s.ready() {
 		return "", ErrServiceNotInitialized
 	}

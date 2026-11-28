@@ -1,15 +1,13 @@
 package actorcore
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 
-	msgpack "github.com/vmihailenco/msgpack/v5"
-
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/types"
 )
 
 // ErrCapacityExhausted is returned by RunOccurrence when the actor type's capacity group is full on this host
@@ -85,15 +83,12 @@ func (m *Manager) RunJobFailed(ctx context.Context, r ref.ActorRef, jobID string
 	return err
 }
 
-// dataEnvelope wraps MessagePack data in an envelope the actor can decode, and returns a function that releases it once the actor is done
+// dataEnvelope wraps MessagePack data in a multi-read envelope so hooks such as WithAccept and the main handler can both decode the payload
 // Empty data is left as a nil envelope, since there is nothing to decode from it
 func dataEnvelope(data []byte) (actor.Envelope, func()) {
 	if len(data) == 0 {
 		return nil, func() {}
 	}
 
-	// The MessagePack decoder satisfies the Envelope interface
-	dec := msgpack.GetDecoder()
-	dec.Reset(bytes.NewReader(data))
-	return dec, func() { msgpack.PutDecoder(dec) }
+	return types.MsgpackEnvelope(data), func() {}
 }

@@ -421,10 +421,15 @@ func (c *Client) guard(address string, session *webtransport.Session) (*webtrans
 // dial opens a new WebTransport session to the peer at address
 // Mutual authentication is performed by the TLS layer: the dialer presents the host's workload certificate and verifies the peer's
 func (c *Client) dial(ctx context.Context, address string) (*webtransport.Session, error) {
+	dialURL, err := FormatDialURL(address, c.connectPath)
+	if err != nil {
+		return nil, err
+	}
+
 	dialCtx, cancel := context.WithTimeout(ctx, c.dialTimeout)
 	defer cancel()
 
-	rsp, session, err := c.transport.Dial(dialCtx, "https://"+address+c.connectPath, nil)
+	rsp, session, err := c.transport.Dial(dialCtx, dialURL, nil)
 	// The dialer lazily initializes its transport on the first Dial, so record that it is now safe to close
 	c.dialed.Store(true)
 	if err != nil {

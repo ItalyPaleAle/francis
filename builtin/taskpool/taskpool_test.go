@@ -87,6 +87,14 @@ func TestNew(t *testing.T) {
 		_, err := New("media", WithHandler(noop), WithCapability("gpu"), WithCapability("gpu"))
 		require.Error(t, err)
 	})
+
+	t.Run("rejects dot in pool name or capability", func(t *testing.T) {
+		_, err := New("media.gpu", WithHandler(noop))
+		require.Error(t, err)
+
+		_, err = New("media", WithHandler(noop), WithCapability("v1.gpu"))
+		require.Error(t, err)
+	})
 }
 
 func TestCapabilityFromType(t *testing.T) {

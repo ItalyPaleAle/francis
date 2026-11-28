@@ -30,6 +30,8 @@ type fakeHost struct {
 	listStatesErr  error
 	listStatesType string
 	listStatesOpts *ListStatesOpts
+
+	jobs map[string]JobInfo
 }
 
 func (f *fakeHost) Invoke(context.Context, string, string, string, any, ...InvokeOption) (Envelope, error) {
@@ -76,7 +78,14 @@ func (f *fakeHost) Dispatch(context.Context, string, string, string, any, JobPro
 	return "", false, nil
 }
 
-func (f *fakeHost) GetJob(context.Context, string) (JobInfo, error) {
+func (f *fakeHost) GetJob(_ context.Context, jobID string) (JobInfo, error) {
+	if f.jobs != nil {
+		info, ok := f.jobs[jobID]
+		if !ok {
+			return JobInfo{}, ErrJobNotFound
+		}
+		return info, nil
+	}
 	return JobInfo{}, nil
 }
 
@@ -84,8 +93,8 @@ func (f *fakeHost) ListJobs(context.Context, string, string) ([]JobInfo, error) 
 	return nil, nil
 }
 
-func (f *fakeHost) RetryJob(context.Context, string) (string, error) {
-	return "", nil
+func (f *fakeHost) RetryJob(_ context.Context, jobID string) (string, error) {
+	return "retried-" + jobID, nil
 }
 
 func (f *fakeHost) DeleteJob(context.Context, string, string, string, ...DeleteJobOption) error {
@@ -337,6 +346,14 @@ func TestBuiltInKeyGatesRejectZeroKey(t *testing.T) {
 		var listOpts ListStatesOpts
 		listOpts.SetWorkflowLabels(zero, components.WorkflowLabels{Status: "running"})
 	})
+
+	assert.Panics(t, func() {
+		_, _ = BuiltInGetJob(zero, context.Background(), &Service{}, "j1")
+	})
+
+	assert.Panics(t, func() {
+		_, _ = BuiltInRetryJob(zero, context.Background(), &Service{}, "j1")
+	})
 }
 
 // TestClientRejectsReservedMethod verifies the public client refuses to invoke a reserved framework lifecycle method (such as bootstrap), while the privileged built-in client is allowed to drive it
@@ -456,4 +473,44 @@ func TestClientListStatesErrors(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "w2")
 	})
+}
+
+func TestJobGuardsReadOnlyAndBuiltInScoping(t *testing.T) {
+	builtInType := ref.BuiltInActorTypePrefix + "taskpool.media"
+	host := &fakeHost{
+		jobs: map[string]JobInfo{
+			"own-job":     {JobID: "own-job", ActorType: "widget", ActorID: "w1", Status: JobStatusDeadLettered},
+			"other-job":   {JobID: "other-job", ActorType: "widget", ActorID: "w2", Status: JobStatusDeadLettered},
+			"builtin-job": {JobID: "builtin-job", ActorType: builtInType, ActorID: "t1", Status: JobStatusDeadLettered},
+		},
+	}
+	svc := NewService(host)
+	c := NewActorClient[int]("widget", "w1", svc)
+
+	// Read-only Peek contexts reject DeleteJob and RetryJob
+	roCtx := types.WithReadOnly(t.Context())
+	err := c.DeleteJob(roCtx, "own-job")
+	require.ErrorIs(t, err, ErrReadOnly)
+	_, err = c.RetryJob(roCtx, "own-job")
+	require.ErrorIs(t, err, ErrReadOnly)
+
+	// Client.GetJob and Client.RetryJob are scoped to (c.actorType, c.actorID)
+	info, err := c.GetJob(t.Context(), "own-job")
+	require.NoError(t, err)
+	assert.Equal(t, "own-job", info.JobID)
+
+	_, err = c.GetJob(t.Context(), "other-job")
+	require.ErrorIs(t, err, ErrJobNotFound)
+	_, err = c.RetryJob(t.Context(), "other-job")
+	require.ErrorIs(t, err, ErrJobNotFound)
+
+	newID, err := c.RetryJob(t.Context(), "own-job")
+	require.NoError(t, err)
+	assert.Equal(t, "retried-own-job", newID)
+
+	// Public Service.GetJob and Service.RetryJob reject built-in actor jobs with ErrActorTypeReserved
+	_, err = svc.GetJob(t.Context(), "builtin-job")
+	require.ErrorIs(t, err, ErrActorTypeReserved)
+	_, err = svc.RetryJob(t.Context(), "builtin-job")
+	require.ErrorIs(t, err, ErrActorTypeReserved)
 }

@@ -169,3 +169,13 @@ func Peek(ctx context.Context, svc *actor.Service, bareActorType string, actorID
 	client := actor.NewBuiltInActorClient[any](builtinkey.New(), fullType, actorID, svc)
 	return client.Peek(ctx, fullType, actorID, method, payload)
 }
+
+// GetJob looks up a job by ID through the privileged built-in entrypoint
+func GetJob(ctx context.Context, svc *actor.Service, jobID string) (actor.JobInfo, error) {
+	return actor.BuiltInGetJob(builtinkey.New(), ctx, svc, jobID)
+}
+
+// RetryJob retries a dead-lettered job by ID through the privileged built-in entrypoint
+func RetryJob(ctx context.Context, svc *actor.Service, jobID string) (string, error) {
+	return actor.BuiltInRetryJob(builtinkey.New(), ctx, svc, jobID)
+}

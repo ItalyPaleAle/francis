@@ -15,7 +15,7 @@ import (
 // A Client is bound to a single activation: it must not be shared across goroutines and must not be reused across activations.
 // It is, however, shared across every turn of that activation (including concurrent Peek turns).
 // GetState caches the fetched value in-memory so repeated calls avoid redundant store reads.
-// SetState, DeleteState, SetAlarm, DeleteAlarm, and Dispatch return ErrReadOnly when called from within a Peek/PeekStream invocation, since Peek must not mutate the actor.
+// Methods that mutate state (e.g. SetState, SetAlarm, Dispatch, etc) return ErrReadOnly when called from within a Peek/PeekStream invocation, since Peek must not mutate the actor
 type Client[T any] interface {
 	// SetState saves the actor's state.
 	SetState(ctx context.Context, state T, opts *SetStateOpts) error
@@ -284,9 +284,22 @@ func (c *client[T]) Dispatch(ctx context.Context, method string, input any, opts
 	return c.service.dispatch(ctx, c.actorType, c.actorID, method, input, opts...)
 }
 
-// GetJob returns the information for a job by its ID, spanning both live and dead-lettered jobs.
+// GetJob returns the information for one of the current actor's jobs by its ID, spanning both live and dead-lettered jobs
 func (c *client[T]) GetJob(ctx context.Context, jobID string) (JobInfo, error) {
-	return c.service.GetJob(ctx, jobID)
+	if !c.canTarget(c.actorType) {
+		return JobInfo{}, ErrActorTypeReserved
+	}
+
+	info, err := c.service.getJob(ctx, jobID)
+	if err != nil {
+		return JobInfo{}, err
+	}
+
+	if info.ActorType != c.actorType || info.ActorID != c.actorID {
+		return JobInfo{}, ErrJobNotFound
+	}
+
+	return info, nil
 }
 
 // ListJobs returns all of the current actor's jobs,including running ones and any terminal record still retained.
@@ -303,13 +316,32 @@ func (c *client[T]) DeleteJob(ctx context.Context, jobID string, opts ...DeleteJ
 	if !c.canTarget(c.actorType) {
 		return ErrActorTypeReserved
 	}
+	if types.IsReadOnly(ctx) {
+		return ErrReadOnly
+	}
 
 	return c.service.deleteJob(ctx, c.actorType, c.actorID, jobID, opts...)
 }
 
-// RetryJob re-dispatches a dead-lettered job and returns the new job ID.
+// RetryJob re-dispatches one of the current actor's dead-lettered jobs and returns the new job ID
 func (c *client[T]) RetryJob(ctx context.Context, jobID string) (newJobID string, err error) {
-	return c.service.RetryJob(ctx, jobID)
+	if !c.canTarget(c.actorType) {
+		return "", ErrActorTypeReserved
+	}
+	if types.IsReadOnly(ctx) {
+		return "", ErrReadOnly
+	}
+
+	info, err := c.service.getJob(ctx, jobID)
+	if err != nil {
+		return "", err
+	}
+
+	if info.ActorType != c.actorType || info.ActorID != c.actorID {
+		return "", ErrJobNotFound
+	}
+
+	return c.service.retryJob(ctx, jobID)
 }
 
 // Halt the current actor upon returning.

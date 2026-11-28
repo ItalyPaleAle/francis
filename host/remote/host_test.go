@@ -1024,7 +1024,29 @@ func TestHostRemoteClientOnly(t *testing.T) {
 		require.NoError(t, err)
 
 		var out string
-		require.NoError(t, res.Decode(&out))
+		err = res.Decode(&out)
+		require.NoError(t, err)
 		assert.Equal(t, "echo:hi", out)
+	})
+
+	t.Run("multiple client-only hosts can connect concurrently", func(t *testing.T) {
+		client2, err := NewHost(
+			WithRuntimeAddresses(runtimeAddr),
+			WithHostBootstrapPSK(testHostPSK),
+			WithUnsafeNoPinnedCA(),
+			WithClientOnly(),
+			WithLogger(slog.New(slog.DiscardHandler)))
+		require.NoError(t, err)
+
+		runRemoteHost(t, client2)
+		require.NotEmpty(t, client2.HostID())
+		assert.NotEqual(t, client.HostID(), client2.HostID())
+
+		res, err := client2.Service().Invoke(t.Context(), "T", "a2", "echo", "from-client2")
+		require.NoError(t, err)
+		var out string
+		err = res.Decode(&out)
+		require.NoError(t, err)
+		assert.Equal(t, "echo:from-client2", out)
 	})
 }

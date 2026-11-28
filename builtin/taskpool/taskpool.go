@@ -70,7 +70,7 @@ func New(name string, opts ...Option) (*TaskPool, error) {
 		return nil, errors.New("task pool name is required")
 	}
 
-	err := ref.ValidateComponents(name)
+	err := validatePoolComponent(name)
 	if err != nil {
 		return nil, fmt.Errorf("invalid task pool name: %w", err)
 	}
@@ -99,7 +99,7 @@ func New(name string, opts ...Option) (*TaskPool, error) {
 		if capName == "" {
 			return nil, errors.New("capability name must not be empty")
 		}
-		err = ref.ValidateComponents(capName)
+		err = validatePoolComponent(capName)
 		if err != nil {
 			return nil, fmt.Errorf("invalid capability %q: %w", capName, err)
 		}
@@ -188,6 +188,30 @@ func (p *TaskPool) Singleton() bool {
 // Registrations returns every reserved actor type the pool registers: the base queue plus one per advertised capability, all sharing the pool's capacity group
 func (p *TaskPool) Registrations() []builtinactor.BuiltInActorRegistration {
 	return p.registrations
+}
+
+// validatePoolComponent checks a pool name or capability that becomes part of a registered actor type, rejecting '.' so base names and capability suffixes never collide
+func validatePoolComponent(s string) error {
+	err := ref.ValidateComponents(s)
+	if err != nil {
+		return err
+	}
+
+	if strings.ContainsRune(s, '.') {
+		return errors.New("must not contain '.'")
+	}
+
+	return nil
+}
+
+// ownsActorType reports whether fullType is the base queue or a capability queue belonging to this pool
+func (p *TaskPool) ownsActorType(fullType string) bool {
+	if !strings.HasPrefix(fullType, ref.BuiltInActorTypePrefix) {
+		return false
+	}
+
+	bareType := strings.TrimPrefix(fullType, ref.BuiltInActorTypePrefix)
+	return bareType == p.baseType || strings.HasPrefix(bareType, p.baseType+".")
 }
 
 // capabilityFromType maps a full reserved actor type back to the capability it serves, returning an empty string for the base queue

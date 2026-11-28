@@ -1,7 +1,6 @@
 package actorcore
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -482,13 +481,10 @@ func (m *Manager) peerInvokeObjectCore(ctx context.Context, resolver PlacementRe
 	r := ref.NewActorRef(req.ActorType, req.ActorID)
 
 	invoke := func(invokeCtx context.Context, act *ActiveActor) (rRes any, rErr error) {
-		// Decode the argument straight off the wire: the MessagePack decoder satisfies the Envelope interface
+		// Wrap the wire payload in a repeatable MessagePack envelope so the actor can decode it more than once if needed
 		var data actor.Envelope
 		if len(req.Data) > 0 {
-			dec := msgpack.GetDecoder()
-			dec.Reset(bytes.NewReader(req.Data))
-			defer msgpack.PutDecoder(dec)
-			data = dec
+			data = types.MsgpackEnvelope(req.Data)
 		}
 
 		// Stamp the request ID into the context so the actor can detect duplicates

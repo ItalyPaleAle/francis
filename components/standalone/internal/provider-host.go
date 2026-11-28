@@ -8,6 +8,7 @@ import (
 	"uuid"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/internal/clusterstate"
 	"github.com/italypaleale/francis/internal/ref"
 )
 
@@ -126,9 +127,17 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		exists = false
 	}
 
-	// Reject a reattach while an exclusive-access lease is held, so a locked cluster stays empty
-	// A reattach never adds a host beyond the limit, so the host count and limit agreement are not re-checked here
-	leaseLive := p.Cluster.LeaseLive(nowMs)
+	// A live reattach checks only the exclusive-access lease, whereas falling back to a fresh registration enforces full cluster admission
+	var (
+		leaseLive    bool
+		clusterClaim *clusterstate.State
+		admissionErr error
+	)
+	if exists {
+		leaseLive = p.Cluster.LeaseLive(nowMs)
+	} else {
+		clusterClaim, admissionErr = p.checkClusterAdmission(nowMs)
+	}
 
 	// Detect an address conflict with a different, healthy host
 	// Unhealthy hosts at the same address are cleaned up below, so they do not block reattachment
@@ -145,7 +154,7 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		joinTokenApply func()
 		joinTokenErr   error
 	)
-	if !leaseLive && !conflict {
+	if !leaseLive && admissionErr == nil && !conflict {
 		joinTokenApply, joinTokenErr = p.stageConsumeJoinToken(req.JoinToken, req.JoinTokenExpiresAt, now, changes)
 	}
 
@@ -159,7 +168,7 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		oldAddress         string
 		newHats            []*HostActorType
 	)
-	if !leaseLive && !conflict && joinTokenErr == nil {
+	if !leaseLive && admissionErr == nil && !conflict && joinTokenErr == nil {
 		for id, h := range p.Hosts {
 			if (exists && id == req.ExistingHostID) || p.IsHostHealthy(h) {
 				continue
@@ -215,6 +224,9 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 
 	if leaseLive {
 		return components.RegisterHostRes{}, components.ErrClusterLocked
+	}
+	if admissionErr != nil {
+		return components.RegisterHostRes{}, admissionErr
 	}
 
 	if conflict {
@@ -284,6 +296,9 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 
 		if len(freshHats) > 0 {
 			p.HostActorTypes[hostID] = freshHats
+		}
+		if clusterClaim != nil {
+			p.Cluster = *clusterClaim
 		}
 	})
 	if err != nil {

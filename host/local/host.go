@@ -161,13 +161,9 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 	if options.Address == "" {
 		return nil, errors.New("option Address is required")
 	}
-	addrHost, addrPortStr, err := net.SplitHostPort(options.Address)
+	addrHost, addrPort, err := peer.ValidateAddress(options.Address)
 	if err != nil {
-		return nil, fmt.Errorf("option Address is invalid: cannot split host and port: %w", err)
-	}
-	addrPort, err := strconv.Atoi(addrPortStr)
-	if err != nil || addrPort == 0 {
-		return nil, errors.New("option Address is invalid: port is invalid")
+		return nil, fmt.Errorf("option Address is invalid: %w", err)
 	}
 
 	// Set a default logger, which sends logs to /dev/null, if none is passed
@@ -563,9 +559,9 @@ func runDetached(parentCtx context.Context, name string, fn func(ctx context.Con
 	return stop, watch
 }
 
-// HaltAll halts all actors active on the host, gracefully
+// HaltAll halts all user actors active on the host, gracefully
 func (h *Host) HaltAll() error {
-	return h.core.HaltAll()
+	return h.core.HaltAllUserActors()
 }
 
 // Ready returns a channel that is closed once the host has registered and is safe to invoke.

@@ -129,14 +129,14 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 			return zero, fmt.Errorf("error locking host: %w", err)
 		}
 
-		// A reattach never adds a host beyond the limit, but it must still respect the exclusive-access lease
-		err = p.checkClusterNotLocked(ctx, tx)
-		if err != nil {
-			return zero, err
-		}
-
 		var activeHostID string
 		if existingID != "" {
+			// A genuine reattach never adds a host beyond the limit, so only the exclusive-access lease must be checked
+			err = p.checkClusterNotLocked(ctx, tx)
+			if err != nil {
+				return zero, err
+			}
+
 			// Refresh the registration only after acquiring the cluster lock, matching fresh registrations' address lock order
 			queryCtx, cancel = context.WithTimeout(ctx, p.timeout)
 			defer cancel()
@@ -153,7 +153,12 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 			activeHostID = req.ExistingHostID
 			reattached = true
 		} else {
-			// The existing registration was not found (already cleaned up): create a new one
+			// Falling back to a brand-new registration adds a host, so enforce full cluster admission (exclusive lease, MaxHosts, and limit agreement)
+			err = p.enforceClusterAdmission(ctx, tx)
+			if err != nil {
+				return zero, err
+			}
+
 			queryCtx, cancel = context.WithTimeout(ctx, p.timeout)
 			defer cancel()
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input

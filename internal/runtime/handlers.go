@@ -15,6 +15,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
 	"github.com/italypaleale/francis/internal/channelbind"
+	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/tracing"
 	"github.com/italypaleale/francis/internal/wireconv"
@@ -279,12 +280,14 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 	}
 
 	// Negotiate the session protocol version from the version the host advertised in the envelope
-	negotiatedVersion, verErr := protocol.NegotiateVersion(req.ProtocolVersion)
-	if verErr != nil {
-		return req.ErrorReply(protocol.NewError(protocol.ErrCodeProtocolVersion, verErr.Error()))
+	negotiatedVersion, err := protocol.NegotiateVersion(req.ProtocolVersion)
+	if err != nil {
+		return req.ErrorReply(protocol.NewError(protocol.ErrCodeProtocolVersion, err.Error()))
 	}
-	if payload.Address == "" {
-		return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "registration is missing the host address"))
+
+	err = peer.ValidateRegistrationAddress(payload.Address, len(payload.ActorTypes) > 0)
+	if err != nil {
+		return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, err.Error()))
 	}
 
 	// Authenticate the host and require a fresh workload certificate for every bootstrap
@@ -304,17 +307,16 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 				return req.ErrorReply(protocol.NewError(protocol.ErrCodeUnauthorized, "JWT authentication failed"))
 			}
 
-			var authErr error
-			joinToken, joinTokenExpiresAt, authErr = rt.authenticateJWT(ctx, payload.Auth.Token)
-			if authErr != nil {
-				return req.ErrorReply(protocol.NewError(protocol.ErrCodeUnauthorized, authErr.Error()))
+			joinToken, joinTokenExpiresAt, err = rt.authenticateJWT(ctx, payload.Auth.Token)
+			if err != nil {
+				return req.ErrorReply(protocol.NewError(protocol.ErrCodeUnauthorized, err.Error()))
 			}
 			issueCert = true
 		case "":
 			// An mTLS reconnect carries no bootstrap credential and is identified by its client certificate
-			hostID, certErr := rt.verifyHostClientCert(c)
-			if certErr != nil {
-				rt.log.WarnContext(ctx, "Client certificate authentication failed", slog.Any("error", certErr))
+			hostID, err := rt.verifyHostClientCert(c)
+			if err != nil {
+				rt.log.WarnContext(ctx, "Client certificate authentication failed", slog.Any("error", err))
 				return req.ErrorReply(protocol.NewError(protocol.ErrCodeUnauthorized, "client certificate authentication failed"))
 			}
 			reattachID = hostID

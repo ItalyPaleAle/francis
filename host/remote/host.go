@@ -30,10 +30,6 @@ import (
 const (
 	defaultShutdownGracePeriod = 30 * time.Second
 	defaultRequestTimeout      = 15 * time.Second
-
-	// clientOnlyAddress is the peer address a client-only host advertises to the runtime
-	// This is invalid on purpose
-	clientOnlyAddress = "client-only.invalid:0"
 )
 
 // Host is an actor host that connects to a standalone runtime cluster over WebTransport
@@ -104,14 +100,9 @@ func newHost(options *newHostOptions) (*Host, error) {
 			return nil, errors.New("option Address is required")
 		}
 
-		var addrPortStr string
-		addrHost, addrPortStr, err = net.SplitHostPort(options.Address)
+		addrHost, addrPort, err = peer.ValidateAddress(options.Address)
 		if err != nil {
-			return nil, fmt.Errorf("option Address is invalid: cannot split host and port: %w", err)
-		}
-		addrPort, err = strconv.Atoi(addrPortStr)
-		if err != nil || addrPort == 0 {
-			return nil, errors.New("option Address is invalid: port is invalid")
+			return nil, fmt.Errorf("option Address is invalid: %w", err)
 		}
 	}
 
@@ -198,7 +189,7 @@ func newHost(options *newHostOptions) (*Host, error) {
 		clock:               options.clock,
 	}
 	if options.ClientOnly {
-		h.address = clientOnlyAddress
+		h.address = peer.NewClientOnlyAddress()
 	} else {
 		h.bind = net.JoinHostPort(options.BindAddress, strconv.Itoa(options.BindPort))
 	}
@@ -379,9 +370,9 @@ func (h *Host) isDraining() bool {
 	return h.draining.Load()
 }
 
-// HaltAll halts all actors active on the host, gracefully
+// HaltAll halts all user actors active on the host, gracefully
 func (h *Host) HaltAll() error {
-	return h.core.HaltAll()
+	return h.core.HaltAllUserActors()
 }
 
 // abandonActors drops every actor this host is still holding after the runtime issued it a fresh identity

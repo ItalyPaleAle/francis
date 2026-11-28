@@ -79,15 +79,17 @@ type builtinTaskPool struct {
 	variant provider.Variant
 	hosts   int
 
-	cluster  *cluster.Cluster
-	pool     *taskpool.TaskPool
-	poolType string
+	cluster    *cluster.Cluster
+	pool       *taskpool.TaskPool
+	acceptPool *taskpool.TaskPool
+	poolType   string
 
 	// runs counts successful completions per task ID, so at-least-once redeliveries are absorbed
 	// failing marks task IDs whose executions must fail permanently, so the flag is honored by every host and delivery rather than consumed once
-	mu      sync.Mutex
-	runs    map[string]int
-	failing map[string]bool
+	mu         sync.Mutex
+	runs       map[string]int
+	acceptRuns map[string]string
+	failing    map[string]bool
 
 	// running and maxRunning track live and peak concurrent executions, for the cross-host distribution assertion
 	running    atomic.Int32
@@ -102,6 +104,7 @@ func (s *builtinTaskPool) Name() string {
 
 func (s *builtinTaskPool) Setup(t *testing.T) []framework.Option {
 	s.runs = map[string]int{}
+	s.acceptRuns = map[string]string{}
 	s.failing = map[string]bool{}
 	s.release = make(chan struct{})
 
@@ -110,6 +113,28 @@ func (s *builtinTaskPool) Setup(t *testing.T) []framework.Option {
 	require.NoError(t, err)
 	s.pool = pool
 
+	// A second pool with WithAccept decoding the payload verifies both repeatable Task.Decode and cross-pool job isolation
+	acceptPool, err := taskpool.New("e2e-accept",
+		taskpool.WithAccept(func(_ context.Context, task taskpool.Task) bool {
+			var in taskInput
+			rErr := task.Decode(&in)
+			return rErr == nil && in.Mode != ""
+		}),
+		taskpool.WithHandler(func(_ context.Context, task taskpool.Task) error {
+			var in taskInput
+			rErr := task.Decode(&in)
+			if rErr != nil {
+				return fmt.Errorf("%w: %w", actor.ErrJobPermanentFailure, rErr)
+			}
+			s.mu.Lock()
+			s.acceptRuns[task.ID()] = in.Mode
+			s.mu.Unlock()
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+	s.acceptPool = acceptPool
+
 	// The host registers the actor under the reserved prefix, so the guard test uses the full type
 	s.poolType = builtinactor.FullActorType(pool.ActorType())
 
@@ -117,7 +142,7 @@ func (s *builtinTaskPool) Setup(t *testing.T) []framework.Option {
 		Kind:               s.kind,
 		Variant:            s.variant,
 		Hosts:              s.hosts,
-		BuiltInActors:      []builtinactor.BuiltInActor{pool},
+		BuiltInActors:      []builtinactor.BuiltInActor{pool, acceptPool},
 		AlarmsPollInterval: pollInterval,
 	})
 
@@ -308,6 +333,40 @@ func (s *builtinTaskPool) Run(t *testing.T) {
 		info, err := svc.GetTask(ctx, id)
 		require.NoError(t, err)
 		assert.Equal(t, taskpool.TaskStatusDeadLettered, info.Status)
+	})
+
+	t.Run("WithAccept and handler both decode payload and pools isolate tasks", func(t *testing.T) {
+		acceptSvc := s.acceptPool.Service(s.cluster.Service(0))
+		const acceptKey = "accept-decode-1"
+		_, err := acceptSvc.Submit(ctx, taskInput{Mode: "decoded-twice"}, taskpool.WithTaskKey(acceptKey))
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.acceptRuns[acceptKey] == "decoded-twice"
+		}, eventuallyTimeout, eventuallyTick, "WithHandler should decode the payload intact after WithAccept decoded it")
+
+		// A pending task in s.pool must not be visible, cancellable, or retryable from s.acceptPool, nor via public Service.GetJob
+		victimID, err := svc.Submit(ctx, taskInput{Mode: modeOK}, taskpool.WithTaskKey("victim-isolated"), taskpool.WithRequiredCapability("unserved"))
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = svc.CancelTask(context.WithoutCancel(ctx), victimID)
+		})
+
+		_, err = acceptSvc.GetTask(ctx, victimID)
+		require.ErrorIs(t, err, actor.ErrJobNotFound)
+		err = acceptSvc.CancelTask(ctx, victimID)
+		require.ErrorIs(t, err, actor.ErrJobNotFound)
+		_, err = acceptSvc.RetryTask(ctx, victimID)
+		require.ErrorIs(t, err, actor.ErrJobNotFound)
+
+		_, err = s.cluster.Service(0).GetJob(ctx, victimID)
+		require.ErrorIs(t, err, actor.ErrActorTypeReserved)
+
+		victimInfo, err := svc.GetTask(ctx, victimID)
+		require.NoError(t, err)
+		assert.Equal(t, taskpool.TaskStatusPending, victimInfo.Status)
 	})
 
 	// Clients cannot target a built-in actor through the public Service, on any host

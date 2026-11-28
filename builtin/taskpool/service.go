@@ -119,7 +119,7 @@ func (s *TaskPoolService) Submit(ctx context.Context, input any, opts ...SubmitO
 	// The capability is not validated against this host's advertised capabilities on purpose: a task may require a capability only other hosts have, and it stays pending until a host that advertises it picks it up
 	bareType := s.pool.baseType
 	if so.capability != "" {
-		err = ref.ValidateComponents(so.capability)
+		err = validatePoolComponent(so.capability)
 		if err != nil {
 			return "", fmt.Errorf("invalid required capability: %w", err)
 		}
@@ -154,24 +154,30 @@ func (s *TaskPoolService) Submit(ctx context.Context, input any, opts ...SubmitO
 }
 
 // GetTask returns the information for a task by its ID, spanning both live and dead-lettered tasks
-// It returns actor.ErrJobNotFound if the task cannot be found
+// It returns actor.ErrJobNotFound if the task cannot be found or does not belong to this pool
 func (s *TaskPoolService) GetTask(ctx context.Context, taskID string) (TaskInfo, error) {
-	// GetJob is keyed only by the task ID and is not guarded against built-in types, so the public service serves it directly
-	info, err := s.svc.GetJob(ctx, taskID)
+	info, err := builtinactor.GetJob(ctx, s.svc, taskID)
 	if err != nil {
 		return TaskInfo{}, err
+	}
+
+	if !s.pool.ownsActorType(info.ActorType) {
+		return TaskInfo{}, actor.ErrJobNotFound
 	}
 
 	return s.toTaskInfo(info), nil
 }
 
-// CancelTask cancels a live (pending or active) task
-// It returns actor.ErrJobNotFound if the task cannot be found among live tasks
+// CancelTask cancels a live (pending or active) task belonging to this pool
+// It returns actor.ErrJobNotFound if the task cannot be found among this pool's live tasks
 func (s *TaskPoolService) CancelTask(ctx context.Context, taskID string) error {
-	// Look up the task's worker so the cancel can target it through a privileged client
-	info, err := s.svc.GetJob(ctx, taskID)
+	info, err := builtinactor.GetJob(ctx, s.svc, taskID)
 	if err != nil {
 		return err
+	}
+
+	if !s.pool.ownsActorType(info.ActorType) {
+		return actor.ErrJobNotFound
 	}
 
 	bareType := s.pool.bareTypeOf(info.ActorType)
@@ -180,11 +186,19 @@ func (s *TaskPoolService) CancelTask(ctx context.Context, taskID string) error {
 	return client.DeleteJob(ctx, taskID, actor.WithLiveJobsOnly())
 }
 
-// RetryTask re-submits a dead-lettered task, scheduled to run as soon as possible, and returns the new task ID
-// It returns actor.ErrJobNotFound if the dead-lettered task cannot be found
+// RetryTask re-submits a dead-lettered task belonging to this pool, scheduled to run as soon as possible, and returns the new task ID
+// It returns actor.ErrJobNotFound if the dead-lettered task cannot be found in this pool
 func (s *TaskPoolService) RetryTask(ctx context.Context, taskID string) (newTaskID string, err error) {
-	// RetryJob is keyed only by the task ID and is not guarded against built-in types, so the public service serves it directly
-	return s.svc.RetryJob(ctx, taskID)
+	info, err := builtinactor.GetJob(ctx, s.svc, taskID)
+	if err != nil {
+		return "", err
+	}
+
+	if !s.pool.ownsActorType(info.ActorType) {
+		return "", actor.ErrJobNotFound
+	}
+
+	return builtinactor.RetryJob(ctx, s.svc, taskID)
 }
 
 // toTaskInfo maps a job's info to the pool's task info, translating the actor type back to its capability

@@ -2,6 +2,7 @@ package taskpool_test
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/builtin/taskpool"
 	"github.com/italypaleale/francis/components/sqlite"
 	"github.com/italypaleale/francis/host/local"
@@ -22,7 +24,7 @@ import (
 var testRuntimePSK = []byte("taskpool-test-runtime-psk-0123456789")
 
 // startHost builds and runs a local host with the given pool registered, waiting until it is ready and cleaning it up when the test ends
-func startHost(t *testing.T, dbPath string, pool *taskpool.TaskPool) *local.Host {
+func startHost(t *testing.T, dbPath string, pools ...*taskpool.TaskPool) *local.Host {
 	t.Helper()
 
 	host, err := local.NewHost(
@@ -35,8 +37,10 @@ func startHost(t *testing.T, dbPath string, pool *taskpool.TaskPool) *local.Host
 	)
 	require.NoError(t, err)
 
-	err = host.RegisterBuiltInActor(pool)
-	require.NoError(t, err)
+	for _, pool := range pools {
+		err = host.RegisterBuiltInActor(pool)
+		require.NoError(t, err)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -262,4 +266,75 @@ func TestCapabilityRouting(t *testing.T) {
 		assert.Equal(t, taskpool.TaskStatusPending, info.Status)
 		assert.Equal(t, "gpu", info.Capability)
 	})
+}
+
+func TestWithAcceptAndHandlerCanBothDecodePayloadAndPoolIsolatesJobs(t *testing.T) {
+	type payload struct {
+		Value string
+	}
+
+	var handlerValue atomic.Pointer[string]
+	done := make(chan struct{})
+
+	poolA, err := taskpool.New("pool-a",
+		taskpool.WithAccept(func(_ context.Context, task taskpool.Task) bool {
+			var in payload
+			dErr := task.Decode(&in)
+			return dErr == nil && in.Value == "run-me"
+		}),
+		taskpool.WithHandler(func(_ context.Context, task taskpool.Task) error {
+			var in payload
+			dErr := task.Decode(&in)
+			if dErr != nil {
+				return errors.Join(actor.ErrJobPermanentFailure, dErr)
+			}
+			handlerValue.Store(&in.Value)
+			close(done)
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+
+	blockOther := make(chan struct{})
+	defer close(blockOther)
+	poolB, err := taskpool.New("pool-b",
+		taskpool.WithHandler(func(_ context.Context, _ taskpool.Task) error {
+			<-blockOther
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+
+	host := startHost(t, filepath.Join(t.TempDir(), "accept-isolation.db"), poolA, poolB)
+	svcA := poolA.Service(host.Service())
+	svcB := poolB.Service(host.Service())
+
+	_, err = svcA.Submit(t.Context(), payload{Value: "run-me"})
+	require.NoError(t, err)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler did not complete after WithAccept decoded the payload")
+	}
+	got := handlerValue.Load()
+	require.NotNil(t, got)
+	assert.Equal(t, "run-me", *got)
+
+	// Submit a pending task to poolB (usingcapability with no capable host so it stays pending) and verify poolA cannot inspect, cancel, or retry it
+	otherID, err := svcB.Submit(t.Context(), payload{Value: "victim"}, taskpool.WithRequiredCapability("unserved"))
+	require.NoError(t, err)
+
+	_, err = svcA.GetTask(t.Context(), otherID)
+	require.ErrorIs(t, err, actor.ErrJobNotFound)
+
+	err = svcA.CancelTask(t.Context(), otherID)
+	require.ErrorIs(t, err, actor.ErrJobNotFound)
+
+	_, err = svcA.RetryTask(t.Context(), otherID)
+	require.ErrorIs(t, err, actor.ErrJobNotFound)
+
+	// Victim task in poolB remains intact
+	victimInfo, err := svcB.GetTask(t.Context(), otherID)
+	require.NoError(t, err)
+	assert.Equal(t, taskpool.TaskStatusPending, victimInfo.Status)
 }
