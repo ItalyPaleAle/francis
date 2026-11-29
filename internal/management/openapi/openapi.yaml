@@ -1963,11 +1963,11 @@ paths:
         Requires scope `actors:manage`. The action is audited.
 
         Looks up the host the actor is actively placed on (without creating a placement), and asks that host to halt the actor, returning `200` once the host acknowledged.
-        The actor's stored state is kept; it is re-activated on its next invocation.
+        The actor's stored state is kept and it is re-activated on its next invocation.
 
         - When the actor is not active anywhere, or its host went away since the lookup, the response is `200` with `notActive: true` and no request is sent to a host.
         - When the host reports the actor was not active, the response is `200` with `notActive: true` and `hostId` set.
-        - An exclusive-access lease on the cluster doesn't stop a deactivation, which writes nothing to the provider; the lease makes every host halt its actors anyway.
+        - An exclusive-access lease on the cluster doesn't stop a deactivation, which writes nothing to the provider. The lease makes every host halt its actors anyway.
         - If the host reconnected before it received the request, including to another runtime replica, the request is sent again to its new session; only if the host keeps reconnecting is the response `409 hostReattached`, and the request can be sent again.
 
         The request body is not read.
