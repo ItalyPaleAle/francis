@@ -30,6 +30,7 @@ func newRuntimeOptions() *runtimeOptions {
 		providerRequestTimeout:  15 * time.Second,
 		alarmExecutionTimeout:   60 * time.Second,
 		shutdownGracePeriod:     30 * time.Second,
+		registrationTimeout:     registrationReadTimeout,
 		clock:                   &clock.RealClock{},
 	}
 }
@@ -54,6 +55,7 @@ type runtimeOptions struct {
 	providerRequestTimeout  time.Duration
 	alarmExecutionTimeout   time.Duration
 	shutdownGracePeriod     time.Duration
+	registrationTimeout     time.Duration
 	advertiseAddress        string
 
 	// management, when set, enables the management API server
@@ -146,5 +148,11 @@ func WithAdvertiseAddress(addr string) RuntimeOption {
 func WithManagement(cfg management.Config) RuntimeOption {
 	return func(o *runtimeOptions) {
 		o.management = &cfg
+	}
+}
+
+func withRegistrationTimeout(d time.Duration) RuntimeOption {
+	return func(o *runtimeOptions) {
+		o.registrationTimeout = d
 	}
 }

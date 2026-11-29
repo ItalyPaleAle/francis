@@ -358,7 +358,9 @@ func (p *Provider) FetchAndLeaseUpcomingAlarms(ctx context.Context, req componen
 
 		for _, hat := range p.HostActorTypes[hostID] {
 			capacity := math.MaxInt32
-			if hat.ConcurrencyLimit > 0 {
+			if h.Draining {
+				capacity = 0
+			} else if hat.ConcurrencyLimit > 0 {
 				currentCount := p.CountActiveActorsOnHost(hostID, hat.ActorType)
 				capacity = max(int(hat.ConcurrencyLimit)-currentCount, 0)
 			}
@@ -404,6 +406,7 @@ func (p *Provider) FetchAndLeaseUpcomingAlarms(ctx context.Context, req componen
 		hostID *string
 	}
 	candidates := make([]alarmCandidate, 0, p.Cfg.AlarmsFetchAheadBatchSize)
+	allocatedHostByActor := make(map[ActorKey]string)
 
 	for _, a := range upcoming {
 		if len(candidates) >= p.Cfg.AlarmsFetchAheadBatchSize {
@@ -416,27 +419,32 @@ func (p *Provider) FetchAndLeaseUpcomingAlarms(ctx context.Context, req componen
 			needsPlacement bool
 		)
 
-		actor, ok := p.ActiveActors[actKey]
-		if ok {
-			// Actor is active - check where
-			_, isInRequestList := healthyHostsSet[actor.HostID]
-			if isInRequestList {
-				// Actor is active on a host in the request list - include the alarm
-				hostID = &actor.HostID
-			} else {
-				// Actor is active on a host NOT in the request list
-				// Check if that host is healthy
-				h, ok := p.Hosts[actor.HostID]
-				if ok && p.IsHostHealthy(h) {
-					// Actor is active on a healthy host not in our list - SKIP this alarm
-					continue
+		alreadyHostID, alreadyAllocated := allocatedHostByActor[actKey]
+		if alreadyAllocated {
+			hostID = &alreadyHostID
+		} else {
+			actor, ok := p.ActiveActors[actKey]
+			if ok {
+				// Actor is active - check where
+				_, isInRequestList := healthyHostsSet[actor.HostID]
+				if isInRequestList {
+					// Actor is active on a host in the request list - include the alarm
+					hostID = &actor.HostID
+				} else {
+					// Actor is active on a host NOT in the request list
+					// Check if that host is healthy
+					h, ok := p.Hosts[actor.HostID]
+					if ok && p.IsHostHealthy(h) {
+						// Actor is active on a healthy host not in our list - SKIP this alarm
+						continue
+					}
+					// Actor is on an unhealthy host - it can be re-placed
+					needsPlacement = true
 				}
-				// Actor is on an unhealthy host - it can be re-placed
+			} else {
+				// Actor is not active - needs placement
 				needsPlacement = true
 			}
-		} else {
-			// Actor is not active - needs placement
-			needsPlacement = true
 		}
 
 		if needsPlacement {
@@ -464,6 +472,7 @@ func (p *Provider) FetchAndLeaseUpcomingAlarms(ctx context.Context, req componen
 			// #nosec G404 -- rand is only used to pick a random entry, no need for crypto-safe randomness
 			selected := hostsWithCap[rand.IntN(len(hostsWithCap))]
 			selected.capacity--
+			allocatedHostByActor[actKey] = selected.hostID
 			hostID = &selected.hostID
 		}
 

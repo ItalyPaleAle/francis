@@ -39,17 +39,18 @@ type cachedPlacement struct {
 	IdleTimeoutMs int64
 }
 
-func (rt *Runtime) registrationTimeout() time.Duration {
-	if rt.registrationTimeoutOverride > 0 {
-		return rt.registrationTimeoutOverride
+func (rt *Runtime) registrationTimeoutDuration() time.Duration {
+	if rt.registrationTimeout > 0 {
+		return rt.registrationTimeout
 	}
+
 	return registrationReadTimeout
 }
 
 // handleRegistration performs the registration handshake on the first stream of a session
 // It returns true if the host was successfully registered
 func (rt *Runtime) handleRegistration(ctx context.Context, c *hostConn) bool {
-	regTimeout := rt.registrationTimeout()
+	regTimeout := rt.registrationTimeoutDuration()
 	acceptCtx, acceptCancel := context.WithTimeout(ctx, regTimeout)
 	stream, err := c.session.AcceptStream(acceptCtx)
 	acceptCancel()
@@ -151,7 +152,7 @@ func (rt *Runtime) handleAuthBegin(ctx context.Context, stream *webtransport.Str
 		return nil, nil, false
 	}
 
-	regTimeout := rt.registrationTimeout()
+	regTimeout := rt.registrationTimeoutDuration()
 	_ = stream.SetWriteDeadline(time.Now().Add(regTimeout))
 	err = protocol.WriteMessage(stream, challenge)
 	if err != nil {

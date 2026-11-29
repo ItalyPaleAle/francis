@@ -421,7 +421,7 @@ func (h *Host) executeActiveAlarm(lease *ref.AlarmLease) {
 		// #nosec G404
 		jitter := rand.Float64()*0.2 + 0.9
 		multiplier := min(math.Pow(1.5, float64(lease.Attempts())), 10) * jitter
-		delay := h.core.ActorsConfig[aRef.ActorType].InitialRetryDelay * time.Duration(multiplier)
+		delay := time.Duration(float64(h.core.ActorsConfig[aRef.ActorType].InitialRetryDelay) * multiplier)
 		lease.IncreaseAttempts(h.clock.Now().Add(delay))
 		err = h.alarmProcessor.Enqueue(lease)
 		if err != nil {

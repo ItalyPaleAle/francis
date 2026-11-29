@@ -665,6 +665,7 @@ func (u *upcomingAlarmFetcher) getActiveHosts(ctx context.Context) (activeHosts 
 					hat.actor_idle_timeout,
 					COALESCE(hat.actor_concurrency_limit, 0),
 					CASE
+						WHEN hosts.host_draining != 0 THEN 0
 						WHEN hat.actor_concurrency_limit = 0 THEN 2147483647 - COALESCE(haac.active_count, 0)
 						ELSE MAX(0, hat.actor_concurrency_limit - COALESCE(haac.active_count, 0))
 					END
@@ -745,9 +746,17 @@ func (u *upcomingAlarmFetcher) fetchUpcoming(ctx context.Context, activeHosts *a
 // This modifies the fetchedUpcoming parameter
 func (u *upcomingAlarmFetcher) allocateActors(ctx context.Context, activeHosts *activeHostsList, fetchedUpcoming fetchedUpcomingAlarmsList) (err error) {
 	var stmt *sql.Stmt
+	allocatedByActor := make(map[ref.ActorRef]string)
 	for i, alarm := range fetchedUpcoming {
 		if alarm.HostID != nil {
 			// Actor is already allocated
+			continue
+		}
+
+		actorKey := ref.NewActorRef(alarm.ActorType, alarm.ActorID)
+		allocatedHostID, alreadyAllocated := allocatedByActor[actorKey]
+		if alreadyAllocated {
+			fetchedUpcoming[i].HostID = &allocatedHostID
 			continue
 		}
 
@@ -799,7 +808,8 @@ func (u *upcomingAlarmFetcher) allocateActors(ctx context.Context, activeHosts *
 			return fmt.Errorf("error inserting actor row: %w", err)
 		}
 
-		// Update the alarm in-memory
+		// Update the alarm in-memory and remember the placement for any additional alarms of the same actor in this batch
+		allocatedByActor[actorKey] = host.HostID
 		fetchedUpcoming[i].HostID = &host.HostID
 	}
 

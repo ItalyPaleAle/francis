@@ -57,12 +57,12 @@ type Runtime struct {
 	// bootstrapJWT validates host bootstrap tokens, set when bootstrapMethod is "jwt"
 	bootstrapJWT *bootstrapauth.JWTValidator
 
-	hostHealthCheckDeadline     time.Duration
-	alarmsPollInterval          time.Duration
-	providerRequestTimeout      time.Duration
-	alarmExecutionTimeout       time.Duration
-	shutdownGracePeriod         time.Duration
-	registrationTimeoutOverride time.Duration
+	hostHealthCheckDeadline time.Duration
+	alarmsPollInterval      time.Duration
+	providerRequestTimeout  time.Duration
+	alarmExecutionTimeout   time.Duration
+	shutdownGracePeriod     time.Duration
+	registrationTimeout     time.Duration
 
 	// unauthLimiter bounds concurrent pre-authentication registration handshakes per IP and globally while allowing mTLS-authenticated reconnects through unimpeded
 	unauthLimiter *unauthHandshakeLimiter
@@ -188,6 +188,7 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 		providerRequestTimeout:  options.providerRequestTimeout,
 		alarmExecutionTimeout:   options.alarmExecutionTimeout,
 		shutdownGracePeriod:     options.shutdownGracePeriod,
+		registrationTimeout:     options.registrationTimeout,
 		unauthLimiter:           newUnauthHandshakeLimiter(defaultMaxUnauthHandshakes, defaultMaxUnauthHandshakesPerIP),
 		activeAlarms:            make(map[string]struct{}),
 		retryingAlarms:          make(map[string]struct{}),

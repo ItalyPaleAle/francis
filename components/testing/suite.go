@@ -2756,6 +2756,68 @@ func (s Suite) TestRemoveActor(t *testing.T) {
 		assert.NotNil(t, foundAlarm.LeaseID, "alarm should retain its interrupted lease ID after actor removal")
 		assert.Nil(t, foundAlarm.LeaseExp, "alarm should not have lease expiration after actor removal")
 	})
+
+	t.Run("draining hosts skip cold placements while multi-host and multi-alarm cold actors lease cleanly", func(t *testing.T) {
+		ctx := t.Context()
+		seedErr := s.p.Seed(ctx, Spec{})
+		require.NoError(t, seedErr)
+
+		hDrain, err := s.p.RegisterHost(ctx, components.RegisterHostReq{
+			Address:    "127.0.0.1:4501",
+			ActorTypes: []components.ActorHostType{{ActorType: "T", IdleTimeout: 5 * time.Minute}},
+		})
+		require.NoError(t, err)
+		hLive1, err := s.p.RegisterHost(ctx, components.RegisterHostReq{
+			Address:    "127.0.0.1:4502",
+			ActorTypes: []components.ActorHostType{{ActorType: "T", IdleTimeout: 5 * time.Minute}},
+		})
+		require.NoError(t, err)
+		hLive2, err := s.p.RegisterHost(ctx, components.RegisterHostReq{
+			Address:    "127.0.0.1:4503",
+			ActorTypes: []components.ActorHostType{{ActorType: "T", IdleTimeout: 5 * time.Minute}},
+		})
+		require.NoError(t, err)
+
+		// Activate warmActor on hDrain before marking hDrain draining
+		warmRef := ref.NewActorRef("T", "warm-on-draining")
+		warmLookup, err := s.p.LookupActor(ctx, warmRef, components.LookupActorOpts{Hosts: []string{hDrain.HostID}})
+		require.NoError(t, err)
+		require.Equal(t, hDrain.HostID, warmLookup.HostID)
+
+		err = s.p.UpdateActorHost(ctx, hDrain.HostID, components.UpdateActorHostReq{Draining: true})
+		require.NoError(t, err)
+
+		due := s.p.Now().Add(-time.Second)
+		_, err = s.p.SetAlarm(ctx, ref.NewAlarmRef("T", "warm-on-draining", "warm-a1"), components.SetAlarmReq{DueTime: due})
+		require.NoError(t, err)
+		_, err = s.p.SetAlarm(ctx, ref.NewAlarmRef("T", "cold-multi", "cold-a1"), components.SetAlarmReq{DueTime: due})
+		require.NoError(t, err)
+		_, err = s.p.SetAlarm(ctx, ref.NewAlarmRef("T", "cold-multi", "cold-a2"), components.SetAlarmReq{DueTime: due})
+		require.NoError(t, err)
+
+		// Polling ONLY hDrain leases warm-on-draining's alarm while leaving cold-multi unleased
+		drainLeases, err := s.p.FetchAndLeaseUpcomingAlarms(ctx, components.FetchAndLeaseUpcomingAlarmsReq{
+			Hosts: []string{hDrain.HostID},
+		})
+		require.NoError(t, err)
+		require.Len(t, drainLeases, 1)
+		assert.Equal(t, warmRef, drainLeases[0].ActorRef())
+
+		_, err = s.p.LookupActor(ctx, ref.NewActorRef("T", "cold-multi"), components.LookupActorOpts{ActiveOnly: true})
+		require.ErrorIs(t, err, components.ErrNoActor)
+
+		// Polling across hDrain + hLive1 + hLive2 leases both cold-multi alarms without duplicates and places cold-multi onto a non-draining host
+		liveLeases, err := s.p.FetchAndLeaseUpcomingAlarms(ctx, components.FetchAndLeaseUpcomingAlarmsReq{
+			Hosts: []string{hDrain.HostID, hLive1.HostID, hLive2.HostID},
+		})
+		require.NoError(t, err)
+		require.Len(t, liveLeases, 2)
+		assert.NotEqual(t, liveLeases[0].Key(), liveLeases[1].Key())
+
+		coldLookup, err := s.p.LookupActor(ctx, ref.NewActorRef("T", "cold-multi"), components.LookupActorOpts{ActiveOnly: true})
+		require.NoError(t, err)
+		assert.Contains(t, []string{hLive1.HostID, hLive2.HostID}, coldLookup.HostID)
+	})
 }
 
 func (s Suite) TestState(t *testing.T) {

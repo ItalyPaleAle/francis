@@ -417,7 +417,7 @@ func (rt *Runtime) executeActiveAlarm(lease *ref.AlarmLease) {
 		// #nosec G404 -- not security-sensitive
 		jitter := rand.Float64()*0.2 + 0.9
 		multiplier := min(math.Pow(1.5, float64(lease.Attempts())), 10) * jitter
-		delay := rt.initialRetryDelay(lease.ActorRef().ActorType) * time.Duration(multiplier)
+		delay := time.Duration(float64(rt.initialRetryDelay(lease.ActorRef().ActorType)) * multiplier)
 		lease.IncreaseAttempts(rt.clock.Now().Add(delay))
 
 		// Do not re-enqueue once the runtime is draining: the processor is being torn down, so let the lease expire and another replica pick the alarm up

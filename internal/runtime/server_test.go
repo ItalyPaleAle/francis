@@ -53,7 +53,7 @@ func TestRuntimeServerImmediateShutdown(t *testing.T) {
 }
 
 // runRuntimeServer starts a Runtime over WebTransport on a free port and returns it, its provider, and its address
-func runRuntimeServer(t *testing.T) (*Runtime, *standalone.StandaloneMemory, string) {
+func runRuntimeServer(t *testing.T, extraOpts ...RuntimeOption) (*Runtime, *standalone.StandaloneMemory, string) {
 	t.Helper()
 
 	addr := freeUDPAddr(t)
@@ -66,7 +66,9 @@ func runRuntimeServer(t *testing.T) (*Runtime, *standalone.StandaloneMemory, str
 	require.NoError(t, err)
 
 	// A long poll interval keeps the alarm fetcher quiet, since these tests only exercise the session lifecycle
-	rt, err := NewRuntime(prov, append([]RuntimeOption{WithBind(addr), WithAlarmsPollInterval(time.Hour)}, baseRuntimeOpts()...)...)
+	opts := append([]RuntimeOption{WithBind(addr), WithAlarmsPollInterval(time.Hour)}, baseRuntimeOpts()...)
+	opts = append(opts, extraOpts...)
+	rt, err := NewRuntime(prov, opts...)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -702,8 +704,7 @@ func TestPSKBootstrapRejectsInvalidNonceAndWithholdsServerProof(t *testing.T) {
 }
 
 func TestPreAuthRegistrationGuards(t *testing.T) {
-	rt, _, addr := runRuntimeServer(t)
-	rt.registrationTimeoutOverride = 120 * time.Millisecond
+	rt, _, addr := runRuntimeServer(t, withRegistrationTimeout(120*time.Millisecond))
 
 	t.Run("evicts idle WebTransport session that never opens a stream", func(t *testing.T) {
 		session := dialRuntime(t, t.Context(), addr)
