@@ -267,9 +267,10 @@ func (s *runtimeDrainFailover) Run(t *testing.T) {
 
 	// Let Host 0 finish its turn and complete shutdown
 	release()
-	<-holdErrCh
+	<-holdErrCh //nolint:errcheck
 	select {
 	case <-hostStopDone:
+		// Fallthrough
 	case <-time.After(15 * time.Second):
 		t.Fatal("Host 0 did not finish shutting down")
 	}

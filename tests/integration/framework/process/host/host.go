@@ -89,8 +89,9 @@ func splitHostPort(t *testing.T, addr string) (string, int) {
 // waitExit and waitReady both put what they read back, which would otherwise make the stale value look like an immediate exit of the new run
 func drainExit(runErrC chan error) {
 	select {
-	case <-runErrC:
+	case <-runErrC: //nolint:errcheck
 	default:
+		// Fallthrough
 	}
 }
 
@@ -119,7 +120,7 @@ func waitShutdown(t *testing.T, address string, runErrC chan error, cancel conte
 	cancel()
 
 	select {
-	case <-runErrC:
+	case <-runErrC: //nolint:errcheck
 		// Run returned, so the host has stopped
 	case <-time.After(shutdownTimeout):
 		t.Fatalf("host %s did not shut down within %s", address, shutdownTimeout)

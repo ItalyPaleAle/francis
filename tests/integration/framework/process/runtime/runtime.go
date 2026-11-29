@@ -138,7 +138,7 @@ func (p *Runtime) shutdown(t *testing.T) {
 	p.cancel()
 
 	select {
-	case <-p.runErrC:
+	case <-p.runErrC: //nolint:errcheck
 		// Run returned, so the runtime has stopped
 	case <-time.After(shutdownTimeout):
 		t.Fatalf("runtime %s did not shut down within %s", p.opts.Bind, shutdownTimeout)

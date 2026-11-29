@@ -202,7 +202,7 @@ func runRemoteHost(t *testing.T, host *Host) {
 	// Wait for Run to return when the test's context is canceled
 	t.Cleanup(func() {
 		select {
-		case <-errCh:
+		case <-errCh: //nolint:errcheck
 		case <-time.After(10 * time.Second):
 			t.Error("host did not shut down")
 		}
@@ -364,7 +364,7 @@ func TestHostRemoteIntegration(t *testing.T) {
 	// Shut down the host and confirm Run returns
 	hostCancel()
 	select {
-	case <-hostErr:
+	case <-hostErr: //nolint:errcheck
 	case <-time.After(10 * time.Second):
 		t.Fatal("host did not shut down")
 	}
@@ -747,13 +747,15 @@ func TestHostRemoteGracefulShutdownDrainsAndUnregisters(t *testing.T) {
 	// The drain halts the active actor, which calls its Deactivate method
 	select {
 	case <-deactivateCh:
+		// Fallthrough
 	case <-time.After(10 * time.Second):
 		t.Fatal("active actor was not deactivated during graceful shutdown")
 	}
 
 	// Run returns once shutdown completes
 	select {
-	case <-hostErr:
+	case <-hostErr: //nolint:errcheck
+		// Fallthrough
 	case <-time.After(10 * time.Second):
 		t.Fatal("host did not shut down")
 	}
@@ -840,7 +842,7 @@ func TestHostRemoteGracefulDrainRejectsPeerInvocations(t *testing.T) {
 	releaseDrain()
 
 	select {
-	case <-hostBErr:
+	case <-hostBErr: //nolint:errcheck
 	case <-time.After(10 * time.Second):
 		t.Fatal("host B did not shut down")
 	}
@@ -898,7 +900,7 @@ func TestHostRemoteGracefulDrainNotifiesRuntimeBeforeDraining(t *testing.T) {
 	// Release the drain so host B can finish shutting down
 	releaseDrain()
 	select {
-	case <-hostBErr:
+	case <-hostBErr: //nolint:errcheck
 	case <-time.After(10 * time.Second):
 		t.Fatal("host B did not shut down")
 	}

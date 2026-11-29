@@ -58,13 +58,15 @@ func startHost(t *testing.T, wfs ...*workflow.Workflow) *local.Host {
 
 	select {
 	case <-host.Ready():
+		// Fallthrough
 	case <-time.After(15 * time.Second):
 		t.Fatal("host did not register")
 	}
 
 	t.Cleanup(func() {
 		select {
-		case <-errCh:
+		case <-errCh: //nolint:errcheck
+			// Fallthrough
 		case <-time.After(10 * time.Second):
 			t.Error("host did not shut down")
 		}

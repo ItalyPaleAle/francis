@@ -30,6 +30,7 @@ func runLocalHost(t *testing.T, host *Host) {
 
 	select {
 	case <-host.Ready():
+		// Fallthrough
 	case runErr := <-errCh:
 		t.Fatalf("host stopped before becoming ready: %v", runErr)
 	case <-time.After(15 * time.Second):
@@ -38,7 +39,8 @@ func runLocalHost(t *testing.T, host *Host) {
 
 	t.Cleanup(func() {
 		select {
-		case <-errCh:
+		case <-errCh: //nolint:errcheck
+		// Fallthrough
 		case <-time.After(10 * time.Second):
 			t.Error("host did not shut down")
 		}
@@ -152,7 +154,7 @@ func TestHostLocalInvocationSmoke(t *testing.T) {
 	// Shut down the host and confirm Run returns
 	cancel()
 	select {
-	case <-errCh:
+	case <-errCh: //nolint:errcheck
 	case <-time.After(10 * time.Second):
 		t.Fatal("host did not shut down")
 	}

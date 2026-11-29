@@ -55,7 +55,7 @@ func startHost(t *testing.T, dbPath string, pools ...*taskpool.TaskPool) *local.
 
 	t.Cleanup(func() {
 		select {
-		case <-errCh:
+		case <-errCh: //nolint:errcheck
 		case <-time.After(10 * time.Second):
 			t.Error("host did not shut down")
 		}

@@ -1096,7 +1096,7 @@ func TestTurnBasedLocker_WriterReaderExclusion(t *testing.T) {
 		}, 3*time.Second, 10*time.Millisecond)
 
 		select {
-		case <-readerDone:
+		case <-readerDone: //nolint:errcheck
 			t.Fatal("reader acquired the lock while the writer held it")
 		case <-time.After(50 * time.Millisecond):
 			// Expected
@@ -1132,7 +1132,7 @@ func TestTurnBasedLocker_WriterReaderExclusion(t *testing.T) {
 		}, 3*time.Second, 10*time.Millisecond)
 
 		select {
-		case <-writerDone:
+		case <-writerDone: //nolint:errcheck
 			t.Fatal("writer acquired the lock while readers held it")
 		case <-time.After(50 * time.Millisecond):
 			// Expected
@@ -1142,7 +1142,7 @@ func TestTurnBasedLocker_WriterReaderExclusion(t *testing.T) {
 		locker.RUnlock()
 
 		select {
-		case <-writerDone:
+		case <-writerDone: //nolint:errcheck
 			t.Fatal("writer acquired the lock while a reader still held it")
 		case <-time.After(50 * time.Millisecond):
 			// Expected
@@ -1501,7 +1501,7 @@ func TestTurnBasedLocker_QueueOrderingAroundLongRunningHead(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond, "the invoke should be parked in the queue behind the two active peeks")
 
 	select {
-	case <-invokeErr:
+	case <-invokeErr: //nolint:errcheck
 		t.Fatal("invoke must not acquire while peeks A and B are still active")
 	case <-time.After(100 * time.Millisecond):
 		// Expected: still waiting

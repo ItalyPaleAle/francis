@@ -56,6 +56,7 @@ func startHostWithProvider(t *testing.T, sig *Signal, provider local.HostOption)
 	// Wait until registration completes so callers can invoke the signal immediately
 	select {
 	case <-host.Ready():
+		// Fallthrough
 	case <-time.After(15 * time.Second):
 		t.Fatal("host did not register")
 	}
@@ -63,7 +64,8 @@ func startHostWithProvider(t *testing.T, sig *Signal, provider local.HostOption)
 	// Confirm shutdown finishes so leaked host goroutines fail the test that created them
 	t.Cleanup(func() {
 		select {
-		case <-errCh:
+		case <-errCh: //nolint:errcheck
+			// Fallthrough
 		case <-time.After(10 * time.Second):
 			t.Error("host did not shut down")
 		}

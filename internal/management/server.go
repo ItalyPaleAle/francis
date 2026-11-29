@@ -176,7 +176,8 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.log.WarnContext(ctx, "Management API server shutdown error", slog.Any("error", err))
 		_ = srv.Close()
 	}
-	<-errCh
+
+	<-errCh //nolint:errcheck
 
 	return nil
 }

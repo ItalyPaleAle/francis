@@ -113,7 +113,7 @@ func serveDashboard(ctx context.Context, files fs.FS, addr string) error {
 		_ = srv.Close()
 	}
 
-	<-errCh
+	<-errCh //nolint:errcheck
 
 	return nil
 }
