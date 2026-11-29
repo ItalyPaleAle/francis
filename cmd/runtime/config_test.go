@@ -164,6 +164,19 @@ func TestLoadConfigStrictKeys(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, ":8443", cfg.Bind)
 	})
+
+	t.Run("rejects more than one document", func(t *testing.T) {
+		_, err := loadConfig(writeConfig(t, "bind: \":7400\"\n---\nbind: \":7500\"\n"))
+		require.ErrorContains(t, err, "single YAML document")
+	})
+
+	t.Run("document separators around a single document are allowed", func(t *testing.T) {
+		for _, data := range []string{"---\nbind: \":7400\"\n", "bind: \":7400\"\n---\n", "bind: \":7400\"\n...\n"} {
+			cfg, err := loadConfig(writeConfig(t, data))
+			require.NoError(t, err, "config %q", data)
+			assert.Equal(t, ":7400", cfg.Bind, "config %q", data)
+		}
+	})
 }
 
 func TestParseRuntimeFlags(t *testing.T) {

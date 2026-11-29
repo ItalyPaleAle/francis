@@ -172,6 +172,186 @@ func TestClientDeleteStateClearsCacheWhenProviderConfirmsNotFound(t *testing.T) 
 	require.Zero(t, value)
 }
 
+// storingStateHost keeps the last saved state MessagePack-encoded, as a provider would, so tests can tell the client's cache apart from what was stored
+type storingStateHost struct {
+	*fakeHost
+	stored []byte
+	setErr error
+}
+
+func (h *storingStateHost) SetState(_ context.Context, _ string, _ string, state any, _ *SetStateOpts) error {
+	if h.setErr != nil {
+		return h.setErr
+	}
+
+	data, err := msgpack.Marshal(state)
+	if err != nil {
+		return err
+	}
+	h.stored = data
+	return nil
+}
+
+func (h *storingStateHost) GetState(_ context.Context, _ string, _ string, dest any) error {
+	h.getStateCalls.Add(1)
+	if h.stored == nil {
+		return ErrStateNotFound
+	}
+	return msgpack.Unmarshal(h.stored, dest)
+}
+
+// cartState holds every kind of reference a deep copy has to follow
+type cartState struct {
+	Items  []string       `msgpack:"items"`
+	Counts map[string]int `msgpack:"counts"`
+	Owner  *string        `msgpack:"owner"`
+}
+
+func newCart() cartState {
+	owner := "ale"
+	return cartState{
+		Items:  []string{"book", "pen"},
+		Counts: map[string]int{"book": 1, "pen": 2},
+		Owner:  &owner,
+	}
+}
+
+// mutateCart changes every reference in st in place, without replacing any of them
+func mutateCart(st cartState) {
+	st.Items[0] = "changed"
+	st.Counts["book"] = 99
+	*st.Owner = "someone else"
+}
+
+func TestClientStateCacheIsDeepCopied(t *testing.T) {
+	t.Run("changing a value GetState returned doesn't change the cache", func(t *testing.T) {
+		host := &storingStateHost{fakeHost: &fakeHost{}}
+		c := NewActorClient[cartState]("test", "instance", NewService(host))
+		err := c.SetState(t.Context(), newCart(), nil)
+		require.NoError(t, err)
+
+		got, err := c.GetState(t.Context())
+		require.NoError(t, err)
+		mutateCart(got)
+
+		got, err = c.GetState(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, newCart(), got)
+		assert.Zero(t, host.getStateCalls.Load(), "the state should come from the cache")
+	})
+
+	t.Run("changing a value after passing it to SetState doesn't change the cache", func(t *testing.T) {
+		host := &storingStateHost{fakeHost: &fakeHost{}}
+		c := NewActorClient[cartState]("test", "instance", NewService(host))
+		st := newCart()
+		err := c.SetState(t.Context(), st, nil)
+		require.NoError(t, err)
+		mutateCart(st)
+
+		got, err := c.GetState(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, newCart(), got)
+	})
+
+	t.Run("a change that failed to save never reaches the cache", func(t *testing.T) {
+		host := &storingStateHost{fakeHost: &fakeHost{}}
+		c := NewActorClient[cartState]("test", "instance", NewService(host))
+		err := c.SetState(t.Context(), newCart(), nil)
+		require.NoError(t, err)
+
+		// The turn changes the state in place and then fails to save it
+		st, err := c.GetState(t.Context())
+		require.NoError(t, err)
+		mutateCart(st)
+		host.setErr = errors.New("provider unavailable")
+		err = c.SetState(t.Context(), st, nil)
+		require.ErrorIs(t, err, host.setErr)
+
+		// The next turn sees what's stored, as a fresh activation would
+		got, err := c.GetState(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, newCart(), got)
+
+		var stored cartState
+		err = msgpack.Unmarshal(host.stored, &stored)
+		require.NoError(t, err)
+		assert.Equal(t, stored, got)
+	})
+
+	t.Run("state loaded from the store is copied too", func(t *testing.T) {
+		host := &storingStateHost{fakeHost: &fakeHost{}}
+		data, err := msgpack.Marshal(newCart())
+		require.NoError(t, err)
+		host.stored = data
+		c := NewActorClient[cartState]("test", "instance", NewService(host))
+
+		got, err := c.GetState(t.Context())
+		require.NoError(t, err)
+		mutateCart(got)
+
+		got, err = c.GetState(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, newCart(), got)
+		assert.EqualValues(t, 1, host.getStateCalls.Load())
+	})
+
+	t.Run("concurrent Peek turns get independent values", func(t *testing.T) {
+		host := &storingStateHost{fakeHost: &fakeHost{}}
+		c := NewActorClient[cartState]("test", "instance", NewService(host))
+		err := c.SetState(t.Context(), newCart(), nil)
+		require.NoError(t, err)
+
+		// Under the race detector, sharing the cached map between these turns would be reported as a data race
+		peekCtx := types.WithReadOnly(t.Context())
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				st, gErr := c.GetState(peekCtx)
+				assert.NoError(t, gErr)
+				st.Counts["book"]++
+				st.Items[0] = "changed"
+			})
+		}
+		wg.Wait()
+
+		got, err := c.GetState(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, newCart(), got)
+	})
+
+	t.Run("channels and functions are left nil", func(t *testing.T) {
+		type withHandles struct {
+			Name string
+			Ch   chan struct{}
+			Fn   func()
+		}
+		host := &fakeHost{}
+		c := NewActorClient[withHandles]("test", "instance", NewService(host))
+		err := c.SetState(t.Context(), withHandles{Name: "a", Ch: make(chan struct{}), Fn: func() {}}, nil)
+		require.NoError(t, err)
+
+		got, err := c.GetState(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "a", got.Name)
+		assert.Nil(t, got.Ch)
+		assert.Nil(t, got.Fn)
+	})
+
+	t.Run("the built-in client shares memory with its cache", func(t *testing.T) {
+		// Built-in actors copy what they change themselves, so this client skips the copies
+		host := &storingStateHost{fakeHost: &fakeHost{}}
+		c := NewBuiltInActorClient[cartState](builtinkey.New(), "test", "instance", NewService(host))
+		st := newCart()
+		err := c.SetState(t.Context(), st, nil)
+		require.NoError(t, err)
+		mutateCart(st)
+
+		got, err := c.GetState(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "changed", got.Items[0])
+	})
+}
+
 func (f *fakeHost) ListStates(_ context.Context, actorType string, opts *ListStatesOpts) (StateList, error) {
 	f.listStatesType = actorType
 	f.listStatesOpts = opts

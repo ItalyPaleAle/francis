@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/brunoga/deep"
+
 	"github.com/italypaleale/francis/internal/builtinkey"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/types"
@@ -15,16 +17,13 @@ import (
 // A Client is bound to a single activation: it must not be shared across goroutines and must not be reused across activations.
 // It is, however, shared across every turn of that activation (including concurrent Peek turns).
 // GetState caches the fetched value in-memory so repeated calls avoid redundant store reads.
-// The cache holds a shallow copy of T: when T is or contains a slice, map, or pointer, the value GetState returns and the value passed to SetState share their backing memory with the cache.
-// Mutating that memory changes what later GetState calls return in this activation, even when the change was never saved with SetState, the turn that made it failed, or it was made in a Peek.
-// To change the state, mutate a copy (or build a new value) and pass it to SetState, and treat the values GetState returns as read-only.
 // Methods that mutate state (e.g. SetState, SetAlarm, Dispatch, etc) return ErrReadOnly when called from within a Peek/PeekStream invocation, since Peek must not mutate the actor
 type Client[T any] interface {
 	// SetState saves the actor's state.
-	// The client keeps state as its cached value without copying it, so the caller must not mutate state's slices, maps, or pointers afterward.
+	// The client caches a deep copy of state, so the caller can keep changing its value afterward.
 	SetState(ctx context.Context, state T, opts *SetStateOpts) error
 	// GetState retrieves the actor's state.
-	// The returned value is a shallow copy of the cached value, so its slices, maps, and pointers must not be mutated.
+	// The returned value is a deep copy of the cached state, so the caller can change it freely.
 	GetState(ctx context.Context) (state T, err error)
 	// DeleteState deletes the actor's state.
 	DeleteState(ctx context.Context) error
@@ -84,6 +83,8 @@ func NewActorClient[T any](actorType string, actorID string, service *Service) C
 
 // NewBuiltInActorClient returns a privileged client that is allowed to operate on built-in actor types, which the public client rejects.
 // It is reserved for the framework's built-in actor machinery: the builtinkey.Key argument can only be supplied by francis-internal packages, since that package cannot be imported externally.
+// Unlike the public client, it doesn't return a deep-copy of the state.
+// A built-in actor must copy what it changes before changing it.
 func NewBuiltInActorClient[T any](key builtinkey.Key, actorType string, actorID string, service *Service) Client[T] {
 	key.MustBeValid()
 
@@ -116,7 +117,13 @@ func (c *client[T]) SetState(ctx context.Context, state T, opts *SetStateOpts) e
 		return ErrReadOnly
 	}
 
-	err := c.service.setState(ctx, c.actorType, c.actorID, state, opts)
+	// Copy the state before saving it, so a copy failure doesn't leave the store ahead of the cache
+	cached, err := c.cacheCopy(state)
+	if err != nil {
+		return err
+	}
+
+	err = c.service.setState(ctx, c.actorType, c.actorID, state, opts)
 	if err != nil {
 		return err
 	}
@@ -125,7 +132,7 @@ func (c *client[T]) SetState(ctx context.Context, state T, opts *SetStateOpts) e
 	// We need a lock for correctness, but it should not be possible for this method to be called concurrently
 	c.stateMu.Lock()
 	c.hasState = true
-	c.state = state
+	c.state = cached
 	c.stateMu.Unlock()
 
 	return nil
@@ -140,9 +147,9 @@ func (c *client[T]) GetState(ctx context.Context) (state T, err error) {
 	// Fast path: serve the cached value, if another call (possibly a concurrent Peek) already populated it
 	c.stateMu.RLock()
 	if c.hasState {
-		state = c.state
+		state, err = c.cacheCopy(c.state)
 		c.stateMu.RUnlock()
-		return state, nil
+		return state, err
 	}
 	c.stateMu.RUnlock()
 
@@ -152,8 +159,8 @@ func (c *client[T]) GetState(ctx context.Context) (state T, err error) {
 	defer c.stateMu.Unlock()
 
 	if c.hasState {
-		// We not have a cached value to return
-		return c.state, nil
+		// We now have a cached value to return
+		return c.cacheCopy(c.state)
 	}
 
 	err = c.service.getState(ctx, c.actorType, c.actorID, &state)
@@ -162,11 +169,29 @@ func (c *client[T]) GetState(ctx context.Context) (state T, err error) {
 		return state, err
 	}
 
-	// Store the state in the local object
+	// Cache the freshly decoded value and hand out a copy, so the caller's changes stay out of the cache
 	c.hasState = true
 	c.state = state
 
-	return state, nil
+	return c.cacheCopy(state)
+}
+
+// cacheCopy returns the copy of state that the client keeps in, or hands out from, its state cache
+// The public client deep-copies it, so the cache never shares slices, maps, or pointers with a value the caller holds
+// The built-in client returns state as it is, since built-in actors copy what they change, and copying a large workflow journal on every read would be wasted work
+func (c *client[T]) cacheCopy(state T) (T, error) {
+	if c.privileged {
+		return state, nil
+	}
+
+	// Channels and functions are left nil, which is how a fresh activation would read them from the store too
+	copied, err := deep.CopySkipUnsupported(state)
+	if err != nil {
+		var zero T
+		return zero, fmt.Errorf("failed to copy the actor state: %w", err)
+	}
+
+	return copied, nil
 }
 
 // DeleteState deletes the actor's state.

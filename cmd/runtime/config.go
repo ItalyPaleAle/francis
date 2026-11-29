@@ -14,7 +14,7 @@ import (
 
 	"github.com/italypaleale/go-kit/observability"
 	"github.com/italypaleale/go-kit/utils"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/italypaleale/francis/internal/buildinfo"
 	"github.com/italypaleale/francis/internal/management"
@@ -323,12 +323,24 @@ func loadConfig(path string) (*config, error) {
 	}
 
 	// Reject unknown keys so a misspelled option fails loudly instead of silently falling back to its default
-	// An empty file decodes to io.EOF, which leaves the defaults in place
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	err = dec.Decode(cfg)
+	loader, err := yaml.NewLoader(bytes.NewReader(data), yaml.WithKnownFields())
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+
+	err = loader.Load(cfg)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+
+	// Only the first document would be applied, so a file with more than one is rejected rather than having the rest ignored
+	// An empty document, such as the one a trailing "---" leaves, holds nothing that could be ignored, so it's allowed
+	for err == nil {
+		var extra any
+		err = loader.Load(&extra)
+		if (err != nil && !errors.Is(err, io.EOF)) || extra != nil {
+			return nil, errors.New("failed to parse config file: it must contain a single YAML document")
+		}
 	}
 
 	// The runtime ID can be set per process with an env var, which overrides the config file
