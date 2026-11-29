@@ -15,11 +15,16 @@ import (
 // A Client is bound to a single activation: it must not be shared across goroutines and must not be reused across activations.
 // It is, however, shared across every turn of that activation (including concurrent Peek turns).
 // GetState caches the fetched value in-memory so repeated calls avoid redundant store reads.
+// The cache holds a shallow copy of T: when T is or contains a slice, map, or pointer, the value GetState returns and the value passed to SetState share their backing memory with the cache.
+// Mutating that memory changes what later GetState calls return in this activation, even when the change was never saved with SetState, the turn that made it failed, or it was made in a Peek.
+// To change the state, mutate a copy (or build a new value) and pass it to SetState, and treat the values GetState returns as read-only.
 // Methods that mutate state (e.g. SetState, SetAlarm, Dispatch, etc) return ErrReadOnly when called from within a Peek/PeekStream invocation, since Peek must not mutate the actor
 type Client[T any] interface {
 	// SetState saves the actor's state.
+	// The client keeps state as its cached value without copying it, so the caller must not mutate state's slices, maps, or pointers afterward.
 	SetState(ctx context.Context, state T, opts *SetStateOpts) error
 	// GetState retrieves the actor's state.
+	// The returned value is a shallow copy of the cached value, so its slices, maps, and pointers must not be mutated.
 	GetState(ctx context.Context) (state T, err error)
 	// DeleteState deletes the actor's state.
 	DeleteState(ctx context.Context) error

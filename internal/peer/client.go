@@ -230,23 +230,16 @@ func (c *Client) InvokeStream(ctx context.Context, address string, req protocol.
 		return "", nil, protocol.NewErrorf(protocol.ErrCodeRetryLater, "failed to open stream to peer %s: %v", address, err)
 	}
 
-	// Bound the request send and response-metadata read by the caller's context
-	// QUIC streams are not context-aware, so a watcher forces the blocking calls to unblock until we hand the body reader to the caller
-	stopWatch := make(chan struct{})
-	watchStopped := false
-	stop := func() {
-		if !watchStopped {
-			watchStopped = true
-			close(stopWatch)
-		}
-	}
-	defer stop()
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = stream.SetDeadline(time.Now())
-		case <-stopWatch:
-			// Noop
+	// Bound the whole call by the caller's context, including reading the response body after this returns
+	// QUIC streams are not context-aware, so a watcher expires the stream's deadline to unblock any pending read or write
+	// The body reader takes over the watcher on success and stops it when the caller closes the body, so every other return stops it here
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = stream.SetDeadline(time.Now())
+	})
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			stopWatch()
 		}
 	}()
 
@@ -314,11 +307,16 @@ func (c *Client) InvokeStream(ctx context.Context, address string, req protocol.
 		return "", nil, protocol.NewErrorf(protocol.ErrCodeInternal, "failed to decode invocation response: %v", err)
 	}
 
-	// From here the caller owns the stream's read side, so stop the context watcher
-	stop()
-
 	// The remaining bytes on the stream are the response body, which the caller reads and then closes
-	return meta.ContentType, &streamBody{stream: stream}, nil
+	// The context watcher stays active so a stalled peer can't block the caller's reads past its context
+	handedOff = true
+	return meta.ContentType, &streamBody{
+		stream: stream,
+		ctxCause: func() error {
+			return context.Cause(ctx)
+		},
+		stopWatch: stopWatch,
+	}, nil
 }
 
 // verifyPeerHostID pins an established session to the host identity placement told us to dial

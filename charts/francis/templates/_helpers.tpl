@@ -91,6 +91,17 @@ Name of the Secret holding the runtime config file, which is the user-provided o
 {{- end }}
 
 {{/*
+File mode for the Secret volumes holding the config and the management TLS key
+*/}}
+{{- define "francis.secretVolumeMode" -}}
+{{- if (default (dict) .Values.podSecurityContext).fsGroup }}
+{{- print "0440" }}
+{{- else }}
+{{- print "0444" }}
+{{- end }}
+{{- end }}
+
+{{/*
 Container image reference, preferring the digest over the tag when both are set
 */}}
 {{- define "francis.image" -}}
@@ -304,7 +315,12 @@ Every template includes this so the error surfaces no matter which resource rend
 {{- if not $mountPath -}}
 {{- fail "\nfrancis: database.sqlite.persistence.mountPath is required when database.type is \"sqlite\"" -}}
 {{- end -}}
-{{- if not (contains $mountPath $path) -}}
+{{- /* Compare cleaned paths with a trailing separator, so "/data2/francis.db" or "/data/../etc/francis.db" don't count as inside "/data" */}}
+{{- $mountDir := clean $mountPath -}}
+{{- if ne $mountDir "/" -}}
+{{- $mountDir = printf "%s/" $mountDir -}}
+{{- end -}}
+{{- if not (hasPrefix $mountDir (clean $path)) -}}
 {{- fail (printf "\nfrancis: database.sqlite.path (%q) is outside the mounted volume at database.sqlite.persistence.mountPath (%q), so the database would not survive a pod restart" $path $mountPath) -}}
 {{- end -}}
 {{- end -}}

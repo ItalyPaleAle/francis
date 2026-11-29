@@ -179,8 +179,7 @@ spec:
         - name: config
           secret:
             secretName: {{ include "francis.configSecretName" . }}
-            {{- /* Read-only for everyone: the file is owned by root, so a narrower mode would keep the non-root runtime user from reading it */}}
-            defaultMode: 0444
+            defaultMode: {{ include "francis.secretVolumeMode" . }}
             items:
               - key: {{ include "francis.configSecretKey" . | quote }}
                 path: config.yaml
@@ -190,8 +189,7 @@ spec:
         - name: management-tls
           secret:
             secretName: {{ .Values.management.tls.existingSecret | quote }}
-            {{- /* Read-only for everyone, for the same reason as the config volume */}}
-            defaultMode: 0444
+            defaultMode: {{ include "francis.secretVolumeMode" . }}
             items:
               - key: tls.crt
                 path: tls.crt

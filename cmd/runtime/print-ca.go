@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 
@@ -14,9 +15,15 @@ func init() {
 }
 
 // runPrintCA derives the cluster CA from the configured runtime PSKs and writes the PEM-encoded certificates to stdout
-func runPrintCA(_ context.Context, _ []string) int {
-	// Resolve the config file from the FRANCIS_CONFIG env var or the well-known paths
-	configPath, err := resolveConfigPath()
+func runPrintCA(_ context.Context, args []string) int {
+	fs := flag.NewFlagSet("print-ca", flag.ExitOnError)
+
+	var configFile string
+	fs.StringVar(&configFile, "c", "", "Config file to load")
+	_ = fs.Parse(args)
+
+	// Resolve the config file from the -c flag, the FRANCIS_CONFIG env var, or the well-known paths
+	configPath, err := resolveConfigPath(configFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
 		return 1

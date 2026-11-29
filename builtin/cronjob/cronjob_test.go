@@ -98,6 +98,15 @@ func TestNew(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("rejects a jitter whose doubled range would overflow", func(t *testing.T) {
+		// A cron schedule doesn't bound the jitter by its gaps, so the overflow limit is the only bound it has
+		_, err := New("j", WithCron("0 9 * * *"), WithJitter(maxJitter+1), WithJob(noop))
+		require.ErrorContains(t, err, "jitter must not exceed")
+
+		_, err = New("j", WithCron("0 9 * * *"), WithJitter(maxJitter), WithJob(noop))
+		require.NoError(t, err)
+	})
+
 	t.Run("rejects negative jitter", func(t *testing.T) {
 		_, err := New("x", WithInterval(time.Minute), WithJitter(-time.Second), WithJob(noop))
 		require.Error(t, err)
@@ -679,6 +688,12 @@ func TestJitterDueTime(t *testing.T) {
 		assert.True(t, nominal.Equal(jitterDueTime(nominal, 0)))
 		assert.True(t, nominal.Equal(jitterDueTime(nominal, -time.Second)))
 	})
+
+	t.Run("the largest allowed jitter doesn't overflow", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			_ = jitterDueTime(nominal, maxJitter)
+		})
+	})
 }
 
 func TestNextOccurrence(t *testing.T) {
@@ -774,6 +789,28 @@ func TestCronJobRun(t *testing.T) {
 	err := a.Job(ctx, methodRun, nil)
 	require.NoError(t, err)
 	assert.True(t, called, "the run method should invoke the job function")
+}
+
+func TestCronJobRunPassesTheRunnersService(t *testing.T) {
+	// Each runner gets the service of the host that built it, so two hosts sharing one CronJob each run the job against their own service
+	var got []*actor.Service
+	b, err := New("per-host", WithInterval(time.Minute), WithJob(func(ctx context.Context) error {
+		got = append(got, builtinactor.ServiceFromContext(ctx))
+		return nil
+	}))
+	require.NoError(t, err)
+
+	hostA, hostB := &actor.Service{}, &actor.Service{}
+	for _, svc := range []*actor.Service{hostA, hostB} {
+		runner, ok := b.Factory()(runnerActorID, svc).(*cronJobRunner)
+		require.True(t, ok)
+		err = runner.Job(t.Context(), methodRun, nil)
+		require.NoError(t, err)
+	}
+
+	require.Len(t, got, 2)
+	assert.Same(t, hostA, got[0])
+	assert.Same(t, hostB, got[1])
 }
 
 func TestCronJobUnknownMethod(t *testing.T) {

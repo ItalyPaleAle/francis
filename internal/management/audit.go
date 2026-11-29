@@ -42,6 +42,19 @@ func (s *Server) auditAction(r *http.Request, event string, apiErr *apiError, at
 	s.audit.InfoContext(r.Context(), "Management API action", all...)
 }
 
+// auditDenied records a request refused because the caller isn't authenticated or isn't authorized for what it asked
+// Denials are audited so probing with unknown tokens, or a token reaching beyond its scopes, leaves a trace
+// Only the path is included in logs
+func (s *Server) auditDenied(r *http.Request, apiErr *apiError, attrs ...any) {
+	all := append(auditBase(r, "request.denied"),
+		slog.String("method", r.Method),
+		slog.String("path", r.URL.Path),
+		slog.String("errorCode", apiErr.Code),
+		slog.Int("status", apiErr.status),
+	)
+	s.audit.WarnContext(r.Context(), "Management API request denied", append(all, attrs...)...)
+}
+
 // withAuditReason appends the attributes that record an action's reason to attrs
 // A reason longer than maxReasonLength is rejected, but the rejection is audited too, so the logged reason is cut to that length rather than letting a request write up to its whole body into the log
 func withAuditReason(reason string, attrs ...any) []any {

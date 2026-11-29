@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -101,6 +102,18 @@ func TestNewDefaultIdleTimeout(t *testing.T) {
 			name: "non-positive idle timeout falls back to the default",
 			opts: []Option{WithRate(100), WithPer(time.Minute), WithIdleTimeout(-1)},
 			want: 2 * time.Minute,
+		},
+		{
+			// The largest period that can be doubled is still doubled exactly
+			name: "largest period that can be doubled",
+			opts: []Option{WithRate(1), WithPer(math.MaxInt64 / 2)},
+			want: math.MaxInt64 - 1,
+		},
+		{
+			// Doubling a longer period would wrap around to a negative value, which used to fall back to the one-minute floor and reset the limiter long before its period ended
+			name: "period too long to double saturates",
+			opts: []Option{WithRate(1), WithPer(math.MaxInt64/2 + 1)},
+			want: math.MaxInt64,
 		},
 	}
 

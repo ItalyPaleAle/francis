@@ -28,8 +28,9 @@ func init() {
 func runBackup(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
 
-	var file string
+	var file, configFile string
 	fs.StringVar(&file, "f", "", "File to write the backup to; use '-' to write to stdout")
+	fs.StringVar(&configFile, "c", "", "Config file to load")
 	_ = fs.Parse(args)
 
 	if file == "" {
@@ -37,7 +38,7 @@ func runBackup(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	provider, log, shutdownFn, err := cliProvider(ctx)
+	provider, log, shutdownFn, err := cliProvider(ctx, configFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
@@ -64,7 +65,7 @@ func runBackup(ctx context.Context, args []string) int {
 	if file == "-" {
 		w = os.Stdout
 	} else {
-		f, err := os.Create(file)
+		f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			log.Error("Error creating output file", slog.Any("error", err))
 			return 1
@@ -81,7 +82,11 @@ func runBackup(ctx context.Context, args []string) int {
 			}
 			return closeErr
 		}
+
+		// Close the file before removing the partial backup, since Windows can't remove an open file and the descriptor would leak otherwise
+		// Closing it a second time after closeFn failed only returns an error, which is ignored
 		cleanup = func() {
+			_ = f.Close()
 			_ = os.Remove(file)
 		}
 	}
@@ -114,8 +119,9 @@ func runBackup(ctx context.Context, args []string) int {
 func runRestore(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 
-	var file string
+	var file, configFile string
 	fs.StringVar(&file, "f", "", "File to read the backup from; use '-' to read from stdin")
+	fs.StringVar(&configFile, "c", "", "Config file to load")
 	_ = fs.Parse(args)
 
 	if file == "" {
@@ -123,7 +129,7 @@ func runRestore(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	provider, log, shutdownFn, err := cliProvider(ctx)
+	provider, log, shutdownFn, err := cliProvider(ctx, configFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
@@ -177,9 +183,9 @@ func runRestore(ctx context.Context, args []string) int {
 
 // cliProvider loads the configuration and builds the actor provider for the backup and restore subcommands
 // The provider only opens a database connection (it does not register a host)
-func cliProvider(ctx context.Context) (components.ActorProvider, *slog.Logger, func(context.Context) error, error) {
+func cliProvider(ctx context.Context, configFile string) (components.ActorProvider, *slog.Logger, func(context.Context) error, error) {
 	// Load config
-	configPath, err := resolveConfigPath()
+	configPath, err := resolveConfigPath(configFile)
 	if err != nil {
 		return nil, nil, nil, err
 	}

@@ -59,7 +59,7 @@ spec:
     - name: config
       secret:
         secretName: {{ include "francis.configSecretName" . }}
-        defaultMode: 0444
+        defaultMode: {{ include "francis.secretVolumeMode" . }}
         items:
           - key: {{ include "francis.configSecretKey" . | quote }}
             path: config.yaml

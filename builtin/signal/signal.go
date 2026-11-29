@@ -187,9 +187,10 @@ type signalActor struct {
 	mu sync.Mutex
 	// loaded reports whether the durable state has been consulted during this activation
 	loaded bool
-	// completed and data mirror the durable record once the signal has fired
-	completed bool
-	data      []byte
+	// completed, data, and completedAt mirror the durable record once the signal has fired
+	completed   bool
+	data        []byte
+	completedAt time.Time
 	// done is closed exactly once, when the signal completes, which is the whole fan-out: every parked waiter is released at the same moment
 	done chan struct{}
 }
@@ -215,6 +216,7 @@ func (a *signalActor) Invoke(ctx context.Context, method string, data actor.Enve
 // The caller must hold mu
 func (a *signalActor) load(ctx context.Context) error {
 	if a.loaded {
+		a.expireCompletion()
 		return nil
 	}
 
@@ -224,13 +226,32 @@ func (a *signalActor) load(ctx context.Context) error {
 	}
 
 	// GetState reports a missing record as the zero value with no error, so the Completed flag is the only thing that tells a stored completion apart from a signal that has not fired
+	// A record the store returned hasn't expired there, so its retention is only checked again on later calls
 	a.loaded = true
 	if state.Completed {
 		a.completed = true
 		a.data = state.Data
+		a.completedAt = state.CompletedAt
 	}
 
 	return nil
+}
+
+// expireCompletion forgets a completion once its retention window has passed, since the durable record it mirrors has expired by then
+// Without it, an activation kept warm by steady traffic would keep answering from memory long after the store stopped returning the record
+// The caller must hold mu
+func (a *signalActor) expireCompletion() {
+	// A retention of zero means the record never expires
+	if !a.completed || a.retention <= 0 || time.Since(a.completedAt) < a.retention {
+		return
+	}
+
+	a.completed = false
+	a.data = nil
+	a.completedAt = time.Time{}
+
+	// The previous channel was closed when the signal completed, so new waiters need a fresh one to park on until it completes again
+	a.done = make(chan struct{})
 }
 
 // wait blocks until the signal completes and returns its payload, or returns straight away when it has already completed
@@ -293,11 +314,12 @@ func (a *signalActor) complete(ctx context.Context, data actor.Envelope) (any, e
 
 	// Persist before making the completion observable: a crash after this point costs only the in-memory wake-up, and the waiters that re-resolve are answered from the stored record
 	// A failure here leaves nothing changed, so the caller's Complete reports the failure and the signal has genuinely not fired
+	completedAt := time.Now()
 	err = a.client.SetState(ctx,
 		signalState{
 			Completed:   true,
 			Data:        req.Data,
-			CompletedAt: time.Now(),
+			CompletedAt: completedAt,
 		},
 		&actor.SetStateOpts{
 			TTL: a.retention,
@@ -310,6 +332,7 @@ func (a *signalActor) complete(ctx context.Context, data actor.Envelope) (any, e
 	// Closing the channel releases every parked waiter at once, with no per-waiter bookkeeping to walk
 	a.completed = true
 	a.data = req.Data
+	a.completedAt = completedAt
 	close(a.done)
 
 	return nil, nil

@@ -766,7 +766,13 @@ func (s *Server) handleGetActorState(w http.ResponseWriter, r *http.Request) *ap
 	// The state of a workflow's actors holds the instances' input and output, which the workflow routes only return with their own scope
 	_, _, _, isWorkflow := workflow.ParseActorType(aRef.ActorType)
 	if isWorkflow && !callerFromContext(r.Context()).Has(ScopeWorkflowsDataRead) {
-		return newAPIErrorf(http.StatusForbidden, CodeForbidden, "reading the state of a workflow's actors requires the '%s' scope too", ScopeWorkflowsDataRead)
+		apiErr = newAPIErrorf(http.StatusForbidden, CodeForbidden, "reading the state of a workflow's actors requires the '%s' scope too", ScopeWorkflowsDataRead)
+		s.auditDenied(r, apiErr,
+			slog.String("scope", string(ScopeWorkflowsDataRead)),
+			slog.String("actorType", aRef.ActorType),
+			slog.String("actorId", aRef.ActorID),
+		)
+		return apiErr
 	}
 
 	s.auditRead(r, "actorState.read", slog.String("actorType", aRef.ActorType), slog.String("actorId", aRef.ActorID))
@@ -813,11 +819,11 @@ type deactivateJSON struct {
 //	@Description	Requires scope `actors:manage`. The action is audited.
 //	@Description
 //	@Description	Looks up the host the actor is actively placed on (without creating a placement), and asks that host to halt the actor, returning `200` once the host acknowledged.
-//	@Description	The actor's stored state is kept; it is re-activated on its next invocation.
+//	@Description	The actor's stored state is kept and it is re-activated on its next invocation.
 //	@Description
 //	@Description	- When the actor is not active anywhere, or its host went away since the lookup, the response is `200` with `notActive: true` and no request is sent to a host.
 //	@Description	- When the host reports the actor was not active, the response is `200` with `notActive: true` and `hostId` set.
-//	@Description	- An exclusive-access lease on the cluster doesn't stop a deactivation, which writes nothing to the provider; the lease makes every host halt its actors anyway.
+//	@Description	- An exclusive-access lease on the cluster doesn't stop a deactivation, which writes nothing to the provider. The lease makes every host halt its actors anyway.
 //	@Description	- If the host reconnected before it received the request, including to another runtime replica, the request is sent again to its new session; only if the host keeps reconnecting is the response `409 hostReattached`, and the request can be sent again.
 //	@Description
 //	@Description		The request body is not read.
@@ -839,14 +845,12 @@ type deactivateJSON struct {
 //	@Header				401		{string}	WWW-Authenticate	"Always Bearer realm="francis-management" when the token is missing or unknown"
 //	@Router				/api/v1/actors/{type}/{id}/deactivate [post]
 func (s *Server) handleDeactivateActor(w http.ResponseWriter, r *http.Request) *apiError {
+	// An invalid path is audited as a failed action too, so the record comes from the raw path segments
 	aRef, apiErr := actorRefFromPath(r)
-	if apiErr != nil {
-		return apiErr
+	if apiErr == nil {
+		apiErr = s.deactivateActor(w, r, aRef)
 	}
-	auditAttrs := []any{slog.String("actorType", aRef.ActorType), slog.String("actorId", aRef.ActorID)}
-
-	apiErr = s.deactivateActor(w, r, aRef)
-	s.auditAction(r, "actor.deactivate", apiErr, auditAttrs...)
+	s.auditAction(r, "actor.deactivate", apiErr, slog.String("actorType", r.PathValue("type")), slog.String("actorId", r.PathValue("id")))
 	return apiErr
 }
 

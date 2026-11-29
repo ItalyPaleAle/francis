@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/italypaleale/go-kit/utils"
@@ -75,7 +76,11 @@ func New(name string, opts ...Option) (*RateLimit, error) {
 	// Set default idleTimeout
 	// We do not allow negative idle timeouts here, as that would make the actor never be expired, causing unbounded memory growth
 	// The default value is double the "per" interval, with a minimum of 1 minute
-	o.idleTimeout = utils.PositiveOr(o.idleTimeout, max(2*per, time.Minute))
+	defaultIdleTimeout := time.Duration(math.MaxInt64)
+	if per <= math.MaxInt64/2 {
+		defaultIdleTimeout = max(2*per, time.Minute)
+	}
+	o.idleTimeout = utils.PositiveOr(o.idleTimeout, defaultIdleTimeout)
 
 	// Translate the rate/period into a token refill rate (tokens per second) and the burst into the bucket's capacity
 	// The bucket starts full, so the first calls for a fresh key are admitted immediately, then refill at limit

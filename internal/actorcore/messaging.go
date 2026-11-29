@@ -299,8 +299,8 @@ func (m *Manager) InvokeStream(parentCtx context.Context, resolver PlacementReso
 
 	if resolver.IsLocal(ap) {
 		ct, resp, err := m.invokeLocalStream(ctx, resolver, r, method, reqContentType, body, activeOnly, readOnly)
-		if err != nil && (errors.Is(err, actor.ErrActorNotActive) || errors.Is(err, actor.ErrActorNotHosted)) {
-			// A stale cached placement routed us here, but the actor is inactive or owned elsewhere: drop the entry so the next call re-resolves
+		if errors.Is(err, actor.ErrActorNotActive) || errors.Is(err, actor.ErrActorNotHosted) || errors.Is(err, actor.ErrActorHalted) {
+			// A stale cached placement routed us here, or the actor halted, so it may now be owned elsewhere: drop the entry so the next call re-resolves
 			// We do not retry the current call because the request body has already been consumed, mirroring the object path's stale-local handling
 			resolver.Invalidate(r)
 		}
@@ -329,7 +329,7 @@ func (m *Manager) invokeLocalStream(ctx context.Context, resolver PlacementResol
 		}
 	}
 
-	return m.LockAndStream(ctx, r, activeOnly, readOnly, func(invokeCtx context.Context, act *ActiveActor, w actor.StreamResponseWriter) error {
+	ct, resp, err := m.LockAndStream(ctx, r, activeOnly, readOnly, func(invokeCtx context.Context, act *ActiveActor, w actor.StreamResponseWriter) error {
 		if readOnly {
 			// The actor must implement the PeekStream method to be called this way
 			obj, ok := act.Instance.(actor.ActorPeekStream)
@@ -351,6 +351,14 @@ func (m *Manager) invokeLocalStream(ctx context.Context, resolver PlacementResol
 		// Stream the invocation
 		return obj.InvokeStream(invokeCtx, method, reqContentType, body, w)
 	})
+
+	// Like the object path, hold a halted error until the halted activation has been torn down so the caller's next call doesn't route back to it
+	err = m.waitIfHalted(ctx, r, err)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return ct, resp, nil
 }
 
 // invokePeerStream streams an invocation to an actor owned by a peer host over the peer transport
@@ -580,14 +588,6 @@ func (m *Manager) PeerInvokeStream(ctx context.Context, resolver PlacementResolv
 
 	r := ref.NewActorRef(req.ActorType, req.ActorID)
 
-	// Claim the actor for this host before activating it, unless this is an active-only invocation
-	if !req.ActiveOnly {
-		err := m.claimLocal(ctx, resolver, r)
-		if err != nil {
-			return InvokeErrorToProtocol(err)
-		}
-	}
-
 	invoke := func(invokeCtx context.Context, act *ActiveActor) (any, error) {
 		if req.ReadOnly {
 			// The actor must implement the PeekStream method to be called this way
@@ -611,18 +611,9 @@ func (m *Manager) PeerInvokeStream(ctx context.Context, resolver PlacementResolv
 		return nil, obj.InvokeStream(invokeCtx, req.Method, req.ContentType, body, w)
 	}
 
-	// An active-only invocation must not activate the actor here
-	// This host is authoritative about whether it is active
-	switch {
-	case req.ActiveOnly && req.ReadOnly:
-		_, err = m.LockAndPeekActive(ctx, r, invoke)
-	case req.ActiveOnly:
-		_, err = m.LockAndInvokeActive(ctx, r, invoke)
-	case req.ReadOnly:
-		_, err = m.LockAndPeek(ctx, r, invoke)
-	default:
-		_, err = m.LockAndInvoke(ctx, r, invoke)
-	}
+	// This claims the actor unless the invocation is active-only, since this host is authoritative about whether it is active
+	// A halted error is held until the halted activation is torn down, so the calling host's re-resolve doesn't route back here
+	_, err = m.lockAndInvokeLocal(ctx, resolver, r, req.ActiveOnly, req.ReadOnly, invoke)
 	if err != nil {
 		return InvokeErrorToProtocol(err)
 	}
@@ -657,17 +648,24 @@ func (m *Manager) lockAndInvokeLocal(ctx context.Context, resolver PlacementReso
 		res, err = m.LockAndInvoke(ctx, r, fn)
 	}
 
-	// The actor began halting after the claim, or while the call was in flight
-	// Hold the error until the halted activation has been torn down, so the caller's re-resolve sees the cleared placement rather than routing back to the same halted instance
-	// The wait gets its own error variable because the halted error must still reach the caller once the wait succeeds
-	if errors.Is(err, actor.ErrActorHalted) {
-		waitErr := m.waitForDeactivation(ctx, r)
-		if waitErr != nil {
-			return nil, waitErr
-		}
+	err = m.waitIfHalted(ctx, r, err)
+	return res, err
+}
+
+// waitIfHalted holds an ErrActorHalted until the halted activation has been torn down, so the caller's re-resolve sees the cleared placement rather than routing back to the same halted instance
+// The actor began halting after the claim, or while the call was in flight
+// Any other error, or a halted error once the wait succeeds, is returned unchanged
+func (m *Manager) waitIfHalted(ctx context.Context, r ref.ActorRef, err error) error {
+	if !errors.Is(err, actor.ErrActorHalted) {
+		return err
 	}
 
-	return res, err
+	waitErr := m.waitForDeactivation(ctx, r)
+	if waitErr != nil {
+		return waitErr
+	}
+
+	return err
 }
 
 // ClaimLocal authoritatively claims an actor for this host before it is activated

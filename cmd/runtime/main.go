@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/italypaleale/francis/components/standalone"
 	"github.com/italypaleale/francis/dashboard"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
+	"github.com/italypaleale/francis/internal/buildinfo"
 	"github.com/italypaleale/francis/internal/providerfactory"
 	"github.com/italypaleale/francis/internal/runtime"
 	timeutils "github.com/italypaleale/francis/internal/time"
@@ -36,8 +38,21 @@ func main() {
 		}
 	}
 
-	// Resolve the config file from the FRANCIS_CONFIG env var or the well-known paths
-	configPath, err := resolveConfigPath()
+	// Parse the runtime's own flags, which only apply when no subcommand was named
+	configFile, err := parseRuntimeFlags(os.Args[1:])
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		os.Exit(0)
+	case errors.Is(err, errUnexpectedArgument):
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(2)
+	case err != nil:
+		// The flag package already printed the error along with the usage
+		os.Exit(2)
+	}
+
+	// Resolve the config file from the -c flag, the FRANCIS_CONFIG env var, or the well-known paths
+	configPath, err := resolveConfigPath(configFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
 		os.Exit(1)
@@ -55,6 +70,26 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error running runtime: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// errUnexpectedArgument is returned by parseRuntimeFlags for a positional argument, which the runtime doesn't take
+var errUnexpectedArgument = errors.New("unexpected argument")
+
+// parseRuntimeFlags parses the arguments of the runtime command itself and returns the value of its -c flag
+// A leftover positional argument is rejected
+func parseRuntimeFlags(args []string) (configFile string, err error) {
+	fs := flag.NewFlagSet(buildinfo.AppName, flag.ContinueOnError)
+	fs.StringVar(&configFile, "c", "", "Config file to load")
+	err = fs.Parse(args)
+	if err != nil {
+		return "", err
+	}
+
+	if fs.NArg() > 0 {
+		return "", fmt.Errorf("%w %q: it is neither a flag nor a subcommand", errUnexpectedArgument, fs.Arg(0))
+	}
+
+	return configFile, nil
 }
 
 func run(ctx context.Context, cfg *config) error {

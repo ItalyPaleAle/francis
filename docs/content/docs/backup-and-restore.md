@@ -15,7 +15,7 @@ Ephemeral data (e.g. host registrations and alarm leases) is intentionally left 
 
 The format is provider-neutral, so a backup taken from one provider can be restored into a different one (for example, from SQLite into PostgreSQL)
 
-Both subcommands discover their configuration the [same way the runtime does](/docs/deploying-the-runtime#config-file-location) (the `FRANCIS_CONFIG` environment variable, then the well-known paths) and connect to the data store named by `provider.connectionString`.
+Both subcommands discover their configuration the [same way the runtime does](/docs/deploying-the-runtime#config-file-location) (the `-c` flag, then the `FRANCIS_CONFIG` environment variable, then the well-known paths) and connect to the data store named by `provider.connectionString`.
 
 ## Creating a backup
 
@@ -79,8 +79,8 @@ Because the backup format is provider-neutral, you can move data between backend
 
 ```sh
 # Export from the current (SQLite) store
-FRANCIS_CONFIG=./sqlite-config.yaml francis backup -f - \
-  | FRANCIS_CONFIG=./postgres-config.yaml francis restore -f -
+francis backup -c ./sqlite-config.yaml -f - \
+  | francis restore -c ./postgres-config.yaml -f -
 ```
 
 > Note: The in-memory provider can't be backed up from the CLI.

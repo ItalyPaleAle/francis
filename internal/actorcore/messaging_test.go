@@ -929,6 +929,130 @@ func TestManagerInvokeHaltingActor(t *testing.T) {
 		close(releaseRemove)
 		require.NoError(t, <-haltErr)
 	})
+
+	t.Run("a stream halted before it writes waits for the teardown and drops the cached placement", func(t *testing.T) {
+		parked := make(chan struct{})
+		m := newMessagingManager(t, func(_ string, _ *actor.Service) actor.Actor {
+			return &parkingStreamActor{parked: parked}
+		})
+		removeStarted, releaseRemove := blockRemoveActor(m)
+		resolver := &fakeResolver{
+			localHostID: "h1",
+			placements:  []*Placement{{HostID: "h1", Address: "addr1"}},
+		}
+		peer := &fakePeer{}
+		aRef := ref.NewActorRef("testactor", "a1")
+
+		// Start a stream that parks inside the actor before writing anything
+		done := make(chan invokeResult, 1)
+		go func() {
+			_, resp, err := m.InvokeStream(t.Context(), resolver, peer, aRef, "park", "", nil, false, false)
+			if resp != nil {
+				_ = resp.Close()
+			}
+			done <- invokeResult{err: err}
+		}()
+		select {
+		case <-parked:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Stream did not reach the actor")
+		}
+
+		// The body was consumed so the stream can't be retried, but its error must not surface until the halted activation is gone
+		_, haltErr := startHalt(t, m, aRef, true, removeStarted)
+		res := awaitAfterTeardown(t, done, releaseRemove, haltErr)
+		require.ErrorIs(t, res.err, actor.ErrActorHalted)
+		assert.Equal(t, 1, resolver.invalidated, "the next call must re-resolve rather than route back to the halted activation")
+	})
+
+	t.Run("a peer stream halted mid-flight waits for the teardown before reporting the halt", func(t *testing.T) {
+		parked := make(chan struct{})
+		m := newMessagingManager(t, func(_ string, _ *actor.Service) actor.Actor {
+			return &parkingStreamActor{parked: parked}
+		})
+		removeStarted, releaseRemove := blockRemoveActor(m)
+		resolver := &fakeResolver{localHostID: "h1"}
+		aRef := ref.NewActorRef("testactor", "a1")
+
+		// Start a peer stream that claims the actor and parks inside it before writing anything
+		done := make(chan invokeResult, 1)
+		go func() {
+			perr := m.PeerInvokeStream(t.Context(), resolver, protocol.InvokeActorRequest{ActorType: "testactor", ActorID: "a1", Method: "park"}, nil, discardStreamWriter{})
+			if perr != nil {
+				done <- invokeResult{err: perr}
+				return
+			}
+			done <- invokeResult{}
+		}()
+		select {
+		case <-parked:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Peer stream did not reach the actor")
+		}
+
+		// The owning host holds the halted error until the halted activation is gone, so the calling host's re-resolve doesn't route back here
+		_, haltErr := startHalt(t, m, aRef, true, removeStarted)
+		res := awaitAfterTeardown(t, done, releaseRemove, haltErr)
+		perr, ok := errors.AsType[*protocol.Error](res.err)
+		require.True(t, ok, "expected a protocol error, got %v", res.err)
+		assert.Equal(t, protocol.ErrCodeActorHalted, perr.Code)
+	})
+
+	t.Run("a synchronous halt waits for a deactivation that is already running", func(t *testing.T) {
+		m := newMessagingManager(t, echoFactory)
+		removeStarted, releaseRemove := blockRemoveActor(m)
+		resolver := &fakeResolver{
+			localHostID: "h1",
+			placements:  []*Placement{{HostID: "h1", Address: "addr1"}},
+		}
+		aRef := ref.NewActorRef("testactor", "a1")
+
+		_, err := m.Invoke(t.Context(), resolver, &fakePeer{}, aRef, "ping", "x", false, false)
+		require.NoError(t, err)
+
+		// Another deactivation, such as the idle processor's, owns the actor and is parked before it finished
+		_, haltErr := startHalt(t, m, aRef, false, removeStarted)
+
+		// Halt must not report success while that deactivation is still tearing the actor down
+		done := make(chan invokeResult, 1)
+		go func() {
+			done <- invokeResult{err: m.Halt(aRef.ActorType, aRef.ActorID)}
+		}()
+
+		res := awaitAfterTeardown(t, done, releaseRemove, haltErr)
+		require.NoError(t, res.err)
+		_, stillActive := m.Actors.Get(aRef.String())
+		assert.False(t, stillActive)
+	})
+}
+
+// parkingStreamActor streams a short body, except for the "park" method, which parks before writing until the actor begins halting and then reports the halt
+type parkingStreamActor struct {
+	parked chan struct{}
+}
+
+func (a *parkingStreamActor) InvokeStream(ctx context.Context, method string, _ string, _ io.Reader, w actor.StreamResponseWriter) error {
+	if method != "park" {
+		_, err := w.Write([]byte("ok"))
+		return err
+	}
+
+	close(a.parked)
+	select {
+	case <-actor.HaltingFromContext(ctx):
+		return actor.ErrActorHalted
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// discardStreamWriter is a StreamResponseWriter that drops everything written to it
+type discardStreamWriter struct{}
+
+func (discardStreamWriter) SetContentType(string) {}
+
+func (discardStreamWriter) Write(p []byte) (int, error) {
+	return len(p), nil
 }
 
 type funcActor struct {

@@ -2,6 +2,7 @@ package time
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"time"
 )
@@ -75,7 +76,11 @@ func ParseDuration(val any) (string, error) {
 		// Try parsing as a number, indicating a number of ms
 		ms, err := strconv.ParseInt(x, 10, 64)
 		if err == nil {
-			dur.Time = time.Duration(ms) * time.Millisecond
+			dur, err = msDuration(ms)
+			if err != nil {
+				return "", err
+			}
+
 			return dur.String(), nil
 		}
 
@@ -87,14 +92,54 @@ func ParseDuration(val any) (string, error) {
 
 		return "", errors.New("invalid duration string")
 	case float64:
-		dur.Time = time.Duration(x) * time.Millisecond
-		return dur.String(), nil
+		// A fraction of a millisecond is dropped, and the range is checked before converting since a NaN, infinite, or out-of-range float has no defined int64 value
+		ms := math.Trunc(x)
+		switch {
+		case math.IsNaN(x):
+			return "", errors.New("duration is not a number")
+		case x < 0:
+			return "", errDurationNegative
+		case ms > float64(maxDurationMs):
+			return "", errDurationTooLarge
+		}
+
+		d, err := msDuration(int64(ms))
+		if err != nil {
+			return "", err
+		}
+
+		return d.String(), nil
 	case int64:
-		dur.Time = time.Duration(x) * time.Millisecond
-		return dur.String(), nil
+		d, err := msDuration(x)
+		if err != nil {
+			return "", err
+		}
+
+		return d.String(), nil
 	case nil:
 		return zeroDuration, nil
 	default:
 		return "", errors.New("invalid type")
+	}
+}
+
+// maxDurationMs is the largest number of milliseconds a time.Duration can hold
+const maxDurationMs = int64(math.MaxInt64 / int64(time.Millisecond))
+
+var (
+	errDurationNegative = errors.New("duration cannot be negative")
+	errDurationTooLarge = errors.New("duration is too large")
+)
+
+// msDuration converts a number of milliseconds to a Duration
+// A negative value isn't representable as an ISO8601 duration, and one beyond maxDurationMs would overflow time.Duration and wrap around, so both are rejected
+func msDuration(ms int64) (Duration, error) {
+	switch {
+	case ms < 0:
+		return Duration{}, errDurationNegative
+	case ms > maxDurationMs:
+		return Duration{}, errDurationTooLarge
+	default:
+		return Duration{Time: time.Duration(ms) * time.Millisecond}, nil
 	}
 }

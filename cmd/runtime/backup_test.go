@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"testing"
 	"time"
 
@@ -81,9 +82,15 @@ func TestBackupRestoreRoundTripSQLite(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, info.Size(), "backup file should not be empty")
 
+	// The backup holds every actor's state, so only its owner can read it
+	// Windows doesn't map Unix permission bits, so the check is skipped there
+	if goruntime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "backup file should be readable by its owner only")
+	}
+
 	// Restore into the empty destination cluster
-	t.Setenv("FRANCIS_CONFIG", writeProviderConfig(t, dstConn))
-	rc = runRestore(t.Context(), []string{"-f", backupFile})
+	// FRANCIS_CONFIG still points at the source, so the destination is only reached if the -c flag takes precedence
+	rc = runRestore(t.Context(), []string{"-c", writeProviderConfig(t, dstConn), "-f", backupFile})
 	require.Zero(t, rc, "restore should succeed")
 
 	// The destination now holds the seeded state

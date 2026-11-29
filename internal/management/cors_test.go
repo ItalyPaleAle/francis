@@ -82,6 +82,18 @@ func TestCORS(t *testing.T) {
 		assert.Equal(t, "https://dash.example.com", w.Header().Get("Access-Control-Allow-Origin"))
 	})
 
+	t.Run("answers with the normalized origin rather than the raw header", func(t *testing.T) {
+		w := send(srv, http.MethodOptions, "/api/v1/token", "Origin", " HTTPS://Dash.Example.com:443 ", "Access-Control-Request-Method", "GET")
+		require.Equal(t, http.StatusNoContent, w.Code)
+		assert.Equal(t, "https://dash.example.com", w.Header().Get("Access-Control-Allow-Origin"))
+	})
+
+	t.Run("refuses a null origin", func(t *testing.T) {
+		w := send(srv, http.MethodOptions, "/api/v1/token", "Origin", "null", "Access-Control-Request-Method", "GET")
+		decodeError(t, w, http.StatusForbidden, CodeForbidden)
+		assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
+	})
+
 	t.Run("refuses a preflight from another origin", func(t *testing.T) {
 		w := send(srv, http.MethodOptions, "/api/v1/token", "Origin", "http://evil.example.com", "Access-Control-Request-Method", "GET")
 		decodeError(t, w, http.StatusForbidden, CodeForbidden)
@@ -137,7 +149,18 @@ func TestCORSDisabled(t *testing.T) {
 func TestCORSAnyOrigin(t *testing.T) {
 	srv := newTestDashboardServer(t, "*")
 
-	w := send(srv, http.MethodOptions, "/api/v1/token", "Origin", "http://anything.example:1234", "Access-Control-Request-Method", "GET")
-	require.Equal(t, http.StatusNoContent, w.Code)
-	assert.Equal(t, "http://anything.example:1234", w.Header().Get("Access-Control-Allow-Origin"))
+	// Any origin is answered with "*" rather than having its Origin header echoed back
+	for _, origin := range []string{"http://anything.example:1234", "null"} {
+		t.Run(origin, func(t *testing.T) {
+			w := send(srv, http.MethodOptions, "/api/v1/token", "Origin", origin, "Access-Control-Request-Method", "GET")
+			require.Equal(t, http.StatusNoContent, w.Code)
+			assert.Equal(t, "*", w.Header().Get("Access-Control-Allow-Origin"))
+			assert.Contains(t, w.Header().Values("Vary"), "Origin")
+
+			w = send(srv, http.MethodGet, "/api/v1/token", "Origin", origin, "Authorization", "Bearer "+testReadOnlyToken)
+			decodeJSON(t, w, http.StatusOK)
+			assert.Equal(t, "*", w.Header().Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "X-Request-Id", w.Header().Get("Access-Control-Expose-Headers"))
+		})
+	}
 }

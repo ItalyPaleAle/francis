@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/italypaleale/go-kit/utils"
@@ -74,8 +73,6 @@ type Workflow struct {
 	// purgeCron is the auto-purge cron job
 	purgeCron *cronjob.CronJob
 
-	// boundService is the actor.Service the host handed to this workflow's factories, which is what the auto-purge cron job's handler runs against
-	boundService atomic.Pointer[actor.Service]
 	// startIdentityCaches holds one start-only registry identity per service so hosts with many starts do not serialize every admission through the registry
 	startIdentityCaches sync.Map
 }
@@ -531,7 +528,6 @@ func (w *Workflow) buildRegistrations(o *options) (err error) {
 	regs = append(regs, builtinactor.BuiltInActorRegistration{
 		ActorType: w.baseType,
 		Factory: func(actorID string, svc *actor.Service) actor.Actor {
-			w.boundService.CompareAndSwap(nil, svc)
 			return newOrchestrator(w, actorID, svc)
 		},
 		RegisterOptions: actorcore.RegisterActorOptions{
@@ -557,7 +553,6 @@ func (w *Workflow) buildRegistrations(o *options) (err error) {
 	regs = append(regs, builtinactor.BuiltInActorRegistration{
 		ActorType: registryType,
 		Factory: func(actorID string, svc *actor.Service) actor.Actor {
-			w.boundService.CompareAndSwap(nil, svc)
 			return newRegistryActor(registryType, actorID, svc)
 		},
 		RegisterOptions: actorcore.RegisterActorOptions{
@@ -578,11 +573,11 @@ func (w *Workflow) buildRegistrations(o *options) (err error) {
 	purgeOpts = append(purgeOpts,
 		cronjob.WithLogger(w.log),
 		cronjob.WithJob(func(ctx context.Context) error {
-			// The sweep runs against the service created for this workflow's actors
-			svc := w.boundService.Load()
+			// The sweep runs against the service of the host whose cron job runner is running it
+			svc := builtinactor.ServiceFromContext(ctx)
 			if svc == nil {
-				// Should not have happened
-				return errors.New("the workflow is not bound to a host service yet")
+				// Should not have happened, since the cron job runner always passes its service
+				return errors.New("the auto-purge sweep did not receive a host service")
 			}
 
 			_, pErr := w.Service(svc).PurgeTerminated(ctx)
@@ -598,24 +593,10 @@ func (w *Workflow) buildRegistrations(o *options) (err error) {
 		return fmt.Errorf("failed to create the auto-purge cron job: %w", err)
 	}
 
-	// The cron job's own factory records the service too, so the sweep is bound even on a host that never activates an orchestrator
-	for _, reg := range builtinactor.RegistrationsFor(w.purgeCron) {
-		regs = append(regs, w.bindService(reg))
-	}
+	regs = append(regs, builtinactor.RegistrationsFor(w.purgeCron)...)
 
 	w.registrations = regs
 	return nil
-}
-
-// bindService wraps a registration's factory so the workflow records the actor.Service the host bound it to
-// The auto-purge sweep needs a service to run against, and a built-in actor only ever receives one through its factory
-func (w *Workflow) bindService(reg builtinactor.BuiltInActorRegistration) builtinactor.BuiltInActorRegistration {
-	inner := reg.Factory
-	reg.Factory = func(actorID string, svc *actor.Service) actor.Actor {
-		w.boundService.CompareAndSwap(nil, svc)
-		return inner(actorID, svc)
-	}
-	return reg
 }
 
 // workerRegistration builds the registration of one worker queue, for either the forward or the undo family
@@ -628,7 +609,6 @@ func (w *Workflow) workerRegistration(suffix string, capName string, group strin
 	return builtinactor.BuiltInActorRegistration{
 		ActorType: bareType,
 		Factory: func(actorID string, svc *actor.Service) actor.Actor {
-			w.boundService.CompareAndSwap(nil, svc)
 			return newWorker(w, bareType, actorID, svc, undo)
 		},
 		RegisterOptions: actorcore.RegisterActorOptions{

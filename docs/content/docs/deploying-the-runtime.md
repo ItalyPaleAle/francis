@@ -121,8 +121,8 @@ VERSION=1.2.3
 curl -LO https://github.com/ItalyPaleAle/francis/releases/download/v${VERSION}/francis-${VERSION}-linux-amd64.tar.gz
 tar -xzf francis-${VERSION}-linux-amd64.tar.gz
 
-# Loads a config.yaml in the current directory
-./francis-${VERSION}-linux-amd64/francis
+# Point the runtime at your config file
+./francis-${VERSION}-linux-amd64/francis -c ./config.yaml
 ```
 
 ## Configuration
@@ -166,13 +166,14 @@ log:
 
 The runtime looks for its configuration in this order:
 
-1. The path in the `FRANCIS_CONFIG` environment variable, if set.
-2. Otherwise, the first `config.yaml`, `config.yml`, or `config.json` found in one of these directories:
-   - The current directory (`.`)
+1. The path passed with the `-c` flag, if set.
+2. The path in the `FRANCIS_CONFIG` environment variable, if set.
+3. The first `config.yaml`, `config.yml`, or `config.json` found in one of these directories:
    - `~/.francis`
    - `/etc/francis`
 
-Subcommands (including `print-ca`, `healthcheck`, `backup`, and `restore`) resolve the config the same way. The `dashboard` subcommand, which serves the [standalone dashboard](/docs/dashboard#standalone), reads no configuration.
+Subcommands (`print-ca`, `healthcheck`, `backup`, and `restore`) resolve the config the same way.  
+The `dashboard` subcommand, which serves the [standalone dashboard](/docs/dashboard#standalone), reads no configuration.
 
 ### Configuration reference
 

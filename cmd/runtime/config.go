@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -217,19 +219,31 @@ func (cfg *config) getObservabilityInitLogOpts() observability.InitLogsOpts {
 }
 
 // resolveConfigPath determines the path to the config file
-// It first honors the FRANCIS_CONFIG env var, then falls back to searching the well-known paths
-func resolveConfigPath() (string, error) {
+// It first honors flagPath (passed as -c flag), then the FRANCIS_CONFIG env var, and then falls back to searching the well-known paths
+func resolveConfigPath(flagPath string) (string, error) {
 	var (
 		// configEnvVar is the environment variable that points to the config file
 		configEnvVar = buildinfo.ConfigEnvPrefix + "CONFIG"
 		// configSearchPaths are the well-known directories searched for a config file when the env var is not set, in order of precedence
-		configSearchPaths = []string{".", "~/." + buildinfo.AppName, "/etc/" + buildinfo.AppName}
+		configSearchPaths = []string{
+			"~/." + buildinfo.AppName,
+			"/etc/" + buildinfo.AppName,
+		}
 		// configFileNames are the config file names searched for in each well-known path, in order of precedence
 		// We accept ".yml" (…if you really must!) and ".json" too, but always load them as YAML (YAML is a superset of JSON)
 		configFileNames = []string{"config.yaml", "config.yml", "config.json"}
 	)
 
-	// First, try with the FRANCIS_CONFIG env var
+	// Use the explicit flag when set
+	if flagPath != "" {
+		exists, _ := utils.FileExists(flagPath)
+		if !exists {
+			return "", fmt.Errorf("the -c flag points to a file that does not exist: %q", flagPath)
+		}
+		return flagPath, nil
+	}
+
+	// Next, try with the FRANCIS_CONFIG env var
 	configFile := os.Getenv(configEnvVar)
 	if configFile != "" {
 		exists, _ := utils.FileExists(configFile)
@@ -299,7 +313,7 @@ func expandHome(path string) string {
 }
 
 func loadConfig(path string) (*config, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G703 -- path is operator-supplied
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file %q: %w", path, err)
 	}
@@ -307,8 +321,13 @@ func loadConfig(path string) (*config, error) {
 	cfg := &config{
 		Bind: ":8443",
 	}
-	err = yaml.Unmarshal(data, cfg)
-	if err != nil {
+
+	// Reject unknown keys so a misspelled option fails loudly instead of silently falling back to its default
+	// An empty file decodes to io.EOF, which leaves the defaults in place
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	err = dec.Decode(cfg)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
 

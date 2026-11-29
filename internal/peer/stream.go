@@ -2,6 +2,7 @@ package peer
 
 import (
 	"errors"
+	"io"
 
 	"github.com/quic-go/webtransport-go"
 
@@ -18,6 +19,11 @@ var ErrStreamReset = errors.New("peer reset the response stream before the invoc
 // streamBody adapts a WebTransport stream's read side to an io.ReadCloser for a streamed response body
 type streamBody struct {
 	stream *webtransport.Stream
+	// ctxCause reports why the invocation's context ended
+	// It's nil while it is still active
+	ctxCause func() error
+	// stopWatch stops the watcher that expires the stream's deadline when ctx is done
+	stopWatch func() bool
 }
 
 func (s *streamBody) Read(p []byte) (int, error) {
@@ -33,11 +39,20 @@ func (s *streamBody) Read(p []byte) (int, error) {
 		return n, ErrStreamReset
 	}
 
+	// The context watcher unblocks a pending read by expiring the stream's deadline, so report why the context ended rather than a bare timeout
+	if !errors.Is(err, io.EOF) {
+		cause := s.ctxCause()
+		if cause != nil {
+			return n, cause
+		}
+	}
+
 	return n, err
 }
 
 func (s *streamBody) Close() error {
 	// Releasing the body cancels the read side, which is harmless once the body has been fully read
+	s.stopWatch()
 	s.stream.CancelRead(0)
 	return nil
 }

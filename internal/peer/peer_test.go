@@ -872,6 +872,57 @@ func TestPeerInvocationCanceledWhenCallerAbandons(t *testing.T) {
 		assertSlotFreed(t)
 	})
 
+	t.Run("stream invocation canceled mid-response unblocks the body read", func(t *testing.T) {
+		probe := newAbandonProbe()
+		activeProbe.Store(probe)
+
+		req := baseReq
+		req.Method = "block-after-chunk"
+		reqCtx, reqCancel := context.WithCancel(t.Context())
+		defer reqCancel()
+
+		_, respBody, sperr := pc.InvokeStream(reqCtx, addr, req, bytes.NewReader([]byte("req")))
+		require.Nil(t, sperr)
+		require.NotNil(t, respBody)
+
+		buf := make([]byte, 5)
+		_, err := io.ReadFull(respBody, buf)
+		require.NoError(t, err)
+
+		select {
+		case <-probe.started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("stream handler did not park after writing initial chunk")
+		}
+
+		// The peer stalls without sending more, so a read only returns because the caller's context ends
+		readErr := make(chan error, 1)
+		go func() {
+			_, rErr := respBody.Read(buf)
+			readErr <- rErr
+		}()
+		reqCancel()
+
+		select {
+		case rErr := <-readErr:
+			require.ErrorIs(t, rErr, context.Canceled)
+		case <-time.After(10 * time.Second):
+			t.Fatal("body read was not unblocked by the canceled context")
+		}
+
+		err = respBody.Close()
+		require.NoError(t, err)
+
+		select {
+		case herr := <-probe.done:
+			require.ErrorIs(t, herr, context.Canceled)
+		case <-time.After(10 * time.Second):
+			t.Fatal("stream handler was not canceled when caller closed response body")
+		}
+
+		assertSlotFreed(t)
+	})
+
 	t.Run("stream invocation canceled mid-upload resets request body", func(t *testing.T) {
 		probe := newAbandonProbe()
 		activeProbe.Store(probe)
@@ -1045,10 +1096,15 @@ func TestPeerStreamInvocationIntegration(t *testing.T) {
 			Method:       "stream",
 			ContentType:  "application/test",
 		}
-		reqCtx, reqCancel := context.WithTimeout(ctx, 2*time.Second)
+		// The context of the successful attempt stays alive while the body is read, since it bounds the read too
+		reqCtx, reqCancel := context.WithTimeout(ctx, 10*time.Second)
 		contentType, respBody, perr = pc.InvokeStream(reqCtx, addr, req, bytes.NewReader(payload))
+		if perr == nil {
+			defer reqCancel()
+			break
+		}
 		reqCancel()
-		if perr == nil || !time.Now().Before(deadline) {
+		if !time.Now().Before(deadline) {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -1219,6 +1275,7 @@ func TestPeerStreamInvocationMidStreamFailure(t *testing.T) {
 	defer pc.Close()
 
 	// Retry until the server accepts the invocation and hands back a response body
+	// The context of the successful attempt stays alive while the body is read, since it bounds the read too
 	var (
 		respBody io.ReadCloser
 		perr     *protocol.Error
@@ -1231,10 +1288,14 @@ func TestPeerStreamInvocationMidStreamFailure(t *testing.T) {
 			ActorID:      "a1",
 			Method:       "stream",
 		}
-		reqCtx, reqCancel := context.WithTimeout(ctx, 2*time.Second)
+		reqCtx, reqCancel := context.WithTimeout(ctx, 10*time.Second)
 		_, respBody, perr = pc.InvokeStream(reqCtx, addr, req, bytes.NewReader([]byte("request")))
+		if perr == nil {
+			defer reqCancel()
+			break
+		}
 		reqCancel()
-		if perr == nil || !time.Now().Before(deadline) {
+		if !time.Now().Before(deadline) {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)

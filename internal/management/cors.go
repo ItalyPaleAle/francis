@@ -63,18 +63,22 @@ func newCORSPolicy(origins []string) corsPolicy {
 	return p
 }
 
-// allows reports whether the origin may call the API
-func (p corsPolicy) allows(origin string) bool {
+// allowOrigin returns the value of the Access-Control-Allow-Origin header for a request from origin, or an empty string if the origin may not call the API
+func (p corsPolicy) allowOrigin(origin string) string {
 	if p.any {
-		return true
+		return "*"
 	}
 
 	normalized, err := normalizeOrigin(origin)
 	if err != nil || normalized == "*" {
-		return false
+		return ""
 	}
 	_, ok := p.origins[normalized]
-	return ok
+	if !ok {
+		return ""
+	}
+
+	return normalized
 }
 
 // middlewareCORS lets the browser origins in the configuration call the API, such as a dashboard served by the "francis dashboard" command
@@ -90,22 +94,23 @@ func (s *Server) middlewareCORS(next http.Handler) http.Handler {
 
 		// A preflight asks whether the actual request may be sent, so it is answered here without reaching the routes
 		preflight := r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
-		allowed := s.cors.allows(origin)
-		if preflight && !allowed {
+		allowOrigin := s.cors.allowOrigin(origin)
+		if preflight && allowOrigin == "" {
 			writeError(w, r, newAPIErrorf(http.StatusForbidden, CodeForbidden, "the origin '%s' is not allowed to call the API", origin))
 			return
 		}
 
 		// Other requests from an origin that isn't allowed still run, without the headers that let the page read the response
 		// Browsers also send an Origin header with same-origin POST requests, such as those of the embedded dashboard, which must keep working
-		if !allowed {
+		if allowOrigin == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
 
+		// Vary on Origin even when answering "*", since requests without an Origin header get no CORS headers at all
 		h := w.Header()
 		h.Add("Vary", "Origin")
-		h.Set("Access-Control-Allow-Origin", origin)
+		h.Set("Access-Control-Allow-Origin", allowOrigin)
 		if preflight {
 			h.Add("Vary", "Access-Control-Request-Method")
 			h.Add("Vary", "Access-Control-Request-Headers")

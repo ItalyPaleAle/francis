@@ -179,3 +179,16 @@ func GetJob(ctx context.Context, svc *actor.Service, jobID string) (actor.JobInf
 func RetryJob(ctx context.Context, svc *actor.Service, jobID string) (string, error) {
 	return actor.BuiltInRetryJob(builtinkey.New(), ctx, svc, jobID)
 }
+
+type serviceCtxKey struct{}
+
+// WithService returns a copy of ctx that carries the actor.Service of the host running a built-in actor
+func WithService(ctx context.Context, svc *actor.Service) context.Context {
+	return context.WithValue(ctx, serviceCtxKey{}, svc)
+}
+
+// ServiceFromContext returns the actor.Service stored in ctx by WithService, or nil if there is none
+func ServiceFromContext(ctx context.Context) *actor.Service {
+	svc, _ := ctx.Value(serviceCtxKey{}).(*actor.Service)
+	return svc
+}

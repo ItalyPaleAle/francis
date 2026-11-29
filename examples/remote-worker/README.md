@@ -51,7 +51,7 @@ log:
   level: debug
 ```
 
-The runtime discovers `config.yaml` from its working directory, so the commands below run from this example's directory without any flag. (You can also point it at any path with the `FRANCIS_CONFIG` environment variable.)
+The runtime doesn't look for a config file in its working directory, so the commands below (and `supervisord.conf`) point it at this example's `config.yaml` with the `-c` flag.
 
 Once a host bootstraps, the runtime issues it a short-lived workload certificate and all
 later connections (to the runtime and between peer hosts) use mTLS. To close the
@@ -59,7 +59,7 @@ first-connection trust gap, print the CA and pin it on the workers:
 
 ```sh
 # the worker can pass the output to remote.WithPinnedCA
-bin/runtime print-ca
+bin/runtime print-ca -c config.yaml
 ```
 
 ## How to run (with supervisord)
@@ -89,10 +89,10 @@ supervisorctl -c supervisord.conf restart runtime
 
 ## How to run (manually, without supervisord)
 
-Start the runtime in one terminal (it loads `config.yaml` from the current directory):
+Start the runtime in one terminal, pointing it at this example's `config.yaml`:
 
 ```sh
-go run ../../cmd/runtime
+go run ../../cmd/runtime -c config.yaml
 ```
 
 Then start two workers in separate terminals:

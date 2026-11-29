@@ -45,7 +45,7 @@ go build -o bin/runtime github.com/italypaleale/francis/cmd/runtime
 
 # Print the CA so workers can verify the runtime on first connection
 # Loads config.yaml in the current directory
-bin/runtime print-ca
+bin/runtime print-ca -c config.yaml
 ```
 
 ## Creating a remote worker

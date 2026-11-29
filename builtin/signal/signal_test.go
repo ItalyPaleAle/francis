@@ -311,6 +311,79 @@ func TestSignalActorCheck(t *testing.T) {
 	})
 }
 
+func TestSignalActorRetention(t *testing.T) {
+	// completeAndAge completes the signal on a fresh actor, then moves its in-memory completion back in time by age, as if the activation had stayed warm that long
+	completeAndAge := func(t *testing.T, s *Signal, age time.Duration) (*signalActor, *actor_mocks.MockClient[signalState]) {
+		t.Helper()
+
+		a, cl := newTestActor(t, s)
+		cl.EXPECT().GetState(mock.Anything).Return(signalState{}, nil).Once()
+		cl.EXPECT().SetState(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		_, err := a.complete(t.Context(), envelopeOf(t, completeRequest{Data: []byte("payload")}))
+		require.NoError(t, err)
+
+		a.mu.Lock()
+		a.completedAt = a.completedAt.Add(-age)
+		a.mu.Unlock()
+		return a, cl
+	}
+
+	t.Run("a warm activation keeps serving the completion within the window", func(t *testing.T) {
+		s, err := New("test", WithRetention(time.Hour))
+		require.NoError(t, err)
+		a, _ := completeAndAge(t, s, 30*time.Minute)
+
+		res, err := a.check(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, signalResult{Completed: true, Data: []byte("payload")}, res)
+	})
+
+	t.Run("a warm activation forgets the completion once the window has passed", func(t *testing.T) {
+		s, err := New("test", WithRetention(time.Hour))
+		require.NoError(t, err)
+		a, cl := completeAndAge(t, s, time.Hour+time.Second)
+
+		// The stored record has expired, so the signal reads as never having fired
+		res, err := a.check(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, signalResult{Completed: false}, res)
+
+		// A wait parks again rather than returning the forgotten payload
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err = a.wait(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		// A new completion is persisted and releases a waiter, whether it parked before the completion or arrives after it
+		waitRes := make(chan any, 1)
+		go func() {
+			res, _ := a.wait(t.Context())
+			waitRes <- res
+		}()
+		cl.EXPECT().SetState(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		res, err = a.complete(t.Context(), envelopeOf(t, completeRequest{Data: []byte("again")}))
+		require.NoError(t, err)
+		assert.Nil(t, res, "the expired completion must not count as an earlier one")
+
+		select {
+		case res := <-waitRes:
+			assert.Equal(t, signalResult{Completed: true, Data: []byte("again")}, res)
+		case <-time.After(3 * time.Second):
+			t.Fatal("the waiter was not released by the new completion")
+		}
+	})
+
+	t.Run("a signal without expiration never forgets its completion", func(t *testing.T) {
+		s, err := New("test", WithRetention(-1))
+		require.NoError(t, err)
+		a, _ := completeAndAge(t, s, 365*24*time.Hour)
+
+		res, err := a.check(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, signalResult{Completed: true, Data: []byte("payload")}, res)
+	})
+}
+
 func TestSignalActorInvoke(t *testing.T) {
 	a, _ := newTestActor(t, mustSignal(t))
 

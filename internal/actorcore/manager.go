@@ -556,24 +556,9 @@ func (m *Manager) haltSnapshot(snapshot []*ActiveActor, abandon bool) error {
 	return nil
 }
 
-// Halt gracefully halts a single actor that is active on this host
+// Halt gracefully halts a single actor that is active on this host, returning once its deactivation completed
+// When an idle, deferred, or drain deactivation already owns the actor, this waits for that one to finish instead of returning while Deactivate may still be running
 func (m *Manager) Halt(actorType string, actorID string) error {
-	aRef := ref.NewActorRef(actorType, actorID)
-	act, ok := m.Actors.Get(aRef.String())
-	if !ok || act == nil {
-		return actor.ErrActorNotHosted
-	}
-
-	err := m.HaltActiveActor(act, true)
-	if err != nil {
-		return fmt.Errorf("failed to halt actor: %w", err)
-	}
-
-	return nil
-}
-
-// HaltAndWait halts an actor on this host and waits for any already-running deactivation of that instance to complete before returning
-func (m *Manager) HaltAndWait(actorType string, actorID string) error {
 	aRef := ref.NewActorRef(actorType, actorID)
 	act, ok := m.Actors.Get(aRef.String())
 	if !ok || act == nil {

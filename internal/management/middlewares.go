@@ -78,8 +78,10 @@ func (s *Server) middlewareAuthenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller := s.auth.authenticate(r)
 		if caller == nil {
+			apiErr := newAPIError(http.StatusUnauthorized, CodeUnauthorized, "a valid bearer token is required")
+			s.auditDenied(r, apiErr)
 			w.Header().Set("WWW-Authenticate", `Bearer realm="francis-management"`)
-			writeError(w, r, newAPIError(http.StatusUnauthorized, CodeUnauthorized, "a valid bearer token is required"))
+			writeError(w, r, apiErr)
 			return
 		}
 
@@ -93,7 +95,9 @@ func (s *Server) middlewareRequireScope(scope Scope) httpserver.Middleware {
 		// Authentication runs first and stores the caller, which is then authorized from the route's declared scope
 		authorize := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !callerFromContext(r.Context()).Has(scope) {
-				writeError(w, r, newAPIErrorf(http.StatusForbidden, CodeForbidden, "the token does not grant the '%s' scope", scope))
+				apiErr := newAPIErrorf(http.StatusForbidden, CodeForbidden, "the token does not grant the '%s' scope", scope)
+				s.auditDenied(r, apiErr, slog.String("scope", string(scope)))
+				writeError(w, r, apiErr)
 				return
 			}
 

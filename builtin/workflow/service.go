@@ -329,18 +329,29 @@ type ListOptions struct {
 // InstanceList is a page of instances returned by List
 type InstanceList struct {
 	// Instances in this page, ordered by instance ID, which for the default UUIDv7 IDs is creation order
+	// A page can hold fewer instances than the limit, or none at all, even when HasMore is true, so keep paging with AfterID until it is empty
 	Instances []InstanceStatus
 	// HasMore is true when more instances exist after the last one in this page
 	HasMore bool
+
+	// lastScannedID is the ID of the last stored record the page read, including any record that isn't listed as an instance
+	lastScannedID string
 }
 
 // AfterID returns the cursor to set as ListOptions.After to retrieve the page following this one
 // It is empty when this page is the last one, so a loop that pages until it gets an empty cursor visits every instance exactly once
+// The cursor resumes after the last record the page read rather than the last instance it returned, so records that aren't listed as instances neither end the paging early nor get read again
 func (l InstanceList) AfterID() string {
-	if !l.HasMore || len(l.Instances) == 0 {
+	switch {
+	case !l.HasMore:
 		return ""
+	case l.lastScannedID != "":
+		return l.lastScannedID
+	case len(l.Instances) == 0:
+		return ""
+	default:
+		return l.Instances[len(l.Instances)-1].InstanceID
 	}
-	return l.Instances[len(l.Instances)-1].InstanceID
 }
 
 // List returns a page of instances, filtered server-side on the workflow labels the orchestrator writes with every journal write
@@ -372,8 +383,9 @@ func (s *WorkflowService) List(ctx context.Context, opts *ListOptions) (Instance
 	}
 
 	res := InstanceList{
-		Instances: make([]InstanceStatus, 0, len(page.States)),
-		HasMore:   page.HasMore,
+		Instances:     make([]InstanceStatus, 0, len(page.States)),
+		HasMore:       page.HasMore,
+		lastScannedID: page.AfterID(),
 	}
 	for i := range page.States {
 		st := page.States[i].Data

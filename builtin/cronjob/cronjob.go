@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -113,6 +114,12 @@ func newCronJob(name string, opts ...Option) (*CronJob, error) {
 		return nil, errors.New("jitter must not be negative")
 	}
 
+	// An occurrence's offset is drawn from a range twice the jitter, which would overflow and panic for a larger one
+	// An interval schedule keeps the jitter under half its period anyway, but a cron schedule's jitter has no other bound
+	if o.jitter > maxJitter {
+		return nil, fmt.Errorf("jitter must not exceed %v", maxJitter)
+	}
+
 	// Validate the configured schedule
 	switch {
 	case o.interval != "":
@@ -154,7 +161,8 @@ func newCronJob(name string, opts ...Option) (*CronJob, error) {
 			// The same reserved type backs two instances: the runner executes the job, every other ID is the scheduler singleton
 			if actorID == runnerActorID {
 				return &cronJobRunner{
-					job: o.job,
+					job:     o.job,
+					service: service,
 					// Planning on the scheduler serializes each successor with unregister without putting the user callback on the scheduler's turn
 					planNext: func(ctx context.Context, payload scheduledRunPayload) error {
 						_, rErr := builtinactor.Invoke(ctx, service, actorType, methodPlanScheduledRun, payload)
@@ -698,7 +706,8 @@ func (a *cronJobScheduler) cancelScheduledRuns(ctx context.Context, live []actor
 // It implements actor.ActorJob, and each occurrence (scheduled, immediate, or triggered) arrives as a durable run job
 // Splitting it from the scheduler gives the two independent turn locks, so a long-running job does not block the scheduler's lifecycle invocations
 type cronJobRunner struct {
-	job func(ctx context.Context) error
+	job     func(ctx context.Context) error
+	service *actor.Service
 	// planNext asks the scheduler to advance a jittered chain while holding its turn lock
 	planNext func(ctx context.Context, payload scheduledRunPayload) error
 	// client manages recovery alarms on the runner if a jittered occurrence dead-letters before handing the chain on
@@ -821,7 +830,7 @@ func (a *cronJobRunner) run(ctx context.Context) error {
 	}
 	start := time.Now()
 
-	err := a.job(ctx)
+	err := a.job(builtinactor.WithService(ctx, a.service))
 
 	duration := time.Since(start)
 	if err != nil {
@@ -853,6 +862,9 @@ func planRun(ctx context.Context, runner actor.Client[struct{}], nominal time.Ti
 
 	return due, nil
 }
+
+// maxJitter is the largest jitter whose doubled range still fits in a time.Duration
+const maxJitter = time.Duration(math.MaxInt64 / 2)
 
 // jitterDueTime offsets t by a random amount in the range +/- jitter, so cron jobs sharing a schedule do not all fire at the same instant
 func jitterDueTime(t time.Time, jitter time.Duration) time.Time {

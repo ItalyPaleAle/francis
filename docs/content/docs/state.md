@@ -44,6 +44,17 @@ err := c.client.SetState(ctx, state, nil)
 
 `SetState` persists the value and updates the in-memory cache. State is only durable once `SetState` returns successfully: mutating the struct alone does not persist anything.
 
+The cache holds a shallow copy of your state. When `T` contains slices, maps, or pointers, the value `GetState` returns shares that memory with the cache, so changing it in place (such as `state.Items[0] = "pen"` or `state.Counts["book"]++`) also changes what the next `GetState` returns in this activation, even if `SetState` is never called or fails, or the change happened in a `Peek`.
+
+To keep the cache matching what's stored, copy a map or slice before changing it, and don't reuse a value after passing it to `SetState`:
+
+```go
+items := slices.Clone(state.Items)
+items[0] = "pen"
+state.Items = items
+err := c.client.SetState(ctx, state, nil)
+```
+
 ### Deleting state
 
 ```go
