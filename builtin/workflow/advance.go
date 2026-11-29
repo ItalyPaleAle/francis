@@ -346,8 +346,8 @@ func (st *instanceState) applyRaisedEvent(def *definition, p *eventPayload, now 
 			continue
 		}
 
-		// Only the open wait accepts its event, so an event raised before the step is reached, or after it completed, records nothing
-		if sr.Status != StepRunning {
+		// Accept the event while the wait is running or once per upcoming wait before the cursor reaches it, ignoring duplicates after completion
+		if sr.Status != StepRunning && (sr.Status != StepPending || sr.Event != nil) {
 			return true
 		}
 
@@ -355,8 +355,10 @@ func (st *instanceState) applyRaisedEvent(def *definition, p *eventPayload, now 
 		if sr.Event == nil {
 			sr.Event = json.RawMessage("null")
 		}
-		sr.Remaining = 0
-		sr.CompletedAt = now
+		if sr.Status == StepRunning {
+			sr.Remaining = 0
+			sr.CompletedAt = now
+		}
 		return false
 	}
 

@@ -149,19 +149,21 @@ func (h *Host) executeAlarm(ctx context.Context, req protocol.ExecuteAlarmReques
 		// Drain and deactivate the actor locally before replying so no queued turn or Deactivate hook on this host overlaps with the host the runtime re-routes the job to
 		if errors.Is(err, actorcore.ErrCapacityExhausted) {
 			h.placementCache.Delete(aRef.String())
-			err = h.core.DeactivateForReroute(ctx, req.ActorType, req.ActorID)
-			if err != nil {
-				h.log.WarnContext(ctx, "Failed to deactivate actor after capacity exhaustion", slog.String("actorRef", aRef.String()), slog.Any("error", err))
+			dErr := h.core.DeactivateForReroute(ctx, req.ActorType, req.ActorID)
+			if dErr != nil {
+				h.log.WarnContext(ctx, "Failed to deactivate actor after capacity exhaustion", slog.String("actorRef", aRef.String()), slog.Any("error", dErr))
 			}
+
 			return protocol.ExecuteAlarmResponse{}, protocol.NewError(protocol.ErrCodeCapacityExhausted, err.Error())
 		}
 
 		if errors.Is(err, actor.ErrJobRejected) {
 			h.placementCache.Delete(aRef.String())
-			err = h.core.DeactivateForReroute(ctx, req.ActorType, req.ActorID)
-			if err != nil {
-				h.log.WarnContext(ctx, "Failed to deactivate actor after job rejection", slog.String("actorRef", aRef.String()), slog.Any("error", err))
+			dErr := h.core.DeactivateForReroute(ctx, req.ActorType, req.ActorID)
+			if dErr != nil {
+				h.log.WarnContext(ctx, "Failed to deactivate actor after job rejection", slog.String("actorRef", aRef.String()), slog.Any("error", dErr))
 			}
+
 			return protocol.ExecuteAlarmResponse{}, protocol.NewError(protocol.ErrCodeJobRejected, err.Error())
 		}
 

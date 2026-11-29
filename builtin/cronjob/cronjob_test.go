@@ -977,7 +977,10 @@ type fakeClient[T any] struct {
 	getJobErr  error
 
 	// jobs is what ListJobs returns, standing in for the runner's live and dead-lettered jobs
-	jobs []actor.JobInfo
+	jobs          []actor.JobInfo
+	alarms        []string
+	alarmProps    []actor.AlarmProperties
+	deletedAlarms []string
 }
 
 type dispatchCall struct {
@@ -1035,11 +1038,14 @@ func (f *fakeClient[T]) Peek(context.Context, string, string, string, any, ...ac
 	return nil, nil
 }
 
-func (f *fakeClient[T]) SetAlarm(context.Context, string, actor.AlarmProperties) error {
+func (f *fakeClient[T]) SetAlarm(_ context.Context, name string, props actor.AlarmProperties) error {
+	f.alarms = append(f.alarms, name)
+	f.alarmProps = append(f.alarmProps, props)
 	return nil
 }
 
-func (f *fakeClient[T]) DeleteAlarm(context.Context, string) error {
+func (f *fakeClient[T]) DeleteAlarm(_ context.Context, name string) error {
+	f.deletedAlarms = append(f.deletedAlarms, name)
 	return nil
 }
 
@@ -1074,3 +1080,56 @@ var (
 	_ builtinactor.BuiltInActor = (*CronJob)(nil)
 	_ actor.ActorBootstrapper   = (*cronJobScheduler)(nil)
 )
+
+func TestCronJobRejectsDotsAndRecoversTerminalAndJitteredSchedules(t *testing.T) {
+	_, err := New("orders.purge", WithInterval(time.Minute), WithJob(func(context.Context) error { return nil }))
+	require.Error(t, err)
+
+	// reconcileSchedule re-registers when the persisted recurring job ended terminally
+	stateCli := &fakeClient[cronJobState]{state: cronJobState{JobID: "dead-job-1"}}
+	runnerCli := &fakeClient[struct{}]{
+		dispatchID: "new-job-2",
+		getJobInfo: actor.JobInfo{
+			JobID:    "dead-job-1",
+			Status:   actor.JobStatusDeadLettered,
+			Interval: "PT1M",
+		},
+	}
+	sched := &cronJobScheduler{
+		interval: "PT1M",
+		state:    stateCli,
+		runner:   runnerCli,
+	}
+	err = sched.reconcileSchedule(t.Context(), "dead-job-1")
+	require.NoError(t, err)
+	assert.Equal(t, "new-job-2", stateCli.state.JobID)
+	require.Len(t, runnerCli.dispatches, 1)
+
+	// cronJobRunner.JobFailed arms a recovery alarm if planNext fails during an outage, and Alarm clears it once planNext succeeds
+	runnerSelf := &fakeClient[struct{}]{}
+	var failPlan bool
+	var planned []scheduledRunPayload
+	runner := &cronJobRunner{
+		job: func(context.Context) error { return nil },
+		planNext: func(_ context.Context, p scheduledRunPayload) error {
+			if failPlan {
+				return errors.New("db unavailable")
+			}
+			planned = append(planned, p)
+			return nil
+		},
+		client: runnerSelf,
+	}
+
+	payload := scheduledRunPayload{ChainID: "chain-1", Nominal: time.Now().Truncate(time.Second)}
+	failPlan = true
+	runner.JobFailed(t.Context(), methodScheduledRun, envelopeFor(t, payload), errors.New("exhausted"))
+	require.Len(t, runnerSelf.alarms, 1)
+
+	failPlan = false
+	err = runner.Alarm(t.Context(), runnerSelf.alarms[0], envelopeFor(t, payload))
+	require.NoError(t, err)
+	require.Len(t, planned, 1)
+	assert.Equal(t, "chain-1", planned[0].ChainID)
+	assert.Equal(t, runnerSelf.alarms, runnerSelf.deletedAlarms)
+}

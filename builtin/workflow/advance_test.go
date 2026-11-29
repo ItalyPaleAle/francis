@@ -1826,3 +1826,34 @@ func TestUnwindOfACompletedChildGetsAFreshBudgetWithoutMovingStartedAt(t *testin
 	assert.True(t, st.StartedAt.Equal(now), "StartedAt moved to %v", st.StartedAt)
 	assert.True(t, instanceDeadline(st, def).Equal(unwound.Add(time.Hour)))
 }
+
+func TestWaitEventValidationAndEarlyBuffering(t *testing.T) {
+	_, err := New("bad-slash", WithSteps(WaitForEvent("w", WithEventName("a/b"))))
+	require.Error(t, err)
+
+	_, err = New("bad-pipe", WithSteps(WaitForEvent("w", WithEventName("a|b"))))
+	require.Error(t, err)
+
+	now := time.Now()
+	def := testDefinition(t, "early-event", WithSteps(
+		Step("first", WithRun(noopRun)),
+		WaitForEvent("approval", WithEventTimeout(time.Hour)),
+		Step("after", WithRun(noopRun)),
+	))
+	st := startJournal(t, def, now)
+	require.Equal(t, StepPending, stepStatus(t, st, "approval"))
+
+	// An event arriving while step "first" is still running is buffered on "approval" rather than silently lost
+	dup := apply(st, def, &event{kind: evRaise, raise: &eventPayload{Name: "approval", Payload: json.RawMessage(`"pre-approved"`)}}, now)
+	assert.False(t, dup)
+	// A duplicate before the step opens is ignored
+	dup = apply(st, def, &event{kind: evRaise, raise: &eventPayload{Name: "approval", Payload: json.RawMessage(`"other"`)}}, now)
+	assert.True(t, dup)
+
+	reportSuccess(t, st, def, "first", 0, "ok", now)
+	advance(st, def, "inst-1", now)
+
+	assert.Equal(t, StepCompleted, stepStatus(t, st, "approval"))
+	assert.Equal(t, StepRunning, stepStatus(t, st, "after"))
+	assert.JSONEq(t, `"pre-approved"`, string(def.byName["approval"].stepOutput(st.step("approval"))))
+}

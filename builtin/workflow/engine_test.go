@@ -451,6 +451,26 @@ func (f *fakeHost) deadLetter(jobID string, lastError string) {
 	}
 }
 
+func (f *fakeHost) completeJob(jobID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	j, ok := f.jobs[jobID]
+	if !ok {
+		return
+	}
+
+	j.Status = actor.JobStatusCompleted
+	j.EndedAt = time.Now()
+	f.jobs[jobID] = j
+
+	for k, id := range f.liveKeys {
+		if id == jobID {
+			delete(f.liveKeys, k)
+		}
+	}
+}
+
 // jobIDFor returns the ID of the one job dispatched to an actor with a given method
 func (f *fakeHost) jobIDFor(actorType string, actorID string, method string) string {
 	f.mu.Lock()

@@ -19,6 +19,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/builtinactor"
 	"github.com/italypaleale/francis/internal/builtinkey"
+	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/tracing"
 )
 
@@ -154,7 +155,7 @@ func (o *orchestrator) Alarm(ctx context.Context, name string, data actor.Envelo
 	// A failed turn leaves the recurring row intact, so runtime completion schedules its next occurrence without consuming a finite retry budget
 	err = o.runDeadline(ctx)
 	if err != nil && o.log != nil {
-		o.log.WarnContext(ctx, "Workflow deadline turn failed; its recurring alarm will retry", slog.Any("error", err))
+		o.log.WarnContext(ctx, "Workflow deadline turn failed, its recurring alarm will retry", slog.Any("error", err))
 	}
 	return nil
 }
@@ -644,6 +645,7 @@ func (o *orchestrator) turn(ctx context.Context, ev *event) (err error) {
 
 	now := st.deadlineTurnTime(ev, time.Now())
 	statusBefore := st.Status
+	priorUnacked := snapshotUnackedAttempts(&st)
 
 	// Phase 2: fold the event into the journal
 	// A duplicate, or a report for a task the journal already has an outcome for, records nothing here, including this very turn being retried after its SetState succeeded and its reconcile failed
@@ -696,7 +698,7 @@ func (o *orchestrator) turn(ctx context.Context, ev *event) (err error) {
 	// Phase 4b: everything the journal says should be running is dispatched, idempotently
 	// This runs on every turn, including the ones that recorded nothing, so a turn that persisted a result and then failed to dispatch cannot stall the instance forever
 	forceParentReport := ev.kind == evStart && st.Status.IsTerminal() && st.Parent != nil
-	err = o.reconcile(ctx, &st, now, forceParentReport)
+	err = o.reconcile(ctx, &st, now, forceParentReport, priorUnacked)
 	if err != nil {
 		return err
 	}
@@ -982,7 +984,7 @@ func (o *orchestrator) recordTransitions(ctx context.Context, st *instanceState,
 
 // reconcile derives the set of tasks that should be in flight from the journal and dispatches each one with a stable idempotency key
 // It is the only thing that schedules work, it is safe to run at any time, and it is a no-op while the instance is suspended
-func (o *orchestrator) reconcile(ctx context.Context, st *instanceState, now time.Time, forceParentReport bool) error {
+func (o *orchestrator) reconcile(ctx context.Context, st *instanceState, now time.Time, forceParentReport bool, priorUnacked map[taskKey]int) error {
 	// A terminated instance reports to its parent, drops its timers, and lets go of its activation, so a wide fan-out does not hold one per instance after it is done
 	if st.Status.IsTerminal() {
 		err := o.reportToParent(ctx, st, forceParentReport)
@@ -1016,9 +1018,9 @@ func (o *orchestrator) reconcile(ctx context.Context, st *instanceState, now tim
 		var stepAcks []dispatchAck
 		switch sr.Status {
 		case StepRunning:
-			stepAcks, err = o.dispatchForward(ctx, st, sr, d, now)
+			stepAcks, err = o.dispatchForward(ctx, st, sr, d, now, priorUnacked)
 		case StepCompensating:
-			stepAcks, err = o.dispatchCompensations(ctx, st, sr, d, now)
+			stepAcks, err = o.dispatchCompensations(ctx, st, sr, d, now, priorUnacked)
 		default:
 			// A step that settled while tasks were still outstanding leaves pending jobs behind, which are cancelled so the work that has not started never does
 			err = o.cancelOutstanding(ctx, st, sr)
@@ -1055,14 +1057,70 @@ func (o *orchestrator) reconcile(ctx context.Context, st *instanceState, now tim
 
 	if st.Status.IsTerminal() {
 		o.recordTransitions(ctx, st, &event{}, statusBefore, before)
-		return o.reconcile(ctx, st, now, forceParentReport)
+		return o.reconcile(ctx, st, now, forceParentReport, nil)
 	}
 
 	return nil
 }
 
+// snapshotUnackedAttempts records open non-child task attempts whose DispatchedAttempt marker was not durable when the turn began
+func snapshotUnackedAttempts(st *instanceState) map[taskKey]int {
+	var out map[taskKey]int
+	for i := range st.Steps {
+		sr := &st.Steps[i]
+		switch sr.Status {
+		case StepRunning:
+			for j := range sr.Tasks {
+				tr := &sr.Tasks[j]
+				if tr.Done || tr.ChildID != "" || tr.DispatchedAttempt >= tr.Attempts {
+					continue
+				}
+
+				if out == nil {
+					out = make(map[taskKey]int)
+				}
+
+				out[taskKey{step: sr.Name, index: tr.Index}] = tr.Attempts
+			}
+		case StepCompensating:
+			for j := range sr.Tasks {
+				tr := &sr.Tasks[j]
+				if tr.Comp == nil || tr.Comp.Done || tr.ChildID != "" || tr.Comp.DispatchedAttempt >= tr.Comp.Attempts {
+					continue
+				}
+
+				if out == nil {
+					out = make(map[taskKey]int)
+				}
+
+				out[taskKey{step: sr.Name, index: tr.Index, undo: true}] = tr.Comp.Attempts
+			}
+		}
+	}
+	return out
+}
+
+// workerAttemptAlreadyCompleted checks whether a pre-existing task attempt has already completed on its worker actor
+// This prevents a fresh activation after idle eviction (>5m) from re-dispatching a completed single-task step before methodDone runs, while still coalescing onto live jobs
+func (o *orchestrator) workerAttemptAlreadyCompleted(ctx context.Context, actorType string, actorID string, method string, attempt int) (bool, error) {
+	client := builtinactor.NewClient[struct{}](actorType, actorID, o.svc)
+	jobs, err := client.ListJobs(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to inspect worker jobs for %s/%s: %w", actorType, actorID, err)
+	}
+
+	var completed int
+	for _, j := range jobs {
+		if j.Method == method && j.Status == actor.JobStatusCompleted {
+			completed++
+		}
+	}
+
+	return completed >= attempt, nil
+}
+
 // dispatchForward dispatches every forward task the journal says should be running, within the fan-out's sliding window, and returns a marker for each job that was accepted
-func (o *orchestrator) dispatchForward(ctx context.Context, st *instanceState, sr *stepRecord, d *stepDef, now time.Time) ([]dispatchAck, error) {
+func (o *orchestrator) dispatchForward(ctx context.Context, st *instanceState, sr *stepRecord, d *stepDef, now time.Time, priorUnacked map[taskKey]int) ([]dispatchAck, error) {
 	// A wait step has no task to dispatch: it is completed by RaiseEvent or failed by its own timeout
 	if d.kind == KindWait {
 		return nil, nil
@@ -1084,6 +1142,30 @@ func (o *orchestrator) dispatchForward(ctx context.Context, st *instanceState, s
 		admitted++
 		if tr.DispatchedAttempt >= tr.Attempts {
 			continue
+		}
+
+		member := memberDef(d, tr.Index)
+		if tr.ChildID == "" && priorUnacked[taskKey{step: sr.Name, index: tr.Index}] == tr.Attempts {
+			workerType := tr.WorkerType
+			if workerType == "" {
+				workerType = o.wf.workerType(member.capability)
+			}
+
+			already, err := o.workerAttemptAlreadyCompleted(ctx, workerType, workerActorID(o.instanceID, sr.Name, tr.Index), methodRun, tr.Attempts)
+			if err != nil {
+				return acks, err
+			}
+
+			if already {
+				tr.DispatchedAttempt = tr.Attempts
+				acks = append(acks, dispatchAck{
+					step:    sr.Name,
+					index:   tr.Index,
+					attempt: tr.Attempts,
+					at:      time.Now(),
+				})
+				continue
+			}
 		}
 
 		err := o.dispatchTask(ctx, st, sr, d, tr, now)
@@ -1186,7 +1268,7 @@ func (o *orchestrator) startChild(ctx context.Context, st *instanceState, sr *st
 }
 
 // dispatchCompensations dispatches every compensation of the frame being unwound, which run concurrently because the tasks had no order between them going forward, and returns a marker for each job that was accepted
-func (o *orchestrator) dispatchCompensations(ctx context.Context, st *instanceState, sr *stepRecord, d *stepDef, now time.Time) ([]dispatchAck, error) {
+func (o *orchestrator) dispatchCompensations(ctx context.Context, st *instanceState, sr *stepRecord, d *stepDef, now time.Time, priorUnacked map[taskKey]int) ([]dispatchAck, error) {
 	var acks []dispatchAck
 	for i := range sr.Tasks {
 		tr := &sr.Tasks[i]
@@ -1215,6 +1297,30 @@ func (o *orchestrator) dispatchCompensations(ctx context.Context, st *instanceSt
 			continue
 		}
 
+		undoType := tr.UndoType
+		if undoType == "" {
+			undoType = o.wf.undoType(member.capability)
+		}
+
+		if priorUnacked[taskKey{step: sr.Name, index: tr.Index, undo: true}] == tr.Comp.Attempts {
+			already, err := o.workerAttemptAlreadyCompleted(ctx, undoType, workerActorID(o.instanceID, sr.Name, tr.Index), methodCompensate, tr.Comp.Attempts)
+			if err != nil {
+				return acks, err
+			}
+
+			if already {
+				tr.Comp.DispatchedAttempt = tr.Comp.Attempts
+				acks = append(acks, dispatchAck{
+					step:    sr.Name,
+					index:   tr.Index,
+					undo:    true,
+					attempt: tr.Comp.Attempts,
+					at:      time.Now(),
+				})
+				continue
+			}
+		}
+
 		payload := o.buildRunPayload(st, sr, d, member, tr)
 		payload.Attempt = tr.Comp.Attempts
 		payload.Result = tr.Output
@@ -1226,10 +1332,6 @@ func (o *orchestrator) dispatchCompensations(ctx context.Context, st *instanceSt
 		}
 
 		// The compensation runs on the undo queue of the same capability the forward task had, since the undo almost always needs the placement the forward task ran on
-		undoType := tr.UndoType
-		if undoType == "" {
-			undoType = o.wf.undoType(member.capability)
-		}
 		client := builtinactor.NewClient[struct{}](undoType, workerActorID(o.instanceID, sr.Name, tr.Index), o.svc)
 		_, _, err := client.Dispatch(ctx, methodCompensate, payload, opts...)
 		if err != nil {
@@ -1296,7 +1398,7 @@ func (o *orchestrator) childDefinitionFor(stepName string, index int) *Workflow 
 	return o.def.binding(d).child
 }
 
-// cancelAllOutstanding removes queued forward and compensation work before a terminal journal becomes visible
+// cancelAllOutstanding removes queued forward and compensation work and cancels live child workflows before a terminal journal becomes visible
 func (o *orchestrator) cancelAllOutstanding(ctx context.Context, st *instanceState) error {
 	targets := make([]jobCleanupTarget, 0)
 	for i := range st.Steps {
@@ -1306,8 +1408,49 @@ func (o *orchestrator) cancelAllOutstanding(ctx context.Context, st *instanceSta
 			return err
 		}
 		targets = append(targets, stepTargets...)
+
+		for j := range sr.Tasks {
+			tr := &sr.Tasks[j]
+			if tr.ChildID == "" || (tr.Done && !tr.Abandoned) {
+				continue
+			}
+
+			err = o.cancelChildTask(ctx, st, sr.Name, tr)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	return o.cancelJobTargets(ctx, targets)
+}
+
+// cancelChildTask asks an in-flight child workflow to cancel and unwind when its parent terminates abruptly
+func (o *orchestrator) cancelChildTask(ctx context.Context, st *instanceState, stepName string, tr *taskRecord) error {
+	var bareType string
+	if tr.ChildType != "" {
+		bareType = strings.TrimPrefix(tr.ChildType, ref.BuiltInActorTypePrefix)
+	} else {
+		child := o.childDefinitionFor(stepName, tr.Index)
+		if child != nil {
+			bareType = child.baseType
+		}
+	}
+	if bareType == "" {
+		return nil
+	}
+
+	client := builtinactor.NewClient[struct{}](bareType, tr.ChildID, o.svc)
+	_, _, err := client.Dispatch(ctx, methodCancel, reasonPayload{
+		Reason:           st.Cause,
+		FromParent:       true,
+		ParentWorkflow:   o.def.name,
+		ParentInstanceID: o.instanceID,
+	}, actor.WithIdempotencyKey(methodCancel))
+	if err != nil {
+		return fmt.Errorf("failed to cancel child %s: %w", tr.ChildID, err)
+	}
+
+	return nil
 }
 
 // cancelOutstanding removes the pending jobs of a step that settled while some of its tasks had not reported
@@ -1458,7 +1601,7 @@ func (o *orchestrator) handleUnknownVersionDeadline(ctx context.Context) error {
 		return err
 	}
 	if st.Status.IsTerminal() {
-		return o.reconcile(ctx, &st, now, false)
+		return o.reconcile(ctx, &st, now, false, nil)
 	}
 	if st.Status == StatusSuspended {
 		return o.dropDeadline(ctx)
@@ -1486,12 +1629,12 @@ func (o *orchestrator) handleUnknownVersionDeadline(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		return o.reconcile(ctx, &st, now, false)
+		return o.reconcile(ctx, &st, now, false, nil)
 	}
 
 	// Parking re-arms the alarm and waits for a host that can serve the version, which is what List(Version: v) shows an operator
 	if o.log != nil {
-		o.log.WarnContext(ctx, "Workflow deadline fired on a host without the instance's version; parking",
+		o.log.WarnContext(ctx, "Workflow deadline fired on a host without the instance's version, parking",
 			slog.Int("instanceVersion", st.Version), slog.Int("hostVersion", o.def.version))
 	}
 	return o.client.SetAlarm(ctx, alarmDeadline, deadlineAlarmProperties(now.Add(defaultParkInterval)))
@@ -1537,16 +1680,28 @@ func journalSize(st *instanceState) (int, error) {
 	return len(enc), nil
 }
 
-// failForOversizedJournal ends an instance that outgrew what it can store, without compensation, since the unwind would need more journal than there is room for
+// failForOversizedJournal ends an instance that outgrew what it can store, stripping bulk payloads so the terminal journal fits below the cap
 func failForOversizedJournal(st *instanceState, size int, limit int, now time.Time) {
 	st.Status = StatusFailed
 	st.Compensation = CompensationNone
 	st.Cause = fmt.Sprintf("%s: %d bytes exceeds the %d byte limit", ErrJournalTooLarge.Error(), size, limit)
 	st.CompletedAt = now
+	st.Input = nil
+	st.Output = nil
 	st.Stack = nil
+	st.Suspended = nil
+	st.DeadlineAt = time.Time{}
 	for i := range st.Steps {
-		if st.Steps[i].Status == StepPending {
-			st.Steps[i].Status = StepSkipped
+		sr := &st.Steps[i]
+		if sr.Status == StepPending || sr.Status == StepRunning {
+			sr.Status = StepSkipped
+			sr.Remaining = 0
+			sr.CompletedAt = now
+		}
+		sr.Event = nil
+		for j := range sr.Tasks {
+			sr.Tasks[j].Item = nil
+			sr.Tasks[j].Output = nil
 		}
 	}
 }

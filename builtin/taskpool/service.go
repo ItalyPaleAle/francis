@@ -45,8 +45,10 @@ func (s TaskStatus) String() string {
 // TaskInfo describes a submitted task, spanning both live (pending/active) and dead-lettered tasks
 // Attempts and LastError are only populated once the task has been dead-lettered
 type TaskInfo struct {
-	// TaskID is the task's identifier, as returned by Submit
+	// TaskID is the task's job handle identifier, as returned by Submit
 	TaskID string
+	// TaskKey is the worker identity observed through Task.ID() (either the WithTaskKey value or a generated ID)
+	TaskKey string
 	// Capability is the capability the task required, or an empty string when it required none
 	Capability string
 	// Status is the task's current lifecycle stage
@@ -93,9 +95,9 @@ func WithRequiredCapability(capability string) SubmitOption {
 	}
 }
 
-// WithTaskKey makes the submission idempotent, using the key as the task's identity
-// Submitting twice with the same key (and the same required capability) produces a single task, and the key becomes the task ID
-// Without a key each submission is a distinct task with a server-generated ID
+// WithTaskKey makes the submission idempotent, using the key as the worker's Task.ID()
+// Submitting twice with the same key while the first task is still live (and with the same required capability) returns the existing TaskID handle
+// Without a key each submission is a distinct task with a generated ID
 func WithTaskKey(key string) SubmitOption {
 	return func(o *submitOptions) {
 		o.taskKey = key
@@ -205,6 +207,7 @@ func (s *TaskPoolService) RetryTask(ctx context.Context, taskID string) (newTask
 func (s *TaskPoolService) toTaskInfo(j actor.JobInfo) TaskInfo {
 	return TaskInfo{
 		TaskID:     j.JobID,
+		TaskKey:    j.ActorID,
 		Capability: s.pool.capabilityFromType(j.ActorType),
 		Status:     taskStatusFromJob(j.Status),
 		DueTime:    j.DueTime,

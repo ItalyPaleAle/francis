@@ -32,6 +32,7 @@ import (
 	"github.com/italypaleale/francis/builtin/cronjob"
 	"github.com/italypaleale/francis/internal/actorcore"
 	"github.com/italypaleale/francis/internal/builtinactor"
+	"github.com/italypaleale/francis/internal/builtinkey"
 	"github.com/italypaleale/francis/internal/ref"
 )
 
@@ -357,10 +358,24 @@ func (def *definition) indexStep(d *stepDef, eventNames map[string]string) error
 	// Two steps listening for the same event name would make a raised event ambiguous about which record it belongs to
 	if d.kind == KindWait {
 		evName := d.eventName
+		if evName == "" {
+			return fmt.Errorf("wait step %q requires a non-empty event name", d.name)
+		}
+
+		err = ref.ValidateComponents(evName)
+		if err != nil {
+			return fmt.Errorf("invalid event name %q on step %q: %w", evName, d.name, err)
+		}
+
+		if strings.Contains(evName, idDelimiter) {
+			return fmt.Errorf("event name %q on step %q must not contain %q", evName, d.name, idDelimiter)
+		}
+
 		other, taken := eventNames[evName]
 		if taken {
 			return fmt.Errorf("steps %q and %q both listen for event %q", other, d.name, evName)
 		}
+
 		eventNames[evName] = d.name
 	}
 
@@ -578,7 +593,7 @@ func (w *Workflow) buildRegistrations(o *options) (err error) {
 		}),
 	)
 
-	w.purgeCron, err = cronjob.New(w.name+".purge", purgeOpts...)
+	w.purgeCron, err = cronjob.NewInternal(builtinkey.New(), w.name+".purge", purgeOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to create the auto-purge cron job: %w", err)
 	}

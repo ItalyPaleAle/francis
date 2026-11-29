@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"time"
 	"uuid"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/internal/actorcore"
 	"github.com/italypaleale/francis/internal/builtinactor"
+	"github.com/italypaleale/francis/internal/builtinkey"
 	"github.com/italypaleale/francis/internal/ref"
 	timeutils "github.com/italypaleale/francis/internal/time"
 )
@@ -72,8 +74,22 @@ const (
 // When WithImmediate is set, the job also runs once right away, but only the first time it is registered
 //
 // Register the returned value on a host with the host's RegisterBuiltInActor method
-// Names must be unique within a cluster and must not contain '/'
+// Names must be unique within a cluster and must not contain '/' or '.'
 func New(name string, opts ...Option) (*CronJob, error) {
+	if strings.Contains(name, ".") {
+		return nil, fmt.Errorf("invalid cron job name %q: must not contain '.'", name)
+	}
+
+	return newCronJob(name, opts...)
+}
+
+// NewInternal builds an internal framework cron job whose name may carry a framework-managed dotted suffix such as "<workflow>.purge"
+func NewInternal(key builtinkey.Key, name string, opts ...Option) (*CronJob, error) {
+	key.MustBeValid()
+	return newCronJob(name, opts...)
+}
+
+func newCronJob(name string, opts ...Option) (*CronJob, error) {
 	if name == "" {
 		return nil, errors.New("cron job name is required")
 	}
@@ -144,7 +160,8 @@ func New(name string, opts ...Option) (*CronJob, error) {
 						_, rErr := builtinactor.Invoke(ctx, service, actorType, methodPlanScheduledRun, payload)
 						return rErr
 					},
-					log: log,
+					client: builtinactor.NewClient[struct{}](actorType, runnerActorID, service),
+					log:    log,
 				}
 			}
 
@@ -304,7 +321,7 @@ func (a *cronJobScheduler) register(ctx context.Context) error {
 	// A chain left behind by a configuration that had jitter would keep running alongside the recurring job, so it goes first
 	if state.ChainInterval != "" || state.ChainCron != "" {
 		if a.log != nil {
-			a.log.Info("Jitter was removed; replacing the run chain with a recurring job")
+			a.log.Info("Jitter was removed, replacing the run chain with a recurring job")
 		}
 
 		// The recurring job picks the schedule up at the occurrence the chain had already committed to
@@ -330,7 +347,7 @@ func (a *cronJobScheduler) registerChain(ctx context.Context, state cronJobState
 	// A recurring job left behind by a configuration without jitter is replaced by the chain
 	if state.JobID != "" {
 		if a.log != nil {
-			a.log.Info("Jitter was added; replacing the recurring job with a run chain", slog.String("oldJobID", state.JobID))
+			a.log.Info("Jitter was added, replacing the recurring job with a run chain", slog.String("oldJobID", state.JobID))
 		}
 
 		err = a.runner.DeleteJob(ctx, state.JobID)
@@ -473,12 +490,20 @@ func (a *cronJobScheduler) reconcileSchedule(ctx context.Context, jobID string) 
 	job, err := a.runner.GetJob(ctx, jobID)
 	if errors.Is(err, actor.ErrJobNotFound) {
 		if a.log != nil {
-			a.log.Warn("Registered cron job is missing; re-registering", slog.String("jobID", jobID))
+			a.log.Warn("Registered cron job is missing, re-registering", slog.String("jobID", jobID))
 		}
 
 		return a.registerNew(ctx, time.Time{})
 	} else if err != nil {
 		return fmt.Errorf("failed to load registered cron job: %w", err)
+	}
+
+	if job.Status.IsTerminal() {
+		if a.log != nil {
+			a.log.Warn("Registered cron job ended terminally, re-registering", slog.String("jobID", jobID), slog.String("status", job.Status.String()))
+		}
+
+		return a.registerNew(ctx, time.Time{})
 	}
 
 	if job.Cron == a.cron && job.Interval == a.interval {
@@ -490,7 +515,7 @@ func (a *cronJobScheduler) reconcileSchedule(ctx context.Context, jobID string) 
 	}
 
 	if a.log != nil {
-		a.log.Info("Cron job schedule changed; replacing recurring job", slog.String("oldJobID", jobID))
+		a.log.Info("Cron job schedule changed, replacing recurring job", slog.String("oldJobID", jobID))
 	}
 
 	err = a.runner.DeleteJob(ctx, jobID)
@@ -676,6 +701,8 @@ type cronJobRunner struct {
 	job func(ctx context.Context) error
 	// planNext asks the scheduler to advance a jittered chain while holding its turn lock
 	planNext func(ctx context.Context, payload scheduledRunPayload) error
+	// client manages recovery alarms on the runner if a jittered occurrence dead-letters before handing the chain on
+	client actor.Client[struct{}]
 	// log reports run start/completion events
 	log *slog.Logger
 }
@@ -725,6 +752,66 @@ func (a *cronJobRunner) scheduledRun(ctx context.Context, data actor.Envelope) e
 	}
 
 	return a.run(ctx)
+}
+
+const chainRecoverAlarmPrefix = "recover-chain-"
+
+// JobFailed keeps a jittered cron chain alive when a scheduled occurrence exhausts its retries during an outage before planNext succeeded
+func (a *cronJobRunner) JobFailed(ctx context.Context, method string, data actor.Envelope, jobErr error) {
+	if method != methodScheduledRun || errors.Is(jobErr, actor.ErrJobPermanentFailure) || a.planNext == nil || data == nil {
+		return
+	}
+
+	var payload scheduledRunPayload
+	err := data.Decode(&payload)
+	if err != nil || payload.ChainID == "" || payload.Nominal.IsZero() {
+		return
+	}
+
+	err = a.planNext(ctx, payload)
+	if err == nil {
+		return
+	}
+
+	// If the outage is still ongoing, arm a short repeating recovery alarm so the chain resumes once connectivity returns
+	alarmName := chainRecoverAlarmPrefix + payload.ChainID
+	err = a.client.SetAlarm(ctx, alarmName, actor.AlarmProperties{
+		DueTime:  time.Now().Add(5 * time.Second),
+		Interval: "PT10S",
+		Data:     payload,
+	})
+	if err != nil && a.log != nil {
+		a.log.WarnContext(ctx, "Failed to arm cron job chain recovery alarm", slog.Any("error", err))
+	}
+}
+
+// Alarm executes a jittered chain recovery alarm, clearing itself once the successor occurrence is planned
+func (a *cronJobRunner) Alarm(ctx context.Context, name string, data actor.Envelope) error {
+	if !strings.HasPrefix(name, chainRecoverAlarmPrefix) || a.planNext == nil || data == nil {
+		return nil
+	}
+
+	var payload scheduledRunPayload
+	err := data.Decode(&payload)
+	if err != nil || payload.ChainID == "" || payload.Nominal.IsZero() {
+		err = a.client.DeleteAlarm(ctx, name)
+		if err != nil && !errors.Is(err, actor.ErrAlarmNotFound) {
+			return err
+		}
+		return nil
+	}
+
+	err = a.planNext(ctx, payload)
+	if err != nil {
+		return err
+	}
+
+	err = a.client.DeleteAlarm(ctx, name)
+	if err != nil && !errors.Is(err, actor.ErrAlarmNotFound) {
+		return err
+	}
+
+	return nil
 }
 
 // run executes the user function for a single occurrence (from the schedule, WithImmediate, or an explicit trigger)

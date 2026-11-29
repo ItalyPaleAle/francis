@@ -1274,3 +1274,66 @@ func TestRunDeadlineRecoversDeadLetteredForwardAndUndoWorkers(t *testing.T) {
 	require.NotNil(t, st.step("first").Tasks[0].Comp)
 	assert.Equal(t, 2, st.step("first").Tasks[0].Comp.Attempts)
 }
+
+func TestCompletedSingleTaskStepIsNotRedispatchedAfterIdleEviction(t *testing.T) {
+	host := &dispatchCountingHost{fakeHost: newFakeHost(), dispatchCalls: map[string]int{}}
+	wf, err := New("long-step", WithSteps(
+		Step("slow", WithRun(noopRun)),
+		Step("next", WithRun(noopRun)),
+	))
+	require.NoError(t, err)
+
+	svc := actor.NewService(host)
+	o1 := newRoutedOrchestrator(t, wf, "inst-1", svc)
+	err = o1.Job(t.Context(), methodStart, &payloadEnvelope{value: startPayload{Version: 1}})
+	require.NoError(t, err)
+	require.Equal(t, 1, host.dispatchCalls[methodRun])
+
+	// Simulate the worker completing after >5m idle eviction before methodDone runs on a fresh orchestrator activation
+	workerID := workerActorID("inst-1", "slow", 0)
+	runJobID := host.jobIDFor(builtinActorType(wf.workerType("")), workerID, methodRun)
+	require.NotEmpty(t, runJobID)
+	host.completeJob(runJobID)
+
+	o2 := newRoutedOrchestrator(t, wf, "inst-1", svc)
+	err = o2.Alarm(t.Context(), alarmDeadline, &payloadEnvelope{value: deadlinePayload{Recurring: true}})
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, host.dispatchCalls[methodRun], "completed worker attempt must not be dispatched a second time")
+}
+
+func TestOversizedJournalStripsPayloadsAndCancelsLiveChildren(t *testing.T) {
+	host := newFakeHost()
+	child, err := New("child-wf", WithSteps(WaitForEvent("park")))
+	require.NoError(t, err)
+	parent, err := New("parent-wf",
+		WithMaxJournalSize(2048),
+		WithSteps(
+			Parallel("both",
+				Child("kid", WithDefinition(child)),
+				Step("big", WithRun(noopRun)),
+			),
+		),
+	)
+	require.NoError(t, err)
+
+	o := newTestOrchestrator(t, parent, host, "p1")
+	err = o.Job(t.Context(), methodStart, &payloadEnvelope{value: startPayload{Version: 1, Input: json.RawMessage(`"seed"`)}})
+	require.NoError(t, err)
+
+	bigOut := json.RawMessage(`"` + strings.Repeat("x", 3000) + `"`)
+	err = o.Job(t.Context(), methodDone, &payloadEnvelope{value: reportPayload{Step: "both", Index: 1, Attempt: 1, Output: bigOut}})
+	require.NoError(t, err)
+
+	st := readJournal(t, host, parent, "p1")
+	assert.Equal(t, StatusFailed, st.Status)
+	assert.Empty(t, st.Input)
+	assert.Empty(t, st.step("both").Tasks[1].Output)
+	size, err := journalSize(&st)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, size, 2048)
+
+	kidID := childActorID("parent-wf", "p1", "both", 0)
+	cancelJobID := host.jobIDFor(builtinActorType(child.baseType), kidID, methodCancel)
+	assert.NotEmpty(t, cancelJobID, "live child workflow must receive a cancel job when parent fails oversized")
+}
