@@ -660,24 +660,42 @@ func (p *PostgresProvider) insertHostActorTypes(ctx context.Context, tx pgx.Tx, 
 		}
 	}
 
-	if len(actorTypes) == 0 {
-		return nil
+	if len(actorTypes) > 0 {
+		// We use "CopyFrom" to efficiently insert multiple rows
+		queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
+		defer cancel()
+		_, err := tx.CopyFrom(
+			queryCtx,
+			p.tableIdentifier("host_actor_types"),
+			[]string{"host_id", "actor_type", "actor_idle_timeout", "actor_concurrency_limit", "actor_completed_job_retention", "actor_dead_lettered_job_retention"},
+			&actorHostTypeColl{
+				hostID:     hostID,
+				actorTypes: actorTypes,
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("error executing copy: %w", err)
+		}
 	}
 
-	// We use "CopyFrom" to efficiently insert multiple rows
-	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
-	defer cancel()
-	_, err := tx.CopyFrom(
-		queryCtx,
-		p.tableIdentifier("host_actor_types"),
-		[]string{"host_id", "actor_type", "actor_idle_timeout", "actor_concurrency_limit", "actor_completed_job_retention", "actor_dead_lettered_job_retention"},
-		&actorHostTypeColl{
-			hostID:     hostID,
-			actorTypes: actorTypes,
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("error executing copy: %w", err)
+	if deleteExisting {
+		// Drop any active placements on this host whose actor type is no longer supported after the replacement
+		queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
+		defer cancel()
+		// #nosec G202 -- the only concatenated values are static table prefixes, not user input
+		_, err := tx.Exec(queryCtx,
+			`DELETE FROM `+p.tablePrefix+`active_actors AS aa
+			WHERE aa.host_id = $1
+				AND NOT EXISTS (
+					SELECT 1 FROM `+p.tablePrefix+`host_actor_types AS hat
+					WHERE hat.host_id = aa.host_id
+						AND hat.actor_type = aa.actor_type
+				)`,
+			hostID,
+		)
+		if err != nil {
+			return fmt.Errorf("error removing unsupported active actors: %w", err)
+		}
 	}
 
 	return nil

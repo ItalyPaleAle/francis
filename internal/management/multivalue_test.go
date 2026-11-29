@@ -3,6 +3,7 @@ package management
 import (
 	"errors"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -91,18 +92,54 @@ func TestQueryValues(t *testing.T) {
 	order := inOrder([]string{"pending", "active", "dead"})
 
 	t.Run("without the parameter lists everything", func(t *testing.T) {
-		assert.Equal(t, []string{""}, queryValues(url.Values{}, "status", order))
-		assert.Equal(t, []string{""}, queryValues(url.Values{"status": {""}}, "status", order))
+		vals, apiErr := queryValues(url.Values{}, "status", order)
+		require.Nil(t, apiErr)
+		assert.Equal(t, []string{""}, vals)
+
+		vals, apiErr = queryValues(url.Values{"status": {""}}, "status", order)
+		require.Nil(t, apiErr)
+		assert.Equal(t, []string{""}, vals)
 	})
 
 	t.Run("sorts and deduplicates repeated values", func(t *testing.T) {
 		q := url.Values{"status": {"dead", "pending", "dead", ""}}
-		assert.Equal(t, []string{"pending", "dead"}, queryValues(q, "status", order))
+		vals, apiErr := queryValues(q, "status", order)
+		require.Nil(t, apiErr)
+		assert.Equal(t, []string{"pending", "dead"}, vals)
 	})
 
 	t.Run("sorts other values with the comparison given", func(t *testing.T) {
 		q := url.Values{"type": {"user", "cart"}}
-		assert.Equal(t, []string{"cart", "user"}, queryValues(q, "type", strings.Compare))
+		vals, apiErr := queryValues(q, "type", strings.Compare)
+		require.Nil(t, apiErr)
+		assert.Equal(t, []string{"cart", "user"}, vals)
+	})
+
+	t.Run("rejects excessive distinct or raw repeated values and combinations", func(t *testing.T) {
+		many := make([]string, maxQueryValuesPerParam+1)
+		for i := range many {
+			many[i] = strconv.Itoa(i)
+		}
+		_, apiErr := queryValues(url.Values{"type": many}, "type", strings.Compare)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, 400, apiErr.status)
+
+		rawSpam := make([]string, maxRawQueryValuesPerParam+1)
+		for i := range rawSpam {
+			rawSpam[i] = "same"
+		}
+		_, apiErr = queryValues(url.Values{"type": rawSpam}, "type", strings.Compare)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, 400, apiErr.status)
+
+		list9 := []string{"1", "2", "3", "4", "5", "6", "7", "8", "9"}
+		apiErr = checkFilterCombinations(list9, list9)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, 400, apiErr.status)
+
+		list8 := list9[:8]
+		apiErr = checkFilterCombinations(list8, list8)
+		require.Nil(t, apiErr)
 	})
 
 	t.Run("the group of a cursor must point at a value", func(t *testing.T) {

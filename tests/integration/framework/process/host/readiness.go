@@ -15,7 +15,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 
-	"github.com/italypaleale/francis/internal/ca"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/tests/integration/framework/process/clustersecret"
 )
 

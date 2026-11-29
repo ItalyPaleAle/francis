@@ -29,18 +29,17 @@ import (
 	"github.com/italypaleale/francis/components/standalone"
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
-	"github.com/italypaleale/francis/internal/ca"
-	"github.com/italypaleale/francis/internal/certholder"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/providerfactory"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/tls/ca"
+	"github.com/italypaleale/francis/internal/tls/certholder"
 )
 
-// localCertTTL is the lifetime of a self-issued workload certificate in local mode
-// Local hosts issue their own certificate from the shared CA, so a long lifetime avoids a renewal path while the host process is alive
-const localCertTTL = 90 * 24 * time.Hour
+// localCertTTL is the lifetime of a self-issued workload certificate in local mode, renewed automatically at its midpoint
+const localCertTTL = 24 * time.Hour
 
 // This file contains code adapted from https://github.com/dapr/dapr/tree/v1.14.5/
 // Copyright (C) 2024 The Dapr Authors
@@ -109,7 +108,8 @@ type Host struct {
 	// cas is the cluster CA bundle derived from the runtime PSKs, index 0 being the primary used to self-issue this host's certificate
 	cas []*ca.CA
 	// holder stores this host's self-issued workload certificate and the trust bundle, read live by the peer TLS configs
-	holder *certholder.Holder
+	holder           *certholder.Holder
+	selfCertNotAfter time.Time
 
 	alarmProcessor *eventqueue.Processor[string, *ref.AlarmLease]
 	// alarmsDraining is protected by activeAlarmsLock so no alarm execution can increment alarmWg after shutdown starts waiting
@@ -365,10 +365,11 @@ func (h *Host) Run(parentCtx context.Context) error {
 	h.core.SetLogger(h.log)
 
 	// Self-issue this host's workload certificate now that its ID is known, so the peer server can present it and peers can verify it
-	err = h.issueSelfCert()
+	certNotAfter, err := h.issueSelfCert()
 	if err != nil {
 		return fmt.Errorf("failed to issue workload certificate: %w", err)
 	}
+	h.selfCertNotAfter = certNotAfter
 
 	h.log.InfoContext(ctx, "Registered actor host", slog.String("address", h.address))
 
@@ -451,8 +452,9 @@ func (h *Host) Run(parentCtx context.Context) error {
 		// Run the alarm fetcher in background
 		h.runAlarmFetcher,
 
-		// In background also renew leases
+		// In background also renew leases and the host's self-issued workload certificate
 		h.runLeaseRenewal,
+		h.runCertRenewal,
 
 		// Stop the host if the peer server, which runs on its own context, exits early
 		watchPeer,
@@ -480,20 +482,25 @@ func (h *Host) Run(parentCtx context.Context) error {
 }
 
 // issueSelfCert generates a key pair and signs this host's workload certificate from the primary CA, installing it in the holder
-func (h *Host) issueSelfCert() error {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return fmt.Errorf("failed to generate workload key: %w", err)
+func (h *Host) issueSelfCert() (time.Time, error) {
+	hostID := h.HostID()
+	if hostID == "" || h.registrationLost.Load() {
+		return time.Time{}, nil
 	}
 
-	hostID := h.HostID()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to generate workload key: %w", err)
+	}
+
 	der, err := h.cas[0].IssueWorkloadCert(ca.HostURI(hostID), pub, localCertTTL)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
+
 	leaf, err := x509.ParseCertificate(der)
 	if err != nil {
-		return fmt.Errorf("failed to parse issued certificate: %w", err)
+		return time.Time{}, fmt.Errorf("failed to parse issued certificate: %w", err)
 	}
 
 	h.holder.SetCertificate(&tls.Certificate{
@@ -502,7 +509,14 @@ func (h *Host) issueSelfCert() error {
 		Leaf:        leaf,
 	})
 
-	return nil
+	return h.clock.Now().Add(localCertTTL), nil
+}
+
+// runCertRenewal periodically renews this host's self-issued workload certificate while the registration remains active
+func (h *Host) runCertRenewal(ctx context.Context) error {
+	return certholder.RunRenewal(ctx, h.clock, h.log, h.selfCertNotAfter, func(context.Context) (time.Time, error) {
+		return h.issueSelfCert()
+	})
 }
 
 // persistDraining marks the host draining in the provider, once per registration, so no new actor is placed on it

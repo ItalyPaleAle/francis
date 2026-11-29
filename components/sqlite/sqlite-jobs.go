@@ -258,14 +258,6 @@ type endJobReq struct {
 
 // endJob atomically moves a leased job out of the alarms table and into the terminal-job store, optionally re-creating its recurrence in the same transaction
 func (s *SQLiteProvider) endJob(ctx context.Context, lease *ref.AlarmLease, req endJobReq) error {
-	nowTime := s.clock.Now()
-	now := nowTime.UnixMilli()
-
-	var exp *int64
-	if req.retention > 0 {
-		exp = new(nowTime.Add(req.retention).UnixMilli())
-	}
-
 	// A dead-lettered job records the error that ended it, while a completed one has none
 	var reason *string
 	if req.reason != "" {
@@ -273,6 +265,13 @@ func (s *SQLiteProvider) endJob(ctx context.Context, lease *ref.AlarmLease, req 
 	}
 
 	_, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (struct{}, error) {
+		nowTime := s.clock.Now()
+		now := nowTime.UnixMilli()
+		var exp *int64
+		if req.retention > 0 {
+			exp = new(nowTime.Add(req.retention).UnixMilli())
+		}
+
 		// Remove the leased job from the alarms table, capturing the row so it can be recorded as a terminal job
 		var (
 			actorType, actorID, alarmName string
@@ -625,10 +624,10 @@ func (s *SQLiteProvider) GetTerminalJob(ctx context.Context, jobID string) (comp
 
 func (s *SQLiteProvider) RetryDeadJob(ctx context.Context, jobID string) (string, error) {
 	newID := uuid.NewV7().String()
-	now := s.clock.Now().UnixMilli()
 
 	// Remove the dead-letter record and re-dispatch in a single transaction
 	res, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (string, error) {
+		now := s.clock.Now().UnixMilli()
 		// Remove the dead-letter record, capturing the fields needed to re-dispatch it
 		var (
 			actorType, actorID, method string

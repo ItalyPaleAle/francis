@@ -19,11 +19,11 @@ import (
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
-	"github.com/italypaleale/francis/internal/ca"
-	"github.com/italypaleale/francis/internal/certholder"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/tls/ca"
+	"github.com/italypaleale/francis/internal/tls/certholder"
 	"github.com/italypaleale/francis/protocol"
 )
 

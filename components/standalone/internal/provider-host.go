@@ -210,7 +210,7 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 			updatedHost.DrainToken = ""
 			changes.Hosts.Set = append(changes.Hosts.Set, HostChange{Key: req.ExistingHostID, Value: updatedHost})
 
-			// Replace the supported actor types
+			// Replace the supported actor types and drop placements of removed types
 			for _, hat := range p.HostActorTypes[req.ExistingHostID] {
 				changes.HostActorTypes.Delete = append(changes.HostActorTypes.Delete, HostActorTypeKey{
 					HostID:    hat.HostID,
@@ -218,6 +218,24 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 				})
 			}
 			newHats = buildHostActorTypes(req.ExistingHostID, req.ActorTypes, changes)
+
+			supported := make(map[string]struct{}, len(req.ActorTypes))
+			for _, at := range req.ActorTypes {
+				supported[at.ActorType] = struct{}{}
+			}
+			for key, aa := range p.ActiveActors {
+				if aa.HostID != req.ExistingHostID {
+					continue
+				}
+
+				_, ok := supported[aa.ActorType]
+				if !ok {
+					cleanupActors = append(cleanupActors, key)
+					changes.ActiveActors.Delete = append(changes.ActiveActors.Delete, key)
+				}
+			}
+
+			clearCleanupLeases = p.stageClearActorAlarmLeases(cleanupActors, nil, changes)
 		}
 	}
 	p.Mu.RUnlock()
@@ -385,8 +403,10 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 	leaseBlocksHealthCheck := req.UpdateLastHealthCheck && p.Cluster.LeaseLive(nowMs)
 
 	var (
-		updatedHost *Host
-		newHats     []*HostActorType
+		updatedHost        *Host
+		newHats            []*HostActorType
+		evictedActors      []ActorKey
+		clearEvictedLeases = func() {}
 	)
 	// A retry does not need another write when the last committed health check is already fresh enough
 	// Keeping this behavior uniform lets callers use the same retry contract with every provider
@@ -426,11 +446,26 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 			}
 
 			newHats = make([]*HostActorType, len(req.ActorTypes))
+			supported := make(map[string]struct{}, len(req.ActorTypes))
 			for i, at := range req.ActorTypes {
 				hat := NewHostActorType(hostID, at)
 				newHats[i] = hat
 				changes.HostActorTypes.Set = append(changes.HostActorTypes.Set, hat)
+				supported[at.ActorType] = struct{}{}
 			}
+			for key, aa := range p.ActiveActors {
+				if aa.HostID != hostID {
+					continue
+				}
+
+				_, ok := supported[aa.ActorType]
+				if !ok {
+					evictedActors = append(evictedActors, key)
+					changes.ActiveActors.Delete = append(changes.ActiveActors.Delete, key)
+				}
+			}
+
+			clearEvictedLeases = p.stageClearActorAlarmLeases(evictedActors, nil, changes)
 		}
 	}
 	p.Mu.RUnlock()
@@ -453,6 +488,10 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 		}
 		if req.ActorTypes != nil {
 			p.HostActorTypes[hostID] = newHats
+			for _, key := range evictedActors {
+				delete(p.ActiveActors, key)
+			}
+			clearEvictedLeases()
 		}
 	})
 }

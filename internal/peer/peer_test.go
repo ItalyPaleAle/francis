@@ -18,9 +18,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/italypaleale/francis/actor"
-	"github.com/italypaleale/francis/internal/ca"
-	"github.com/italypaleale/francis/internal/certholder"
 	"github.com/italypaleale/francis/internal/hosttls"
+	"github.com/italypaleale/francis/internal/tls/ca"
+	"github.com/italypaleale/francis/internal/tls/certholder"
 	"github.com/italypaleale/francis/protocol"
 )
 

@@ -21,10 +21,11 @@ import (
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
-	"github.com/italypaleale/francis/internal/ca"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/tls/ca"
+	"github.com/italypaleale/francis/internal/tls/certholder"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
 )
@@ -39,8 +40,10 @@ type Runtime struct {
 	serverTLSConfig *tls.Config
 
 	// cas is the CA bundle derived from the runtime PSKs, index 0 being the primary used to mint new certificates
-	cas    []*ca.CA
-	caPool *x509.CertPool
+	cas                []*ca.CA
+	caPool             *x509.CertPool
+	certHolder         *certholder.Holder
+	serverCertNotAfter time.Time
 	// runtimeID identifies this runtime in its server certificate
 	runtimeID string
 	// workloadCertTTL is the lifetime of issued host workload certificates
@@ -131,10 +134,12 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 	}
 
 	// Mint the runtime server certificate from the primary CA, which hosts verify against the pinned or in-band CA bundle
-	serverCert, err := mintServerCert(cas[0], runtimeID)
+	serverCert, serverCertNotAfter, err := mintServerCert(cas[0], runtimeID, options.clock.Now())
 	if err != nil {
 		return nil, fmt.Errorf("failed to mint runtime server certificate: %w", err)
 	}
+	caPool := ca.NewCertPool(cas)
+	certHolder := certholder.New(serverCert, caPool)
 
 	// Resolve the cluster-wide host bootstrap method, which must be exactly one of PSK or JWT
 	bootstrapMethod, bootstrapPSK, err := resolveBootstrap(options)
@@ -159,9 +164,9 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 
 	// The runtime requests but does not require a client certificate, so a first-time bootstrap that presents no certificate and an mTLS reconnect that does both reach the registration handler, which is the authority on whether a session is authenticated
 	serverTLSConfig := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{serverCert},
-		ClientAuth:   tls.RequestClientCert,
+		MinVersion:     tls.VersionTLS13,
+		GetCertificate: certHolder.GetCertificate,
+		ClientAuth:     tls.RequestClientCert,
 	}
 
 	rt := &Runtime{
@@ -170,7 +175,9 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 		bind:                    options.bind,
 		serverTLSConfig:         serverTLSConfig,
 		cas:                     cas,
-		caPool:                  ca.NewCertPool(cas),
+		caPool:                  caPool,
+		certHolder:              certHolder,
+		serverCertNotAfter:      serverCertNotAfter,
 		runtimeID:               runtimeID,
 		workloadCertTTL:         options.workloadCertTTL,
 		bootstrapMethod:         bootstrapMethod,
@@ -188,7 +195,7 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 		activeAlarmActors:       make(map[string]*actorAlarmExecutions),
 		metrics:                 metrics,
 		advertiseAddress:        advertiseAddress,
-		peers:                   newRuntimePeerClient(cas, serverCert, options.logger),
+		peers:                   newRuntimePeerClient(certHolder, options.logger),
 		log:                     options.logger,
 		clock:                   options.clock,
 	}
@@ -258,6 +265,9 @@ func (rt *Runtime) Run(parentCtx context.Context) error {
 		// Renew leases for the alarms owned by connected hosts
 		rt.runLeaseRenewal,
 
+		// Renew the runtime's own server and peer certificate before it expires
+		rt.runServerCertRenewal,
+
 		// Run the actor provider
 		rt.provider.Run,
 	}
@@ -273,6 +283,19 @@ func (rt *Runtime) Run(parentCtx context.Context) error {
 	return servicerunner.
 		NewServiceRunner(services...).
 		Run(ctx)
+}
+
+// runServerCertRenewal periodically renews the runtime's own certificate and installs it into certHolder
+func (rt *Runtime) runServerCertRenewal(ctx context.Context) error {
+	return certholder.RunRenewal(ctx, rt.clock, rt.log, rt.serverCertNotAfter, func(context.Context) (time.Time, error) {
+		cert, nextNotAfter, err := mintServerCert(rt.cas[0], rt.runtimeID, rt.clock.Now())
+		if err != nil {
+			return time.Time{}, err
+		}
+
+		rt.certHolder.SetCertificate(cert)
+		return nextNotAfter, nil
+	})
 }
 
 // runtimeMaxIncomingStreamsPerSession caps the concurrent streams a single authenticated host session may open

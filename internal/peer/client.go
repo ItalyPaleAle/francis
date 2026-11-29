@@ -16,7 +16,7 @@ import (
 	"github.com/quic-go/webtransport-go"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/italypaleale/francis/internal/ca"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tracing"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"

@@ -1035,3 +1035,25 @@ func TestRuntimeMembershipSharedDatabase(t *testing.T) {
 		assert.Equal(t, "rt-a", runtimes[0].RuntimeID)
 	})
 }
+
+func TestCallerSuppliedDBRequiresForeignKeysOnAllConnections(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "caller-pool.db")
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = rawDB.Close()
+	})
+
+	// Enabling foreign_keys on a single pooled connection leaves new connections without foreign_keys
+	_, err = rawDB.ExecContext(t.Context(), "PRAGMA foreign_keys = ON")
+	require.NoError(t, err)
+
+	p, err := NewSQLiteProvider(slog.New(slog.DiscardHandler), SQLiteProviderOptions{
+		DB:              rawDB,
+		CleanupInterval: -1,
+	}, comptesting.GetProviderConfig())
+	require.NoError(t, err)
+	err = p.Init(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "foreign keys disabled")
+}

@@ -294,23 +294,27 @@ func (s Suite) TestRegisterHost(t *testing.T) {
 	)
 
 	t.Run("reattach refreshes an existing registration and preserves active actors", func(t *testing.T) {
-		require.NoError(t, s.p.Seed(t.Context(), Spec{
+		err := s.p.Seed(t.Context(), Spec{
 			Hosts: HostSpecCollection{
 				{HostID: reattachHostA, Address: "192.168.1.110:8080", LastHealthAgo: 2 * time.Second},
 			},
 			HostActorTypes: HostActorTypeSpecCollection{
+				{HostID: reattachHostA, ActorType: "KeepType", ActorIdleTimeout: 5 * time.Minute, ActorConcurrencyLimit: 5},
 				{HostID: reattachHostA, ActorType: "OldType", ActorIdleTimeout: 5 * time.Minute, ActorConcurrencyLimit: 5},
 			},
 			ActiveActors: []ActiveActorSpec{
-				{ActorType: "OldType", ActorID: "actor-1", HostID: reattachHostA, ActorIdleTimeout: 5 * time.Minute, ActivationAgo: time.Second},
+				{ActorType: "KeepType", ActorID: "actor-1", HostID: reattachHostA, ActorIdleTimeout: 5 * time.Minute, ActivationAgo: time.Second},
+				{ActorType: "OldType", ActorID: "actor-2", HostID: reattachHostA, ActorIdleTimeout: 5 * time.Minute, ActivationAgo: time.Second},
 			},
-		}))
+		})
+		require.NoError(t, err)
 
-		// Reattach with the same host ID, a changed address, and a replaced actor type set
+		// Reattach with the same host ID, a changed address, and an updated actor type set that keeps KeepType and drops OldType
 		res, err := s.p.RegisterHost(t.Context(), components.RegisterHostReq{
 			ExistingHostID: reattachHostA,
 			Address:        "192.168.1.111:9090",
 			ActorTypes: []components.ActorHostType{
+				{ActorType: "KeepType", IdleTimeout: 5 * time.Minute, ConcurrencyLimit: 5},
 				{ActorType: "NewType", IdleTimeout: 3 * time.Minute, ConcurrencyLimit: 8},
 			},
 		})
@@ -322,14 +326,17 @@ func (s Suite) TestRegisterHost(t *testing.T) {
 			{HostID: reattachHostA, Address: "192.168.1.111:9090"},
 		}
 		expectedActorTypes := HostActorTypeSpecCollection{
+			{HostID: reattachHostA, ActorType: "KeepType", ActorIdleTimeout: 5 * time.Minute, ActorConcurrencyLimit: 5},
 			{HostID: reattachHostA, ActorType: "NewType", ActorIdleTimeout: 3 * time.Minute, ActorConcurrencyLimit: 8},
 		}
 		expectHosts(t, expectedHosts, expectedActorTypes)
 
-		// The active actor is preserved because the host row is updated in place rather than recreated
+		// KeepType survives because the host row is updated in place, while OldType is removed with its dropped actor type
 		spec, err := s.p.GetAllHosts(t.Context())
 		require.NoError(t, err)
-		assert.Len(t, spec.ActiveActors, 1, "active actor should survive reattachment")
+		require.Len(t, spec.ActiveActors, 1, "supported active actor should survive reattachment")
+		assert.Equal(t, "KeepType", spec.ActiveActors[0].ActorType)
+		assert.Equal(t, "actor-1", spec.ActiveActors[0].ActorID)
 	})
 
 	t.Run("reattach to an expired registration mints a new host ID", func(t *testing.T) {
@@ -796,6 +803,55 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 		err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
 		require.Error(t, err)
 		require.ErrorIs(t, err, components.ErrHostUnregistered)
+	})
+
+	t.Run("shrinking actor types removes unsupported active placements", func(t *testing.T) {
+		seedErr := s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, seedErr)
+		ctx := t.Context()
+
+		h1, err := s.p.RegisterHost(ctx, components.RegisterHostReq{
+			Address: "192.168.1.100:8080",
+			ActorTypes: []components.ActorHostType{
+				{ActorType: "KeepType", IdleTimeout: 5 * time.Minute},
+				{ActorType: "DropType", IdleTimeout: 5 * time.Minute},
+			},
+		})
+		require.NoError(t, err)
+		h2, err := s.p.RegisterHost(ctx, components.RegisterHostReq{
+			Address: "192.168.1.101:8080",
+			ActorTypes: []components.ActorHostType{
+				{ActorType: "DropType", IdleTimeout: 5 * time.Minute},
+			},
+		})
+		require.NoError(t, err)
+
+		keepLookup, err := s.p.LookupActor(ctx, ref.NewActorRef("KeepType", "k1"), components.LookupActorOpts{Hosts: []string{h1.HostID}})
+		require.NoError(t, err)
+		assert.Equal(t, h1.HostID, keepLookup.HostID)
+		dropLookup, err := s.p.LookupActor(ctx, ref.NewActorRef("DropType", "d1"), components.LookupActorOpts{Hosts: []string{h1.HostID}})
+		require.NoError(t, err)
+		assert.Equal(t, h1.HostID, dropLookup.HostID)
+
+		// Remove DropType from h1 while keeping KeepType
+		err = s.p.UpdateActorHost(ctx, h1.HostID, components.UpdateActorHostReq{
+			ActorTypes: []components.ActorHostType{
+				{ActorType: "KeepType", IdleTimeout: 5 * time.Minute},
+			},
+		})
+		require.NoError(t, err)
+
+		// KeepType remains placed on h1, while DropType's orphaned placement on h1 was removed and re-places onto h2
+		keepAfter, err := s.p.LookupActor(ctx, ref.NewActorRef("KeepType", "k1"), components.LookupActorOpts{ActiveOnly: true})
+		require.NoError(t, err)
+		assert.Equal(t, h1.HostID, keepAfter.HostID)
+
+		_, err = s.p.LookupActor(ctx, ref.NewActorRef("DropType", "d1"), components.LookupActorOpts{ActiveOnly: true})
+		require.ErrorIs(t, err, components.ErrNoActor)
+
+		replaced, err := s.p.LookupActor(ctx, ref.NewActorRef("DropType", "d1"), components.LookupActorOpts{})
+		require.NoError(t, err)
+		assert.Equal(t, h2.HostID, replaced.HostID)
 	})
 }
 

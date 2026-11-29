@@ -152,6 +152,7 @@ type SQLiteProviderOptions struct {
 	ConnectionString string
 
 	// Connection to an existing database
+	// Caller-supplied pools must enable foreign_keys on every connection (for example via _pragma=foreign_keys(1) in the DSN) or set MaxOpenConns(1)
 	DB *sql.DB
 
 	// Timeout for requests to the database

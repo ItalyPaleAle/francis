@@ -19,22 +19,33 @@ import (
 // TrustDomain is the SPIFFE trust domain for all Francis identities
 const TrustDomain = "francis"
 
-// clockSkew is how far in the past a freshly issued certificate's NotBefore is set, to tolerate small clock differences between nodes
-const clockSkew = 5 * time.Minute
+const (
+	// clockSkew is applied to the certificates' issue tmestamp
+	clockSkew = 5 * time.Minute
 
-// caHKDFInfo domain-separates the CA key derivation from any other use of the runtime PSK
-const caHKDFInfo = "francis-ca-v1"
+	// caHKDFInfo domain-separates the CA key derivation from any other use of the runtime PSK
+	caHKDFInfo = "francis-ca-v1"
 
-// caHKDFSalt is a fixed salt for the CA key derivation
-// A constant salt keeps the derivation deterministic across every runtime that shares the PSK
-var caHKDFSalt = []byte("francis-ca-salt-v1")
+	// minPSKLen is the minimum number of bytes a runtime PSK must carry to resist offline brute-force against the public CA certificate
+	minPSKLen = 32
 
-// caEpoch is a fixed validity start for the deterministic CA certificate
-// Using a constant rather than time.Now keeps the CA certificate byte-identical across runtimes and restarts
-var caEpoch = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	// maxWorkloadCertTTL caps the lifetime of an issued leaf certificate
+	// The CA publishes no CRL or OCSP, so the system relies on short lifetimes as the de-facto revocation mechanism, and this ceiling bounds how long a leaked key stays usable
+	// It is generous enough for the long-lived runtime-server and local-mode certificates while rejecting absurd values
+	maxWorkloadCertTTL = 365 * 24 * time.Hour
+)
 
-// caNotAfter is a fixed, far-future expiry for the deterministic CA certificate
-var caNotAfter = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+var (
+	// caHKDFSalt is a fixed salt for the CA key derivation
+	caHKDFSalt = []byte("francis-ca-salt-v1")
+
+	// caEpoch is a fixed validity start for the deterministic CA certificate
+	// Using a constant rather than time.Now keeps the CA certificate byte-identical across runtimes and restarts
+	caEpoch = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// caNotAfter is a fixed, far-future expiry for the deterministic CA certificate
+	caNotAfter = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+)
 
 // CA is a deterministic Ed25519 certificate authority derived from a runtime PSK
 // Every runtime provisioned with the same PSK derives a byte-identical CA, which lets the small set of runtimes act as one issuer without coordination
@@ -43,14 +54,6 @@ type CA struct {
 	cert    *x509.Certificate
 	certDER []byte
 }
-
-// minPSKLen is the minimum number of bytes a runtime PSK must carry to resist offline brute-force against the public CA certificate
-const minPSKLen = 32
-
-// maxWorkloadCertTTL caps the lifetime of an issued leaf certificate
-// The CA publishes no CRL or OCSP, so the system relies on short lifetimes as the de-facto revocation mechanism, and this ceiling bounds how long a leaked key stays usable
-// It is generous enough for the long-lived runtime-server and local-mode certificates while rejecting absurd values
-const maxWorkloadCertTTL = 365 * 24 * time.Hour
 
 // DeriveCA derives the deterministic CA from a single runtime PSK
 func DeriveCA(psk []byte) (*CA, error) {
@@ -89,6 +92,7 @@ func DeriveCA(psk []byte) (*CA, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create CA certificate: %w", err)
 	}
+
 	cert, err := x509.ParseCertificate(certDER)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse CA certificate: %w", err)
@@ -169,12 +173,20 @@ func (c *CA) IssueWorkloadCert(spiffeURI *url.URL, pub ed25519.PublicKey, ttl ti
 
 // RuntimeURI returns the SPIFFE identity for a runtime
 func RuntimeURI(runtimeID string) *url.URL {
-	return &url.URL{Scheme: "spiffe", Host: TrustDomain, Path: "/runtime/" + runtimeID}
+	return &url.URL{
+		Scheme: "spiffe",
+		Host:   TrustDomain,
+		Path:   "/runtime/" + runtimeID,
+	}
 }
 
 // HostURI returns the SPIFFE identity for a host
 func HostURI(hostID string) *url.URL {
-	return &url.URL{Scheme: "spiffe", Host: TrustDomain, Path: "/host/" + hostID}
+	return &url.URL{
+		Scheme: "spiffe",
+		Host:   TrustDomain,
+		Path:   "/host/" + hostID,
+	}
 }
 
 // validateSPIFFEURI enforces that a SPIFFE identity belongs to TrustDomain with no userinfo, query, fragment, or multi-segment ID

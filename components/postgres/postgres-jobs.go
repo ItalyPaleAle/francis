@@ -685,10 +685,9 @@ func (p *PostgresProvider) RetryDeadJob(ctx context.Context, jobID string) (stri
 			(alarm_id, actor_type, actor_id, alarm_name,
 			alarm_due_time, alarm_data, alarm_kind, job_method,
 			alarm_lease_id, alarm_lease_expiration_time)
-		SELECT $2, actor_type, actor_id, $3, $4, job_data, 'job', job_method, NULL, NULL
+		SELECT $2, actor_type, actor_id, $3, (now() AT TIME ZONE 'utc'), job_data, 'job', job_method, NULL, NULL
 		FROM deleted`,
-		// alarm_due_time is stored as UTC
-		id, newID, alarmName, p.clock.Now().UTC(),
+		id, newID, alarmName,
 	)
 	if err != nil {
 		return "", fmt.Errorf("error re-dispatching job: %w", err)

@@ -51,9 +51,8 @@ func (s *SQLiteProvider) GetHostDetails(ctx context.Context, hostID string) (com
 // queryHostDetails loads the live hosts matching filterClause, whose single placeholder is bound to filterArg, up to limit, ordered by host ID and together with their actor types
 // The queries run in one read-only transaction so they see a consistent snapshot, without taking the write lock
 func (s *SQLiteProvider) queryHostDetails(ctx context.Context, filterClause string, filterArg any, limit int) ([]components.HostDetails, error) {
-	cutoff := s.clock.Now().UnixMilli() - s.cfg.HostHealthCheckDeadline.Milliseconds()
-
 	return sqltransactions.ExecuteInReadOnlyTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) ([]components.HostDetails, error) {
+		cutoff := s.clock.Now().UnixMilli() - s.cfg.HostHealthCheckDeadline.Milliseconds()
 		// Select the hosts first
 		queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
@@ -132,11 +131,10 @@ func (s *SQLiteProvider) ClearHostDraining(ctx context.Context, hostID string, r
 }
 
 func (s *SQLiteProvider) MarkHostDraining(ctx context.Context, req components.MarkHostDrainingReq) (components.MarkHostDrainingRes, error) {
-	now := s.clock.Now().UnixMilli()
-	cutoff := now - s.cfg.HostHealthCheckDeadline.Milliseconds()
-
 	// Write transactions hold the database write lock from the start (txlock=immediate), so neither another drain nor an exclusive-access lease can change things between the checks and the update
 	res, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (components.MarkHostDrainingRes, error) {
+		now := s.clock.Now().UnixMilli()
+		cutoff := now - s.cfg.HostHealthCheckDeadline.Milliseconds()
 		var res components.MarkHostDrainingRes
 
 		// Nothing is changed while an exclusive-access lease is held

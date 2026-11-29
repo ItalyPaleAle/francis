@@ -105,7 +105,10 @@ func (s *Server) handleHostActivations(w http.ResponseWriter, r *http.Request) *
 	}
 
 	// The actor type can be repeated, and sorting the types keeps the host's own order of type and then ID
-	types := queryValues(r.URL.Query(), "type", strings.Compare)
+	types, apiErr := queryValues(r.URL.Query(), "type", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
 	if !validGroup(cursor.Group, types) {
 		return errBadRequest("invalid cursor")
 	}
@@ -230,8 +233,20 @@ func (s *Server) handleListActivations(w http.ResponseWriter, r *http.Request) *
 
 	// Parse the filters, each of which can be repeated
 	q := r.URL.Query()
-	types := queryValues(q, "type", strings.Compare)
-	hostFilter := queryValues(q, "host", strings.Compare)
+	types, apiErr := queryValues(q, "type", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	hostFilter, apiErr := queryValues(q, "host", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	apiErr = checkFilterCombinations(types, hostFilter)
+	if apiErr != nil {
+		return apiErr
+	}
 
 	res := activationsJSON{
 		Items:     []activationJSON{},
@@ -416,8 +431,20 @@ func (s *Server) handleListPlacements(w http.ResponseWriter, r *http.Request) *a
 
 	// Parse the filters, each of which can be repeated, and list every combination of their values on its own
 	q := r.URL.Query()
-	types := queryValues(q, "type", strings.Compare)
-	hosts := queryValues(q, "host", strings.Compare)
+	types, apiErr := queryValues(q, "type", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	hosts, apiErr := queryValues(q, "host", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	apiErr = checkFilterCombinations(types, hosts)
+	if apiErr != nil {
+		return apiErr
+	}
 	filters := make([]components.ListPlacementsReq, 0, len(types)*len(hosts))
 	for _, actorType := range types {
 		for _, hostID := range hosts {

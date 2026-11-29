@@ -12,8 +12,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/italypaleale/francis/internal/ca"
-	"github.com/italypaleale/francis/internal/certholder"
+	"github.com/italypaleale/francis/internal/tls/ca"
+	"github.com/italypaleale/francis/internal/tls/certholder"
 )
 
 func TestPeerServerTLSConfigDisablesSessionTicketsAndEnforcesRootRotation(t *testing.T) {

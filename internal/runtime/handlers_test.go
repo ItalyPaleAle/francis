@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -13,12 +14,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	clocktesting "k8s.io/utils/clock/testing"
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone"
-	"github.com/italypaleale/francis/internal/ca"
 	components_mocks "github.com/italypaleale/francis/internal/mocks/components"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/protocol"
 )
 
@@ -600,4 +602,43 @@ func TestHandleRegisterRejectsMalformedAddresses(t *testing.T) {
 		resp := rt.handleRegister(t.Context(), &hostConn{}, req, nil, []byte("proof"))
 		requireError(t, resp, protocol.ErrCodeBadRequest)
 	}
+}
+
+func TestRuntimeServerCertRenewal(t *testing.T) {
+	rt, prov := newTestRuntime(t)
+	t.Cleanup(func() {
+		rt.peers.Close()
+		_ = prov.Close()
+	})
+	fakeClock := clocktesting.NewFakeClock(time.Now())
+	rt.clock = fakeClock
+	rt.serverCertNotAfter = fakeClock.Now().Add(runtimeServerCertTTL)
+
+	beforeCert, err := rt.serverTLSConfig.GetCertificate(nil)
+	require.NoError(t, err)
+	initialSerial := beforeCert.Leaf.SerialNumber
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- rt.runServerCertRenewal(ctx)
+	}()
+
+	require.Eventually(t, fakeClock.HasWaiters, time.Second, 5*time.Millisecond)
+	fakeClock.Step(runtimeServerCertTTL / 2)
+
+	require.Eventually(t, func() bool {
+		afterCert, gErr := rt.serverTLSConfig.GetCertificate(nil)
+		return gErr == nil && afterCert.Leaf.SerialNumber.Cmp(initialSerial) != 0
+	}, time.Second, 5*time.Millisecond)
+
+	srvCert, err := rt.serverTLSConfig.GetCertificate(nil)
+	require.NoError(t, err)
+	peerCliCert, err := rt.certHolder.GetClientCertificate(nil)
+	require.NoError(t, err)
+	assert.Equal(t, srvCert.Leaf.SerialNumber, peerCliCert.Leaf.SerialNumber)
+
+	cancel()
+	runErr := <-done
+	require.NoError(t, runErr)
 }

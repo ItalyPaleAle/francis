@@ -422,7 +422,11 @@ func (s *Server) handleListInstances(w http.ResponseWriter, r *http.Request) *ap
 
 	// Parse the filters, which are matched against the workflow labels, and where the status can be repeated
 	q := r.URL.Query()
-	statuses := queryValues(q, "status", inOrder(instanceStatusOrder))
+	statuses, apiErr := queryValues(q, "status", inOrder(instanceStatusOrder))
+	if apiErr != nil {
+		return apiErr
+	}
+
 	for _, status := range statuses {
 		if status != "" && !isInstanceStatus(workflow.Status(status)) {
 			return errBadRequest("status must be one of: pending, running, suspended, compensating, completed, failed, cancelled")

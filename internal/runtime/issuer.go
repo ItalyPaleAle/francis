@@ -11,12 +11,11 @@ import (
 	"time"
 
 	"github.com/italypaleale/francis/internal/bootstrapauth"
-	"github.com/italypaleale/francis/internal/ca"
+	"github.com/italypaleale/francis/internal/tls/ca"
 )
 
-// runtimeServerCertTTL is the lifetime of the runtime's own server certificate
-// It is minted once at startup and re-minted on restart, so it is long enough to outlive a typical runtime process
-const runtimeServerCertTTL = 90 * 24 * time.Hour
+// runtimeServerCertTTL is the lifetime of the runtime's own server and peer-client certificate, renewed automatically at its midpoint
+const runtimeServerCertTTL = 24 * time.Hour
 
 // resolveBootstrap validates that exactly one host bootstrap method is configured and builds the PSK validator when that method is selected
 // The JWT validator is built later in Run so its refresh goroutine is bound to the run context
@@ -55,18 +54,27 @@ func CABundlePEM(psks ...[]byte) ([][]byte, error) {
 }
 
 // mintServerCert generates a key pair for the runtime server and signs a workload certificate for it with the primary CA
-func mintServerCert(primary *ca.CA, runtimeID string) (tls.Certificate, error) {
+func mintServerCert(primary *ca.CA, runtimeID string, now time.Time) (*tls.Certificate, time.Time, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to generate runtime key: %w", err)
+		return nil, time.Time{}, fmt.Errorf("failed to generate runtime key: %w", err)
 	}
 
 	der, err := primary.IssueWorkloadCert(ca.RuntimeURI(runtimeID), pub, runtimeServerCertTTL)
 	if err != nil {
-		return tls.Certificate{}, err
+		return nil, time.Time{}, err
 	}
 
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, nil
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("failed to parse runtime certificate: %w", err)
+	}
+
+	return &tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+		Leaf:        leaf,
+	}, now.Add(runtimeServerCertTTL), nil
 }
 
 // issueWorkloadCert signs a workload certificate for a host with the given public key from the primary CA

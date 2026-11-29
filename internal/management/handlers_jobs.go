@@ -113,9 +113,26 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) *apiErro
 
 	// Parse the filters, each of which can be repeated
 	q := r.URL.Query()
-	types := queryValues(q, "type", strings.Compare)
-	ids := queryValues(q, "id", strings.Compare)
-	statuses := queryValues(q, "status", inOrder(jobStatusOrder))
+	types, apiErr := queryValues(q, "type", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	ids, apiErr := queryValues(q, "id", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	statuses, apiErr := queryValues(q, "status", inOrder(jobStatusOrder))
+	if apiErr != nil {
+		return apiErr
+	}
+
+	apiErr = checkFilterCombinations(types, ids, statuses)
+	if apiErr != nil {
+		return apiErr
+	}
+
 	for _, status := range statuses {
 		if status != "" && !slices.Contains(jobStatusOrder, components.JobStatus(status)) {
 			return errBadRequest("status must be one of: pending, active, completed, dead")
@@ -271,8 +288,21 @@ func (s *Server) handleListAlarms(w http.ResponseWriter, r *http.Request) *apiEr
 
 	// Parse the filters, each of which can be repeated, and list every combination of their values on its own
 	q := r.URL.Query()
-	types := queryValues(q, "type", strings.Compare)
-	ids := queryValues(q, "id", strings.Compare)
+	types, apiErr := queryValues(q, "type", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	ids, apiErr := queryValues(q, "id", strings.Compare)
+	if apiErr != nil {
+		return apiErr
+	}
+
+	apiErr = checkFilterCombinations(types, ids)
+	if apiErr != nil {
+		return apiErr
+	}
+
 	apiErr = requireTypeForID(types, ids)
 	if apiErr != nil {
 		return apiErr

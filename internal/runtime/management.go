@@ -17,10 +17,11 @@ import (
 	"github.com/quic-go/webtransport-go"
 
 	"github.com/italypaleale/francis/components"
-	"github.com/italypaleale/francis/internal/ca"
 	"github.com/italypaleale/francis/internal/netutils"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/tls/ca"
+	"github.com/italypaleale/francis/internal/tls/certholder"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
 )
@@ -179,22 +180,17 @@ func (rt *Runtime) runMembership(ctx context.Context) error {
 }
 
 // newRuntimePeerClient returns the client used to send management requests to other runtime replicas
-// It presents this replica's runtime certificate and accepts only peers with a runtime identity from the cluster CA
-func newRuntimePeerClient(cas []*ca.CA, cert tls.Certificate, log *slog.Logger) *peer.Client {
-	pool := ca.NewCertPool(cas)
-	roots := func() *x509.CertPool {
-		return pool
-	}
-
+// It presents this replica's live runtime certificate from certHolder and accepts only peers with a runtime identity from the cluster CA
+func newRuntimePeerClient(certHolder *certholder.Holder, log *slog.Logger) *peer.Client {
 	return peer.NewClient(peer.ClientConfig{
 		TLSConfig: &tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			NextProtos:   []string{http3.NextProtoH3},
-			Certificates: []tls.Certificate{cert},
+			MinVersion:           tls.VersionTLS13,
+			NextProtos:           []string{http3.NextProtoH3},
+			GetClientCertificate: certHolder.GetClientCertificate,
 			// #nosec G402 -- VerifyPeerCertificate performs all verification against the cluster CA
 			InsecureSkipVerify: true,
 			// #nosec G123 -- Session resumption reuses a session whose cert was already verified
-			VerifyPeerCertificate: ca.VerifyPeerSPIFFE(roots, ca.RuntimePrefix, nil),
+			VerifyPeerCertificate: ca.VerifyPeerSPIFFE(certHolder.Roots, ca.RuntimePrefix, nil),
 		},
 		ConnectPath: protocol.RuntimePeerPath,
 		PeerID:      ca.RuntimeIDFromCert,

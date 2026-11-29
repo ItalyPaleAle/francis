@@ -68,21 +68,56 @@ func pageAcrossValues[V any, T any, A any](values []V, group int, after A, limit
 	return res, nil
 }
 
+const (
+	// maxQueryValuesPerParam caps how many distinct values a single repeated query filter may supply
+	maxQueryValuesPerParam = 32
+	// maxRawQueryValuesPerParam caps how many raw repeated occurrences of a query parameter are scanned before rejecting the request
+	maxRawQueryValuesPerParam = 128
+	// maxQueryValueCombinations caps the Cartesian product of repeated filter parameters on one listing request
+	maxQueryValueCombinations = 64
+)
+
 // queryValues returns the values of a query parameter that can be repeated, without duplicates or empty values, sorted with compare so every page of a listing sees them in the same order
 // Without any value it returns a single empty value, which lists everything as if there was no filter
-func queryValues(q url.Values, name string, compare func(a, b string) int) []string {
-	values := make([]string, 0, len(q[name]))
-	for _, v := range q[name] {
+func queryValues(q url.Values, name string, compare func(a, b string) int) ([]string, *apiError) {
+	raw := q[name]
+	if len(raw) > maxRawQueryValuesPerParam {
+		return nil, errBadRequest("too many '%s' filter values (maximum %d)", name, maxQueryValuesPerParam)
+	}
+
+	values := make([]string, 0, min(len(raw), maxQueryValuesPerParam))
+	for _, v := range raw {
 		if v != "" && !slices.Contains(values, v) {
+			if len(values) >= maxQueryValuesPerParam {
+				return nil, errBadRequest("too many '%s' filter values (maximum %d)", name, maxQueryValuesPerParam)
+			}
 			values = append(values, v)
 		}
 	}
 	if len(values) == 0 {
-		return []string{""}
+		return []string{""}, nil
 	}
 
 	slices.SortFunc(values, compare)
-	return values
+	return values, nil
+}
+
+// checkFilterCombinations rejects filter value lists whose Cartesian product exceeds maxQueryValueCombinations
+func checkFilterCombinations(lists ...[]string) *apiError {
+	total := 1
+	for _, l := range lists {
+		if len(l) == 0 {
+			continue
+		}
+
+		if len(l) > maxQueryValueCombinations/total {
+			return errBadRequest("too many filter combinations (maximum %d)", maxQueryValueCombinations)
+		}
+
+		total *= len(l)
+	}
+
+	return nil
 }
 
 // inOrder compares values by their position in a list, such as statuses in the order of their lifecycle

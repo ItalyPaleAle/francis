@@ -13,8 +13,8 @@ import (
 	"github.com/italypaleale/go-kit/utils"
 	"github.com/quic-go/quic-go/http3"
 
-	"github.com/italypaleale/francis/internal/ca"
 	"github.com/italypaleale/francis/internal/runtime"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
 )

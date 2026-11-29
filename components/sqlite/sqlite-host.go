@@ -954,10 +954,15 @@ func (s *SQLiteProvider) consumeJoinToken(ctx context.Context, tx *sql.Tx, joinT
 // When deleteExisting is true, all existing actor types for the host are removed first, so the host's supported types are replaced rather than appended
 func (s *SQLiteProvider) insertHostActorTypes(ctx context.Context, tx *sql.Tx, hostID string, actorTypes []components.ActorHostType, deleteExisting bool) error {
 	if deleteExisting {
+		err := s.clearExpiredAlarmLeases(ctx, tx, s.clock.Now().UnixMilli())
+		if err != nil {
+			return err
+		}
+
 		queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-		_, err := tx.ExecContext(queryCtx,
+		_, err = tx.ExecContext(queryCtx,
 			`DELETE FROM `+s.tablePrefix+`host_actor_types WHERE host_id = ?`,
 			hostID,
 		)
@@ -966,45 +971,63 @@ func (s *SQLiteProvider) insertHostActorTypes(ctx context.Context, tx *sql.Tx, h
 		}
 	}
 
-	if len(actorTypes) == 0 {
-		return nil
-	}
-
-	// Build the query
-	// The table prefix is written as its own segment so there's no SQL string concatenation to flag
-	q := strings.Builder{}
-	q.WriteString(`INSERT INTO `)
-	q.WriteString(s.tablePrefix)
-	q.WriteString(
-		`host_actor_types
-			(host_id, actor_type, actor_idle_timeout, actor_concurrency_limit, completed_job_retention, dead_lettered_job_retention)
-		VALUES `,
-	)
-	q.Grow(len(actorTypes) * len("(?,?,?,?,?,?),"))
-
-	// Retentions are stored as signed milliseconds, like the idle timeout
-	args := make([]any, 0, len(actorTypes)*6)
-	for i, t := range actorTypes {
-		args = append(args,
-			hostID,
-			t.ActorType,
-			t.IdleTimeout.Milliseconds(),
-			t.ConcurrencyLimit,
-			utils.RetentionMilliseconds(t.CompletedJobRetention),
-			utils.RetentionMilliseconds(t.DeadLetteredJobRetention),
+	if len(actorTypes) > 0 {
+		// Build the query
+		// The table prefix is written as its own segment so there's no SQL string concatenation to flag
+		q := strings.Builder{}
+		q.WriteString(`INSERT INTO `)
+		q.WriteString(s.tablePrefix)
+		q.WriteString(
+			`host_actor_types
+				(host_id, actor_type, actor_idle_timeout, actor_concurrency_limit, completed_job_retention, dead_lettered_job_retention)
+			VALUES `,
 		)
+		q.Grow(len(actorTypes) * len("(?,?,?,?,?,?),"))
 
-		if i > 0 {
-			q.WriteRune(',')
+		// Retentions are stored as signed milliseconds, like the idle timeout
+		args := make([]any, 0, len(actorTypes)*6)
+		for i, t := range actorTypes {
+			args = append(args,
+				hostID,
+				t.ActorType,
+				t.IdleTimeout.Milliseconds(),
+				t.ConcurrencyLimit,
+				utils.RetentionMilliseconds(t.CompletedJobRetention),
+				utils.RetentionMilliseconds(t.DeadLetteredJobRetention),
+			)
+
+			if i > 0 {
+				q.WriteRune(',')
+			}
+			q.WriteString("(?,?,?,?,?,?)")
 		}
-		q.WriteString("(?,?,?,?,?,?)")
+
+		queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+		_, err := tx.ExecContext(queryCtx, q.String(), args...)
+		if err != nil {
+			return fmt.Errorf("error executing query: %w", err)
+		}
 	}
 
-	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	_, err := tx.ExecContext(queryCtx, q.String(), args...)
-	if err != nil {
-		return fmt.Errorf("error executing query: %w", err)
+	if deleteExisting {
+		// Drop any active placements on this host whose actor type is no longer supported after the replacement
+		queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+		// #nosec G202 -- the only concatenated values are static table prefixes, not user input
+		_, err := tx.ExecContext(queryCtx,
+			`DELETE FROM `+s.tablePrefix+`active_actors
+			WHERE host_id = ?
+				AND NOT EXISTS (
+					SELECT 1 FROM `+s.tablePrefix+`host_actor_types AS hat
+					WHERE hat.host_id = `+s.tablePrefix+`active_actors.host_id
+						AND hat.actor_type = `+s.tablePrefix+`active_actors.actor_type
+				)`,
+			hostID,
+		)
+		if err != nil {
+			return fmt.Errorf("error removing unsupported active actors: %w", err)
+		}
 	}
 
 	return nil

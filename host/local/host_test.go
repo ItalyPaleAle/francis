@@ -18,6 +18,8 @@ import (
 	"github.com/italypaleale/francis/host"
 	components_mocks "github.com/italypaleale/francis/internal/mocks/components"
 	"github.com/italypaleale/francis/internal/testutil"
+	"github.com/italypaleale/francis/internal/tls/ca"
+	"github.com/italypaleale/francis/internal/tls/certholder"
 )
 
 // Interface assertion
@@ -436,4 +438,42 @@ func TestRunHealthChecks(t *testing.T) {
 		// No UpdateActorHost calls should have been made
 		provider.AssertExpectations(t)
 	})
+}
+
+func TestLocalHostSelfCertRenewal(t *testing.T) {
+	fakeClock := clocktesting.NewFakeClock(time.Now())
+	root, err := ca.DeriveCA([]byte("0123456789abcdef0123456789abcdef"))
+	require.NoError(t, err)
+	cas := []*ca.CA{root}
+
+	h := &Host{
+		hostID: "host-renew-1",
+		cas:    cas,
+		holder: certholder.New(nil, ca.NewCertPool(cas)),
+		clock:  fakeClock,
+		log:    slog.New(slog.DiscardHandler),
+	}
+
+	notAfter, err := h.issueSelfCert()
+	require.NoError(t, err)
+	h.selfCertNotAfter = notAfter
+	initialSerial := h.holder.Certificate().Leaf.SerialNumber
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- h.runCertRenewal(ctx)
+	}()
+
+	require.Eventually(t, fakeClock.HasWaiters, time.Second, 5*time.Millisecond)
+	fakeClock.Step(localCertTTL / 2)
+
+	require.Eventually(t, func() bool {
+		cur := h.holder.Certificate()
+		return cur != nil && cur.Leaf.SerialNumber.Cmp(initialSerial) != 0
+	}, time.Second, 5*time.Millisecond)
+
+	cancel()
+	runErr := <-done
+	require.NoError(t, runErr)
 }

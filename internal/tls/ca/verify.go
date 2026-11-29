@@ -107,9 +107,9 @@ func VerifyPeerSPIFFE(rootsFn func() *x509.CertPool, wantPrefix string, expected
 		}
 		intermediates := x509.NewCertPool()
 		for _, raw := range rawCerts[1:] {
-			ic, parseErr := x509.ParseCertificate(raw)
-			if parseErr != nil {
-				return fmt.Errorf("failed to parse peer intermediate certificate: %w", parseErr)
+			ic, err := x509.ParseCertificate(raw)
+			if err != nil {
+				return fmt.Errorf("failed to parse peer intermediate certificate: %w", err)
 			}
 			intermediates.AddCert(ic)
 		}
@@ -141,6 +141,7 @@ func VerifyPeerSPIFFE(rootsFn func() *x509.CertPool, wantPrefix string, expected
 				return fmt.Errorf("peer SPIFFE identity %q does not match expected %q", id.String(), wantPrefix+want)
 			}
 		}
+
 		return nil
 	}
 }
