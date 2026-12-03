@@ -3,7 +3,9 @@ package bootstrapauth
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -301,25 +303,42 @@ func TestJWTValidatorAllowedSubjects(t *testing.T) {
 }
 
 func TestJWTChannelBindingProof(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+	pub := priv.PublicKey()
+	spki, err := x509.MarshalPKIXPublicKey(pub)
 	require.NoError(t, err)
 
 	cb := []byte("exporter-francis-bootstrap-v1-session-a")
 	sampleJWT := "header.payload.signature"
 
-	proof := SignJWTChannelBinding(priv, cb, sampleJWT)
-	assert.True(t, VerifyJWTChannelBinding(pub, cb, sampleJWT, proof))
-
-	// Replaying the proof onto another TLS session, with another token, or under another public key fails
-	assert.False(t, VerifyJWTChannelBinding(pub, []byte("exporter-francis-bootstrap-v1-session-b"), sampleJWT, proof))
-	assert.False(t, VerifyJWTChannelBinding(pub, cb, sampleJWT+"x", proof))
-
-	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	proof, err := SignJWTChannelBinding(priv, spki, cb, sampleJWT)
 	require.NoError(t, err)
-	assert.False(t, VerifyJWTChannelBinding(otherPub, cb, sampleJWT, proof))
-	assert.False(t, VerifyJWTChannelBinding(pub, nil, sampleJWT, proof))
-	assert.False(t, VerifyJWTChannelBinding(pub[:10], cb, sampleJWT, proof))
-	assert.False(t, VerifyJWTChannelBinding(pub, cb, sampleJWT, proof[:10]))
+	assert.True(t, VerifyJWTChannelBinding(pub, spki, cb, sampleJWT, proof))
+
+	// Replaying the proof onto another TLS session, with another token, another key encoding, or under another public key fails
+	assert.False(t, VerifyJWTChannelBinding(pub, spki, []byte("exporter-francis-bootstrap-v1-session-b"), sampleJWT, proof))
+	assert.False(t, VerifyJWTChannelBinding(pub, spki, cb, sampleJWT+"x", proof))
+	assert.False(t, VerifyJWTChannelBinding(pub, append(spki, 0), cb, sampleJWT, proof))
+
+	other, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+	assert.False(t, VerifyJWTChannelBinding(other.PublicKey(), spki, cb, sampleJWT, proof))
+	assert.False(t, VerifyJWTChannelBinding(pub, spki, nil, sampleJWT, proof))
+	assert.False(t, VerifyJWTChannelBinding(pub, spki, cb, sampleJWT, proof[:10]))
+	assert.False(t, VerifyJWTChannelBinding(nil, spki, cb, sampleJWT, proof))
+
+	// A signature over the same transcript without the domain's context string is rejected
+	noCtx, err := priv.Sign(nil, JWTChannelBindTranscript(jwtChannelBindDomainV2, cb, sampleJWT, spki), nil)
+	require.NoError(t, err)
+	assert.False(t, VerifyJWTChannelBinding(pub, spki, cb, sampleJWT, noCtx))
+
+	// Other ML-DSA parameter sets can't produce a proof
+	k65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	_, err = SignJWTChannelBinding(k65, spki, cb, sampleJWT)
+	require.Error(t, err)
+	assert.False(t, VerifyJWTChannelBinding(k65.PublicKey(), spki, cb, sampleJWT, proof))
 }
 
 // newTestSigningKey wraps a raw key as a jwk.Key carrying the given key ID

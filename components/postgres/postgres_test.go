@@ -316,7 +316,7 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 		now := p.clock.Now().UTC()
 
 		// Truncate all data
-		for _, tbl := range []string{"active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state", "alarms"} {
+		for _, tbl := range []string{"active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state", "alarms", "runtimes"} {
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 			_, err = tx.Exec(ctx, "DELETE FROM "+p.tablePrefix+tbl)
 			if err != nil {
@@ -324,20 +324,33 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 			}
 		}
 
+		// Reset the cluster crypto floor before inserting hosts, since the fence triggers reject hosts without a level once it's raised
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = tx.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET crypto_floor = 1 WHERE cluster_config_id = 1")
+		if err != nil {
+			return z, fmt.Errorf("reset crypto floor: %w", err)
+		}
+
 		// Hosts
 		if len(spec.Hosts) > 0 {
 			rows := make([][]any, len(spec.Hosts))
 			for i, h := range spec.Hosts {
+				var level *int
+				if h.CryptoLevel != components.CryptoLevelUnknown {
+					v := int(h.CryptoLevel)
+					level = &v
+				}
 				rows[i] = []any{
 					h.HostID,
 					h.Address,
 					now.Add(-1 * h.LastHealthAgo),
+					level,
 				}
 			}
 			_, err = tx.CopyFrom(
 				ctx,
 				p.tableIdentifier("hosts"),
-				[]string{"host_id", "host_address", "host_last_health_check"},
+				[]string{"host_id", "host_address", "host_last_health_check", "host_crypto_level"},
 				pgx.CopyFromRows(rows),
 			)
 			if err != nil {
@@ -1058,5 +1071,159 @@ func TestPostgresManagement(t *testing.T) {
 		wg.Wait()
 		require.NoError(t, reattachErr)
 		require.NoError(t, drainErr)
+	})
+}
+
+// SetCryptoFloor implements comptesting.LegacyCryptoWriter
+func (p *PostgresProvider) SetCryptoFloor(ctx context.Context, floor components.CryptoLevel) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET crypto_floor = $1 WHERE cluster_config_id = 1", int(floor))
+	return err
+}
+
+// InsertLegacyHost implements comptesting.LegacyCryptoWriter
+func (p *PostgresProvider) InsertLegacyHost(ctx context.Context, hostID string, address string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx,
+		`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check) VALUES ($1, $2, now() AT TIME ZONE 'utc')`,
+		hostID, address,
+	)
+	return mapCryptoLevelError(err)
+}
+
+// TouchLegacyHost implements comptesting.LegacyCryptoWriter
+func (p *PostgresProvider) TouchLegacyHost(ctx context.Context, hostID string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx,
+		`UPDATE `+p.tablePrefix+`hosts SET host_last_health_check = now() AT TIME ZONE 'utc' WHERE host_id = $1`,
+		hostID,
+	)
+	return mapCryptoLevelError(err)
+}
+
+// UpsertLegacyRuntime implements comptesting.LegacyCryptoWriter
+// It is the membership upsert of releases without crypto levels
+func (p *PostgresProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID string, address string, ttl time.Duration) error {
+	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
+	_, err := p.db.Exec(ctx,
+		`INSERT INTO `+p.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at)
+		VALUES ($1, $2, `+nowMsExpr+`, `+nowMsExpr+` + $3::bigint)
+		ON CONFLICT (runtime_id) DO UPDATE SET
+			runtime_address = EXCLUDED.runtime_address,
+			runtime_last_heartbeat = EXCLUDED.runtime_last_heartbeat,
+			runtime_expires_at = EXCLUDED.runtime_expires_at`,
+		runtimeID, address, ttl.Milliseconds(),
+	)
+	return mapCryptoLevelError(err)
+}
+
+func TestPostgresCryptoFloorRace(t *testing.T) {
+	p, _ := initTestProvider(t, true)
+
+	t.Run("a recompute that waits for a registration counts the registered host", func(t *testing.T) {
+		// Every live host is at level 3 and the floor hasn't been recomputed yet, so it could rise to 3
+		err := p.Seed(t.Context(), comptesting.Spec{
+			Hosts: comptesting.HostSpecCollection{
+				{HostID: comptesting.SpecHostH1, Address: "10.3.0.1:8080", CryptoLevel: components.CryptoLevelPQ},
+			},
+		})
+		require.NoError(t, err)
+
+		// Model a registration of a level-1 host paused after it took the cluster lock and inserted its row, before it commits
+		side, err := p.db.Begin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = side.Rollback(context.WithoutCancel(t.Context())) }()
+		var sidePID int
+		err = side.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&sidePID)
+		require.NoError(t, err)
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = side.Exec(t.Context(), `SELECT 1 FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1 FOR UPDATE`)
+		require.NoError(t, err)
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = side.Exec(t.Context(),
+			`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_crypto_level) VALUES ($1, $2, now() AT TIME ZONE 'utc', 1)`,
+			uuid.NewV7().String(), "10.3.0.2:8080",
+		)
+		require.NoError(t, err)
+
+		// The recompute doesn't see the uncommitted host yet, so it takes the lock to raise the floor and has to wait
+		raised := make(chan components.CryptoLevel, 1)
+		raiseErr := make(chan error, 1)
+		go func() {
+			floor, rErr := p.RaiseCryptoFloor(t.Context())
+			raiseErr <- rErr
+			raised <- floor
+		}()
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			var blocked int
+			qErr := p.db.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, sidePID).Scan(&blocked)
+			assert.NoError(c, qErr)
+			assert.Equal(c, 1, blocked)
+		}, 10*time.Second, 10*time.Millisecond)
+
+		// Once the registration commits, the recompute must read the minimum with a fresh snapshot and keep the floor at 1
+		err = side.Commit(t.Context())
+		require.NoError(t, err)
+		err = <-raiseErr
+		require.NoError(t, err)
+		assert.Equal(t, components.CryptoLevelLegacy, <-raised)
+	})
+
+	t.Run("a registration that waits for a raise is checked against the raised floor", func(t *testing.T) {
+		err := p.Seed(t.Context(), comptesting.Spec{})
+		require.NoError(t, err)
+
+		// Model a recompute that raised the floor to 2 and hasn't committed yet
+		side, err := p.db.Begin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = side.Rollback(context.WithoutCancel(t.Context())) }()
+		var sidePID int
+		err = side.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&sidePID)
+		require.NoError(t, err)
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = side.Exec(t.Context(), `UPDATE `+p.tablePrefix+`cluster_config SET crypto_floor = 2 WHERE cluster_config_id = 1`)
+		require.NoError(t, err)
+
+		// A level-1 registration queues behind it on the cluster row
+		regErr := make(chan error, 1)
+		go func() {
+			_, rErr := p.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.3.1.1:8080", CryptoLevel: components.CryptoLevelLegacy})
+			regErr <- rErr
+		}()
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			var blocked int
+			qErr := p.db.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, sidePID).Scan(&blocked)
+			assert.NoError(c, qErr)
+			assert.Equal(c, 1, blocked)
+		}, 10*time.Second, 10*time.Millisecond)
+
+		err = side.Commit(t.Context())
+		require.NoError(t, err)
+		err = <-regErr
+		require.ErrorIs(t, err, components.ErrCryptoLevelBelowFloor)
+	})
+
+	t.Run("the crypto functions are volatile", func(t *testing.T) {
+		// A stable or immutable function would reuse the caller's snapshot, which predates the wait for the cluster lock
+		rows, err := p.db.Query(t.Context(),
+			`SELECT proname, provolatile FROM pg_proc WHERE proname IN ($1, $2, $3)`,
+			p.namePrefix+"raise_crypto_floor_v1", p.namePrefix+"admit_crypto_level_v1", p.namePrefix+"crypto_level_min_v1",
+		)
+		require.NoError(t, err)
+		defer rows.Close()
+
+		found := 0
+		for rows.Next() {
+			var (
+				name       string
+				volatility string
+			)
+			err = rows.Scan(&name, &volatility)
+			require.NoError(t, err)
+			assert.Equalf(t, "v", volatility, "function %s must be VOLATILE", name)
+			found++
+		}
+		require.NoError(t, rows.Err())
+		assert.GreaterOrEqual(t, found, 3)
 	})
 }

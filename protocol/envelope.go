@@ -9,10 +9,18 @@ import (
 	msgpack "github.com/vmihailenco/msgpack/v5"
 )
 
-// ProtocolVersion is the current version of the wire protocol
-// The host advertises it when registering
-// Hosts requiring a newer version than supported are rejected
-const ProtocolVersion uint16 = 1
+// Versions of the wire protocol
+// A host requests one explicitly in the envelope of its first registration frame, and the runtime echoes the exact version it accepted
+const (
+	// ProtocolVersionV1 authenticates with Ed25519 credentials: workload keys travel as raw Ed25519 keys and the JWT bootstrap proof is an Ed25519 signature
+	// It's kept byte-compatible with releases before the ML-DSA-87 switch, and is removed together with the legacycrypto package
+	ProtocolVersionV1 uint16 = 1
+	// ProtocolVersionV2 authenticates with ML-DSA-87 credentials: workload keys travel as DER SubjectPublicKeyInfo and the JWT bootstrap proof is an ML-DSA-87 signature
+	ProtocolVersionV2 uint16 = 2
+)
+
+// ProtocolVersion is the newest version of the wire protocol this node supports
+const ProtocolVersion = ProtocolVersionV2
 
 // Size limits for protocol messages
 const (
@@ -210,8 +218,8 @@ func (e *Envelope) AsError() (*Error, bool) {
 	return perr, true
 }
 
-// NegotiateVersion validates a peer's advertised protocol version and returns the version the session will use
-// The session runs at the version the peer advertised, which is the lower of the two when the peer is older, so older peers stay supported
+// NegotiateVersion validates a peer's requested protocol version and returns the version the session will use
+// The session runs at exactly the version the peer requested, so older peers stay supported
 // A missing version, or one newer than this node understands, is rejected: this node does not assume forward compatibility with a version it has never seen
 func NegotiateVersion(peerVersion uint16) (uint16, error) {
 	switch {
@@ -222,6 +230,14 @@ func NegotiateVersion(peerVersion uint16) (uint16, error) {
 	default:
 		return peerVersion, nil
 	}
+}
+
+// NewEnvelopeVersion returns a new envelope of the given kind and protocol version carrying the pre-encoded payload
+// Hosts use it to request a specific version on the registration stream, and to request a conversion renewal
+func NewEnvelopeVersion(version uint16, kind string, payload []byte) *Envelope {
+	e := NewEnvelope(kind, payload)
+	e.ProtocolVersion = version
+	return e
 }
 
 // Marshal encodes v using MessagePack

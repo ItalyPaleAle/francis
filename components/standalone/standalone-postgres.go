@@ -187,6 +187,12 @@ func (s *StandalonePostgresBacked) Init(ctx context.Context) error {
 		return fmt.Errorf("failed to load data from database: %w", err)
 	}
 
+	// Load the cluster crypto floor, which must survive restarts because it never decreases
+	err = s.loadCryptoFloor(ctx)
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 

@@ -15,7 +15,14 @@ import PageHeader from '$components/PageHeader.svelte'
 import Section from '$components/Section.svelte'
 import Time from '$components/Time.svelte'
 import { getHost, isApiError, listHostActivations } from '$lib/api'
-import { formatCapacity, formatCount, formatDuration, formatJobRetention, shortHash } from '$lib/format'
+import {
+    formatCapacity,
+    formatCount,
+    formatCryptoLevel,
+    formatDuration,
+    formatJobRetention,
+    shortHash,
+} from '$lib/format'
 import { links } from '$lib/links'
 import { withQuery } from '$lib/paths'
 import { PagedQuery, Query } from '$lib/query.svelte'
@@ -78,6 +85,7 @@ function deactivate(a: Activation) {
             <Fact label="Address"><span class="font-mono">{h.address}</span></Fact>
             <Fact label="Runtime"><span class="font-mono">{h.ownerRuntimeId ?? '—'}</span></Fact>
             <Fact label="Last health check"><Time value={h.lastHealthCheck} absolute /></Fact>
+            <Fact label="Crypto level">{h.cryptoLevel} · {formatCryptoLevel(h.cryptoLevel)}</Fact>
             <Fact label="Placements">
                 <a class="link tabular-nums" href={withQuery(links.placements(), { host: h.hostId })}>{formatCount(h.placementCount)}</a>
             </Fact>

@@ -57,6 +57,10 @@ type Provider struct {
 	// Cluster is the single-row cluster-admission state (host limit and exclusive-access lease)
 	// It is guarded by Mu, like the rest of the host domain, so host registration reads it atomically with the host maps
 	Cluster clusterstate.State
+
+	// cryptoFloor is the cluster crypto floor, guarded by Mu and raised only while holding writeMu
+	// Backing stores that implement CryptoFloorStore persist it, and load it back with SetCryptoFloor
+	cryptoFloor components.CryptoLevel
 }
 
 // DefaultCleanupInterval is the default interval at which the provider purges expired state.

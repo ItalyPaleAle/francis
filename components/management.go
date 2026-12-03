@@ -76,6 +76,7 @@ type ManagementProvider interface {
 	RegisterRuntime(ctx context.Context, req RegisterRuntimeReq) error
 
 	// UnregisterRuntime removes the membership record of a runtime replica, if it is still held by the given address
+	// Removing a runtime can raise the cluster crypto floor, which it recomputes
 	// It is idempotent: removing a record that does not exist is not an error
 	UnregisterRuntime(ctx context.Context, runtimeID string, address string) error
 
@@ -106,6 +107,8 @@ type ExclusiveLeaseInfo struct {
 	Owner string
 	// ExpiresAt is when the lease expires unless renewed
 	ExpiresAt time.Time
+	// CryptoLevel is the runtime's recorded crypto level, where rows written by releases without crypto levels read as CryptoLevelLegacy
+	CryptoLevel CryptoLevel
 }
 
 // IsHeld reports whether a live lease is held
@@ -145,6 +148,8 @@ type HostDetails struct {
 	RuntimeID string
 	// Draining is true when the host was marked draining
 	Draining bool
+	// CryptoLevel is the host's recorded crypto level, where rows written by releases without crypto levels read as CryptoLevelLegacy
+	CryptoLevel CryptoLevel
 	// ActorTypes are the actor types the host serves, ordered by actor type
 	ActorTypes []HostActorTypeDetails
 }
@@ -359,6 +364,9 @@ type RegisterRuntimeReq struct {
 	Address string
 	// TTL is how long the membership lease lasts unless renewed
 	TTL time.Duration
+	// CryptoLevel is the runtime's own crypto level, which counts toward the cluster crypto floor while the lease is live
+	// Zero is treated as CryptoLevelLegacy
+	CryptoLevel CryptoLevel
 }
 
 // RuntimeInfo describes a runtime replica with a live membership lease
@@ -369,4 +377,6 @@ type RuntimeInfo struct {
 	LastHeartbeat time.Time
 	// ExpiresAt is when the lease expires unless renewed
 	ExpiresAt time.Time
+	// CryptoLevel is the runtime's recorded crypto level, where rows written by releases without crypto levels read as CryptoLevelLegacy
+	CryptoLevel CryptoLevel
 }

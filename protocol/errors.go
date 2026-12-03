@@ -20,6 +20,8 @@ const (
 	ErrCodeUnauthorized ErrorCode = "unauthorized"
 	// ErrCodeProtocolVersion indicates the peer's protocol version is unsupported
 	ErrCodeProtocolVersion ErrorCode = "protocol_version"
+	// ErrCodeCryptoLevel indicates the host's crypto level is below the cluster crypto floor, so it must upgrade and pin the ML-DSA-87 root before it can join
+	ErrCodeCryptoLevel ErrorCode = "crypto_level"
 	// ErrCodeDeadlineExceeded indicates the operation deadline elapsed
 	ErrCodeDeadlineExceeded ErrorCode = "deadline_exceeded"
 	// ErrCodeCanceled indicates the operation was canceled

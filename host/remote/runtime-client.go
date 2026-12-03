@@ -2,7 +2,9 @@ package remote
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	cryptorand "crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -26,9 +28,11 @@ import (
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
+	"github.com/italypaleale/francis/internal/channelbind"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/legacycrypto"
 	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tls/certholder"
-	"github.com/italypaleale/francis/internal/channelbind"
 	"github.com/italypaleale/francis/internal/tracing"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
@@ -37,18 +41,8 @@ import (
 // errNotConnected is returned by host-to-runtime requests when there is no active runtime session
 var errNotConnected = errors.New("not connected to a runtime")
 
-// errFatalRegistration wraps a registration rejection that will never succeed on retry, such as a protocol version mismatch
+// errFatalRegistration wraps a registration rejection that will never succeed on retry, such as every replica rejecting the protocol version
 var errFatalRegistration = errors.New("runtime permanently rejected registration")
-
-// isFatalRegistrationError reports whether a registration rejection is permanent, so reconnecting to any replica would fail the same way
-func isFatalRegistrationError(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	// A protocol version mismatch is decided against a constant compiled into both sides, so every replica rejects it identically
-	return isProtocolErrorCode(err, protocol.ErrCodeProtocolVersion)
-}
 
 // runtimeHandlers are the callbacks invoked for runtime-initiated requests
 type runtimeHandlers struct {
@@ -70,6 +64,12 @@ type runtimeClientConfig struct {
 	tlsConfig   *tls.Config
 	// holder stores the live workload certificate and trust bundle, updated on bootstrap and renewal
 	holder *certholder.Holder
+	// trust keeps the trust anchors in per-algorithm partitions and publishes them to holder
+	trust *trustStore
+	// floor tracks the cluster crypto floor the runtimes report
+	floor *cryptopolicy.Floor
+	// forceLegacyCrypto keeps the host on Ed25519 credentials at crypto level 1
+	forceLegacyCrypto bool
 	// bootstrapPSK proves the host with a channel-bound challenge-response, set for PSK bootstrap
 	bootstrapPSK *bootstrapauth.PSK
 	// bootstrapTokenFn returns a fresh bootstrap JWT, set for JWT bootstrap
@@ -114,6 +114,8 @@ type runtimeClient struct {
 	session             *webtransport.Session
 	hostID              string
 	sessionID           string
+	sessionVersion      uint16
+	sessionRuntimeAlg   ca.Algorithm
 	sessionGen          uint64
 	lastHealthCheck     time.Time
 	healthDeadline      time.Duration
@@ -126,6 +128,11 @@ type runtimeClient struct {
 	// drain tracks an administrative drain, which is never cleared so the host never reattaches after it was accepted
 	// Triggering it stops serving the live session, which starts the graceful teardown
 	drain actorcore.AdminDrain
+
+	// converting is set while a conversion renewal runs, so only one runs at a time
+	converting atomic.Bool
+	// reconnectSame is set when the client closed its session to authenticate with a converted certificate, so it reconnects to the same replica right away
+	reconnectSame atomic.Bool
 
 	// inboundRejected counts streams rejected for being above the inbound concurrency limit since the last warning
 	inboundRejected atomic.Int64
@@ -140,6 +147,13 @@ func newRuntimeClient(cfg runtimeClientConfig) *runtimeClient {
 	}
 	if cfg.clock == nil {
 		cfg.clock = &clock.RealClock{}
+	}
+	if cfg.floor == nil {
+		cfg.floor = cryptopolicy.NewFloor()
+	}
+	if cfg.trust == nil {
+		// Without a configured trust store the client behaves like the unpinned path, starting from whatever roots the holder already has
+		cfg.trust = &trustStore{holder: cfg.holder}
 	}
 	cfg.requestTimeout = utils.PositiveOr(cfg.requestTimeout, 15*time.Second)
 	cfg.minBackoff = utils.PositiveOr(cfg.minBackoff, 500*time.Millisecond)
@@ -191,6 +205,10 @@ func (rc *runtimeClient) Run(ctx context.Context) error {
 	// lockReported is true while the host keeps finding the cluster locked, after it has said so once
 	lockReported := false
 
+	// versionRejections counts consecutive protocol version rejections, so the host gives up only once every replica rejected the version in one pass
+	// Replicas can run different releases during an upgrade, so one replica's rejection doesn't mean the others reject it too
+	versionRejections := 0
+
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -218,6 +236,18 @@ func (rc *runtimeClient) Run(ctx context.Context) error {
 			return err
 		}
 
+		// Give up on a protocol version only once every configured replica rejected it in a row
+		if isProtocolErrorCode(err, protocol.ErrCodeProtocolVersion) {
+			versionRejections++
+			if versionRejections >= len(rc.cfg.addresses) {
+				err = fmt.Errorf("%w: every runtime replica rejected the protocol version: %w", errFatalRegistration, err)
+				rc.cfg.log.ErrorContext(ctx, "Runtime permanently rejected registration; giving up", slog.String("address", addr), slog.Any("error", err))
+				return err
+			}
+		} else {
+			versionRejections = 0
+		}
+
 		// A locked cluster rejects every registration until an administrator releases the lock, which is expected rather than a failure
 		// The host says so once, rather than on every attempt, and again only if the lock comes back after something else happened
 		locked := isProtocolErrorCode(err, protocol.ErrCodeClusterLocked)
@@ -236,6 +266,13 @@ func (rc *runtimeClient) Run(ctx context.Context) error {
 		// Invoke the onSessionEnd callback before reconnecting
 		if established && rc.cfg.onSessionEnd != nil {
 			rc.cfg.onSessionEnd()
+		}
+
+		// A session closed to authenticate with a converted certificate reconnects to the same replica without waiting, which is known to be reachable and on the new side of the switch
+		if rc.reconnectSame.Swap(false) && err == nil {
+			idx--
+			attempt = 0
+			continue
 		}
 
 		// Reset the backoff after a session that actually connected, so a long-lived session reconnects quickly
@@ -278,13 +315,10 @@ func (rc *runtimeClient) connectAndServe(ctx context.Context, addr string) (bool
 
 	// Perform the registration handshake, which (re)claims our host identity with the runtime
 	regCtx, cancel := context.WithTimeout(ctx, rc.cfg.requestTimeout)
-	resp, err := rc.register(regCtx, session)
+	resp, version, err := rc.register(regCtx, session)
 	cancel()
-	if isFatalRegistrationError(err) {
-		// A permanent rejection (such as a protocol version mismatch) will never succeed on retry, so surface it as fatal to stop the reconnect loop
-		return false, fmt.Errorf("%w: %w", errFatalRegistration, err)
-	} else if err != nil {
-		return false, fmt.Errorf("failed to register with runtime: %w", err)
+	if err != nil {
+		return false, rc.registrationFailed(session, err)
 	}
 
 	// Normalize the health check deadline advertised by the runtime
@@ -301,7 +335,7 @@ func (rc *runtimeClient) connectAndServe(ctx context.Context, addr string) (bool
 	if !resp.Reattached && rc.cfg.onIdentityReset != nil {
 		rc.cfg.onIdentityReset()
 	}
-	rc.setSession(session, resp.HostID, resp.SessionID, healthDeadline)
+	rc.setSession(session, resp.HostID, resp.SessionID, healthDeadline, version)
 	rc.identityMu.Unlock()
 	defer rc.clearSession()
 
@@ -328,6 +362,9 @@ func (rc *runtimeClient) connectAndServe(ctx context.Context, addr string) (bool
 
 	// Renew the workload certificate before it expires, while the session is alive
 	go rc.runCertRenewal(serveCtx, rc.certNotAfter(resp.CertNotAfterMs))
+
+	// Follow the floor the runtime reported, converting to ML-DSA-87 right away if the cluster already switched
+	go rc.followCryptoFloor(serveCtx, session, resp.CryptoFloor)
 
 	// Serve runtime-initiated requests until the session ends or the context is canceled
 	waitInbound := rc.serveInbound(serveCtx, session, sessionIdentity{hostID: resp.HostID, sessionID: resp.SessionID})
@@ -386,7 +423,11 @@ func (rc *runtimeClient) dial(ctx context.Context, addr string) (*webtransport.S
 }
 
 // dialQUIC dials the QUIC connection of a new session for the transport, the same way the transport does by default, and records it in dialedConn
+// The offered key exchange groups follow the cluster crypto floor at the time of the dial
 func (rc *runtimeClient) dialQUIC(ctx context.Context, addr string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
+	if rc.cfg.floor != nil {
+		tlsConfig = cryptopolicy.ApplyClient(tlsConfig, rc.cfg.floor.Get())
+	}
 	conn, err := quic.DialAddrEarly(ctx, addr, tlsConfig, quicConfig)
 	if err != nil {
 		return nil, err
@@ -400,20 +441,64 @@ func (rc *runtimeClient) dialQUIC(ctx context.Context, addr string, tlsConfig *t
 // It covers clock skew between the host and runtime plus the time the registration round-trip takes, so a certificate the runtime would reject as expired is never used to reconnect
 const reconnectCertMargin = 5 * time.Minute
 
-// register performs the registration handshake on the first stream of a new session
+// register performs the registration handshake on the first stream of a new session, returning the response and the session's protocol version
 // A host with no usable workload certificate bootstraps, while one that still holds a valid certificate reconnects over mTLS
-func (rc *runtimeClient) register(ctx context.Context, session *webtransport.Session) (protocol.RegisterHostResponse, error) {
+func (rc *runtimeClient) register(ctx context.Context, session *webtransport.Session) (protocol.RegisterHostResponse, uint16, error) {
 	// Registration is the first exchange on a new session, so it gets its own dedicated stream
 	stream, err := session.OpenStreamSync(ctx)
 	if err != nil {
-		return protocol.RegisterHostResponse{}, fmt.Errorf("failed to open registration stream: %w", err)
+		return protocol.RegisterHostResponse{}, 0, fmt.Errorf("failed to open registration stream: %w", err)
 	}
 	defer wt.CloseStream(stream)
 
-	if rc.canReconnect() {
-		return rc.reconnect(ctx, stream)
+	runtimeAlg := sessionRuntimeAlgorithm(session)
+
+	// A host still holding an Ed25519 certificate after the cluster retired Ed25519 can't reconnect with it, so it enrolls again with ML-DSA-87
+	if rc.canReconnect() && rc.certAlgorithm() == ca.AlgorithmEd25519 && rc.cfg.trust.legacyRetired() && !rc.cfg.forceLegacyCrypto {
+		rc.cfg.log.WarnContext(ctx, "The cluster retired Ed25519 before this host converted its certificate; enrolling again with ML-DSA-87, which assigns a new host ID")
+		rc.cfg.holder.SetCertificate(nil)
 	}
-	return rc.bootstrap(ctx, session, stream)
+
+	if rc.canReconnect() {
+		// The certificate decides the version: an Ed25519 certificate runs protocol v1, and an ML-DSA-87 one protocol v2
+		version := protocol.ProtocolVersionV1
+		if rc.certAlgorithm() == ca.AlgorithmMLDSA87 {
+			version = protocol.ProtocolVersionV2
+		}
+		resp, err := rc.reconnect(ctx, stream, version, runtimeAlg)
+		return resp, version, err
+	}
+
+	// A bootstrapping host learns which side of the switch the cluster is on from the runtime's certificate
+	version := protocol.ProtocolVersionV1
+	if runtimeAlg == ca.AlgorithmMLDSA87 && !rc.cfg.forceLegacyCrypto {
+		version = protocol.ProtocolVersionV2
+	}
+	resp, err := rc.bootstrap(ctx, session, stream, version, runtimeAlg)
+	return resp, version, err
+}
+
+// registrationFailed turns a registration error into the error connectAndServe returns, deciding whether the host can still succeed
+func (rc *runtimeClient) registrationFailed(session *webtransport.Session, err error) error {
+	// A host below the cluster crypto floor can recover on its own only if it trusts ML-DSA-87 and may present it, by enrolling again with ML-DSA-87
+	// Otherwise the rejection is final, since every replica reads the same floor
+	if isProtocolErrorCode(err, protocol.ErrCodeCryptoLevel) {
+		if rc.cfg.forceLegacyCrypto || !rc.cfg.trust.trustsMLDSA87() {
+			return fmt.Errorf("%w: the cluster has switched to ML-DSA-87 credentials, and this host can't follow: upgrade Francis, pin the ML-DSA-87 root (see the print-ca subcommand), and unset forceLegacyCrypto: %w", errFatalRegistration, err)
+		}
+		rc.cfg.holder.SetCertificate(nil)
+		return fmt.Errorf("failed to register with runtime: %w", err)
+	}
+
+	// A runtime presenting ML-DSA-87 that refuses protocol v1 has retired Ed25519, so a host holding an Ed25519 certificate enrolls again with ML-DSA-87
+	if isProtocolErrorCode(err, protocol.ErrCodeProtocolVersion) &&
+		rc.certAlgorithm() == ca.AlgorithmEd25519 &&
+		sessionRuntimeAlgorithm(session) == ca.AlgorithmMLDSA87 &&
+		!rc.cfg.forceLegacyCrypto && rc.cfg.trust.trustsMLDSA87() {
+		rc.cfg.holder.SetCertificate(nil)
+	}
+
+	return fmt.Errorf("failed to register with runtime: %w", err)
 }
 
 // canReconnect reports whether the holder has a workload certificate with enough lifetime left to reconnect over mTLS
@@ -426,18 +511,92 @@ func (rc *runtimeClient) canReconnect() bool {
 	return rc.cfg.clock.Now().Add(reconnectCertMargin).Before(cert.Leaf.NotAfter)
 }
 
-// bootstrap authenticates a first-time host with PSK or JWT, then installs the issued workload certificate and trust bundle
-func (rc *runtimeClient) bootstrap(ctx context.Context, session *webtransport.Session, stream protocol.Stream) (protocol.RegisterHostResponse, error) {
-	// Generate a fresh workload key the runtime will sign into a certificate
+// certAlgorithm returns the algorithm of the workload certificate the host holds, or an empty value without one
+func (rc *runtimeClient) certAlgorithm() ca.Algorithm {
+	cert := rc.cfg.holder.Certificate()
+	if cert == nil || cert.Leaf == nil {
+		return ""
+	}
+	alg, err := ca.CertAlgorithm(cert.Leaf)
+	if err != nil {
+		return ""
+	}
+	return alg
+}
+
+// cryptoLevel returns the host's crypto level: 3 once it presents ML-DSA-87, 2 while it trusts an ML-DSA-87 root, and 1 otherwise or with forceLegacyCrypto set
+func (rc *runtimeClient) cryptoLevel() components.CryptoLevel {
+	switch {
+	case rc.cfg.forceLegacyCrypto:
+		return components.CryptoLevelLegacy
+	case rc.certAlgorithm() == ca.AlgorithmMLDSA87:
+		return components.CryptoLevelPQ
+	case rc.cfg.trust.trustsMLDSA87():
+		return components.CryptoLevelTrustPQ
+	default:
+		return components.CryptoLevelLegacy
+	}
+}
+
+// sessionRuntimeAlgorithm returns the algorithm of the certificate the runtime presented on a session
+func sessionRuntimeAlgorithm(session *webtransport.Session) ca.Algorithm {
+	alg, _ := cryptopolicy.PeerAlgorithm(session.SessionState().ConnectionState.TLS)
+	return alg
+}
+
+// newWorkloadKey generates a workload key for a protocol version and encodes its public half the way that version sends it
+func newWorkloadKey(version uint16) (crypto.Signer, []byte, error) {
+	if version >= protocol.ProtocolVersionV2 {
+		priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to generate workload key: %w", err)
+		}
+		spki, err := ca.MarshalWorkloadKey(priv.PublicKey())
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to encode workload key: %w", err)
+		}
+		return priv, spki, nil
+	}
+
 	pub, priv, err := ed25519.GenerateKey(cryptorand.Reader)
 	if err != nil {
-		return protocol.RegisterHostResponse{}, fmt.Errorf("failed to generate workload key: %w", err)
+		return nil, nil, fmt.Errorf("failed to generate workload key: %w", err)
+	}
+	return priv, pub, nil
+}
+
+// encodeWorkloadKey encodes the public half of an existing workload key the way a protocol version sends it
+func encodeWorkloadKey(version uint16, priv crypto.Signer) ([]byte, error) {
+	switch k := priv.Public().(type) {
+	case ed25519.PublicKey:
+		if version >= protocol.ProtocolVersionV2 {
+			return nil, errors.New("protocol v2 requires an ML-DSA-87 workload key")
+		}
+		return k, nil
+	case *mldsa.PublicKey:
+		if version < protocol.ProtocolVersionV2 {
+			return nil, errors.New("protocol v1 requires an Ed25519 workload key")
+		}
+		return ca.MarshalWorkloadKey(k)
+	default:
+		return nil, fmt.Errorf("unsupported workload key type %T", priv)
+	}
+}
+
+// bootstrap authenticates a first-time host with PSK or JWT, then installs the issued workload certificate and trust bundle
+func (rc *runtimeClient) bootstrap(ctx context.Context, session *webtransport.Session, stream protocol.Stream, version uint16, runtimeAlg ca.Algorithm) (protocol.RegisterHostResponse, error) {
+	// Generate a fresh workload key the runtime will sign into a certificate
+	priv, rawPub, err := newWorkloadKey(version)
+	if err != nil {
+		return protocol.RegisterHostResponse{}, err
 	}
 
 	reg := protocol.RegisterHostRequest{
-		Address:        rc.cfg.peerAddress,
-		ActorTypes:     rc.cfg.actorTypes,
-		WorkloadPubKey: pub,
+		Address:          rc.cfg.peerAddress,
+		ActorTypes:       rc.cfg.actorTypes,
+		WorkloadPubKey:   rawPub,
+		CryptoLevel:      int(rc.bootstrapLevel(version)),
+		PinnedAlgorithms: rc.cfg.trust.pinnedAlgorithms,
 	}
 
 	// Attach the bootstrap credential for the configured method
@@ -445,7 +604,7 @@ func (rc *runtimeClient) bootstrap(ctx context.Context, session *webtransport.Se
 	switch {
 	case rc.cfg.bootstrapPSK != nil:
 		var authErr error
-		pskState, authErr = rc.pskHandshake(ctx, session, stream)
+		pskState, authErr = rc.pskHandshake(ctx, session, stream, version)
 		if authErr != nil {
 			return protocol.RegisterHostResponse{}, authErr
 		}
@@ -455,11 +614,14 @@ func (rc *runtimeClient) bootstrap(ctx context.Context, session *webtransport.Se
 		if tokErr != nil {
 			return protocol.RegisterHostResponse{}, fmt.Errorf("failed to obtain bootstrap token: %w", tokErr)
 		}
-		cb, tokenErr := channelbind.Export(session)
-		if tokenErr != nil {
-			return protocol.RegisterHostResponse{}, fmt.Errorf("failed to compute channel binding: %w", tokenErr)
+		cb, cbErr := channelbind.Export(session)
+		if cbErr != nil {
+			return protocol.RegisterHostResponse{}, fmt.Errorf("failed to compute channel binding: %w", cbErr)
 		}
-		proof := bootstrapauth.SignJWTChannelBinding(priv, cb, token)
+		proof, proofErr := signJWTProof(version, priv, rawPub, cb, token)
+		if proofErr != nil {
+			return protocol.RegisterHostResponse{}, proofErr
+		}
 		reg.Auth = protocol.RegisterAuth{
 			Method: bootstrapauth.MethodJWT,
 			Token:  token,
@@ -469,7 +631,7 @@ func (rc *runtimeClient) bootstrap(ctx context.Context, session *webtransport.Se
 		return protocol.RegisterHostResponse{}, errors.New("no bootstrap method configured")
 	}
 
-	out, err := rc.sendRegister(ctx, stream, reg)
+	out, err := rc.sendRegister(ctx, stream, version, reg)
 	if err != nil {
 		return protocol.RegisterHostResponse{}, err
 	}
@@ -480,59 +642,96 @@ func (rc *runtimeClient) bootstrap(ctx context.Context, session *webtransport.Se
 	}
 
 	// Install the issued certificate and trust bundle so this and later connections use mTLS
-	err = rc.installIdentity(priv, out.WorkloadCertDER, out.CABundlePEM)
+	err = rc.installIdentity(priv, out.HostID, version, runtimeAlg, out.WorkloadCertDER, out.CABundlePEM, out.CryptoBundles)
 	if err != nil {
 		return protocol.RegisterHostResponse{}, err
 	}
 	return out, nil
 }
 
+// bootstrapLevel returns the level a bootstrapping host reports for a protocol version
+func (rc *runtimeClient) bootstrapLevel(version uint16) components.CryptoLevel {
+	switch {
+	case rc.cfg.forceLegacyCrypto:
+		return components.CryptoLevelLegacy
+	case version >= protocol.ProtocolVersionV2:
+		return components.CryptoLevelPQ
+	case rc.cfg.trust.trustsMLDSA87():
+		return components.CryptoLevelTrustPQ
+	default:
+		return components.CryptoLevelLegacy
+	}
+}
+
+// signJWTProof signs the JWT bootstrap proof in the format of a protocol version
+func signJWTProof(version uint16, priv crypto.Signer, rawPub []byte, cb []byte, token string) ([]byte, error) {
+	if version >= protocol.ProtocolVersionV2 {
+		k, ok := priv.(*mldsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("protocol v2 requires an ML-DSA-87 workload key")
+		}
+		return bootstrapauth.SignJWTChannelBinding(k, rawPub, cb, token)
+	}
+
+	k, ok := priv.(ed25519.PrivateKey)
+	if !ok {
+		return nil, errors.New("protocol v1 requires an Ed25519 workload key")
+	}
+	return legacycrypto.SignJWTChannelBindingV1(k, cb, token), nil
+}
+
 // reconnect re-registers a host that already holds a workload certificate, identified by the client certificate the TLS layer presented
-func (rc *runtimeClient) reconnect(ctx context.Context, stream protocol.Stream) (protocol.RegisterHostResponse, error) {
+func (rc *runtimeClient) reconnect(ctx context.Context, stream protocol.Stream, version uint16, runtimeAlg ca.Algorithm) (protocol.RegisterHostResponse, error) {
 	// Reuse the current key so an identity reset needs only a replacement certificate, not an unrelated key rotation
 	cert := rc.cfg.holder.Certificate()
 	if cert == nil || cert.Leaf == nil {
 		return protocol.RegisterHostResponse{}, errors.New("workload certificate is not available for reconnect")
 	}
-	priv, ok := cert.PrivateKey.(ed25519.PrivateKey)
+	priv, ok := cert.PrivateKey.(crypto.Signer)
 	if !ok {
-		return protocol.RegisterHostResponse{}, errors.New("workload certificate does not use an Ed25519 private key")
+		return protocol.RegisterHostResponse{}, errors.New("workload certificate has no usable private key")
 	}
-	pub, ok := cert.Leaf.PublicKey.(ed25519.PublicKey)
-	if !ok {
-		return protocol.RegisterHostResponse{}, errors.New("workload certificate does not use an Ed25519 public key")
+	rawPub, err := encodeWorkloadKey(version, priv)
+	if err != nil {
+		return protocol.RegisterHostResponse{}, err
 	}
 
 	// PreviousHostID lets the runtime reattach us, and it is cross-checked against our certificate identity
-	out, err := rc.sendRegister(ctx, stream, protocol.RegisterHostRequest{
-		PreviousHostID: rc.HostID(),
-		Address:        rc.cfg.peerAddress,
-		ActorTypes:     rc.cfg.actorTypes,
-		WorkloadPubKey: pub,
+	out, err := rc.sendRegister(ctx, stream, version, protocol.RegisterHostRequest{
+		PreviousHostID:   rc.HostID(),
+		Address:          rc.cfg.peerAddress,
+		ActorTypes:       rc.cfg.actorTypes,
+		WorkloadPubKey:   rawPub,
+		CryptoLevel:      int(rc.cryptoLevel()),
+		PinnedAlgorithms: rc.cfg.trust.pinnedAlgorithms,
 	})
 	if err != nil {
 		return protocol.RegisterHostResponse{}, err
 	}
 
-	// A successful reattach keeps the current certificate and only refreshes the trust bundle
+	// A successful reattach keeps the current certificate and only refreshes the trust bundles
 	if out.Reattached {
-		if len(out.CABundlePEM) == 0 {
-			return out, nil
-		}
-		pool, err := ca.PoolFromPEM(out.CABundlePEM)
+		err = rc.cfg.trust.apply(runtimeAlg, bundleAlgorithm(version), out.CABundlePEM, out.CryptoBundles)
 		if err != nil {
-			return protocol.RegisterHostResponse{}, fmt.Errorf("failed to parse trust bundle: %w", err)
+			return protocol.RegisterHostResponse{}, err
 		}
-		rc.cfg.holder.SetRoots(pool)
 		return out, nil
 	}
 
 	// Install the replacement certificate for the new host ID before publishing the reconnected session
-	err = rc.installIdentity(priv, out.WorkloadCertDER, out.CABundlePEM)
+	err = rc.installIdentity(priv, out.HostID, version, runtimeAlg, out.WorkloadCertDER, out.CABundlePEM, out.CryptoBundles)
 	if err != nil {
 		return protocol.RegisterHostResponse{}, err
 	}
 	return out, nil
+}
+
+// bundleAlgorithm returns the algorithm of the main trust bundle of a protocol version
+func bundleAlgorithm(version uint16) ca.Algorithm {
+	if version >= protocol.ProtocolVersionV2 {
+		return ca.AlgorithmMLDSA87
+	}
+	return ca.AlgorithmEd25519
 }
 
 // pskHandshakeState holds the transcript inputs needed to verify the runtime's proof once registration succeeds
@@ -545,7 +744,8 @@ type pskHandshakeState struct {
 
 // pskHandshake performs the challenge step of the PSK bootstrap on the registration stream and produces the host proof
 // The runtime proves knowledge of the PSK in its registration reply only after verifying the host's proof
-func (rc *runtimeClient) pskHandshake(ctx context.Context, session *webtransport.Session, stream protocol.Stream) (*pskHandshakeState, error) {
+// The challenge is the first frame of the stream, so it carries the protocol version the host requests
+func (rc *runtimeClient) pskHandshake(ctx context.Context, session *webtransport.Session, stream protocol.Stream, version uint16) (*pskHandshakeState, error) {
 	// Bind the proofs to this exact TLS session so a MitM that terminates TLS cannot relay them
 	cb, err := channelbind.Export(session)
 	if err != nil {
@@ -564,6 +764,7 @@ func (rc *runtimeClient) pskHandshake(ctx context.Context, session *webtransport
 	if err != nil {
 		return nil, err
 	}
+	begin.ProtocolVersion = version
 
 	// First exchange on the stream: send the nonce and read the runtime's nonce challenge
 	challengeEnv, err := protocol.RoundTrip(ctx, stream, begin)
@@ -592,13 +793,14 @@ func (rc *runtimeClient) pskHandshake(ctx context.Context, session *webtransport
 	}, nil
 }
 
-// sendRegister writes a registration request and decodes the runtime's response
-func (rc *runtimeClient) sendRegister(ctx context.Context, stream protocol.Stream, reg protocol.RegisterHostRequest) (protocol.RegisterHostResponse, error) {
-	// Our protocol version travels in the request envelope
+// sendRegister writes a registration request at the given protocol version and decodes the runtime's response
+// The runtime echoes the version it accepted, which the host validates before publishing the session
+func (rc *runtimeClient) sendRegister(ctx context.Context, stream protocol.Stream, version uint16, reg protocol.RegisterHostRequest) (protocol.RegisterHostResponse, error) {
 	req, err := protocol.NewRequest(protocol.KindRegisterHost, reg)
 	if err != nil {
 		return protocol.RegisterHostResponse{}, err
 	}
+	req.ProtocolVersion = version
 
 	resp, err := protocol.RoundTrip(ctx, stream, req)
 	if err != nil {
@@ -616,11 +818,15 @@ func (rc *runtimeClient) sendRegister(ctx context.Context, stream protocol.Strea
 	if err != nil {
 		return protocol.RegisterHostResponse{}, fmt.Errorf("failed to decode registration response: %w", err)
 	}
+	if out.ProtocolVersion != version {
+		return protocol.RegisterHostResponse{}, fmt.Errorf("runtime accepted protocol version %d instead of the requested %d", out.ProtocolVersion, version)
+	}
 	return out, nil
 }
 
-// installIdentity stores a freshly issued workload certificate and trust bundle in the holder, so the next handshake presents and verifies against them
-func (rc *runtimeClient) installIdentity(priv ed25519.PrivateKey, certDER []byte, bundlePEM [][]byte) error {
+// installIdentity validates a freshly issued workload certificate, applies the trust bundles, and stores the certificate in the holder, so the next handshake presents and verifies against them
+// The bundles are applied first, so the certificate is checked against the roots the host trusts from now on, and the current identity stays in place when anything fails
+func (rc *runtimeClient) installIdentity(priv crypto.Signer, hostID string, version uint16, runtimeAlg ca.Algorithm, certDER []byte, bundlePEM [][]byte, extra protocol.CryptoBundles) error {
 	if len(certDER) == 0 {
 		return errors.New("runtime did not issue a workload certificate")
 	}
@@ -633,12 +839,21 @@ func (rc *runtimeClient) installIdentity(priv ed25519.PrivateKey, certDER []byte
 	if err != nil {
 		return fmt.Errorf("failed to parse issued certificate: %w", err)
 	}
-	pool, err := ca.PoolFromPEM(bundlePEM)
+
+	err = rc.cfg.trust.apply(runtimeAlg, bundleAlgorithm(version), bundlePEM, extra)
 	if err != nil {
-		return fmt.Errorf("failed to parse trust bundle: %w", err)
+		return err
 	}
 
-	rc.cfg.holder.SetRoots(pool)
+	pub, ok := priv.Public().(interface{ Equal(x crypto.PublicKey) bool })
+	if !ok {
+		return errors.New("unsupported workload key")
+	}
+	err = rc.cfg.trust.verifyLeaf(leaf, hostID, pub)
+	if err != nil {
+		return err
+	}
+
 	rc.cfg.holder.SetCertificate(&tls.Certificate{
 		Certificate: [][]byte{certDER},
 		PrivateKey:  priv,
@@ -703,29 +918,87 @@ func (rc *runtimeClient) runCertRenewal(ctx context.Context, notAfter time.Time)
 	}
 }
 
-// renewCert generates a fresh key, asks the runtime to sign it over the authenticated session, and installs the result
+// renewCert generates a fresh key of the session's algorithm, asks the runtime to sign it over the authenticated session, and installs the result
 func (rc *runtimeClient) renewCert(ctx context.Context) (time.Time, error) {
-	pub, priv, err := ed25519.GenerateKey(cryptorand.Reader)
+	_, _, _, version, _ := rc.sessionSnapshot()
+	return rc.renewCertAt(ctx, version)
+}
+
+// renewCertAt renews the workload certificate with a key for the given protocol version
+// A version above the session's is a conversion renewal, which exchanges an Ed25519 credential for an ML-DSA-87 one over a v1 session once the cluster floor reaches 2
+func (rc *runtimeClient) renewCertAt(ctx context.Context, version uint16) (time.Time, error) {
+	priv, rawPub, err := newWorkloadKey(version)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("failed to generate workload key: %w", err)
+		return time.Time{}, err
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, rc.cfg.requestTimeout)
 	defer cancel()
 
 	var out protocol.RenewCertResponse
-	err = rc.doRequest(reqCtx, protocol.KindRenewCert, protocol.RenewCertRequest{WorkloadPubKey: pub}, &out)
+	err = rc.doRequestVersion(reqCtx, version, protocol.KindRenewCert, protocol.RenewCertRequest{WorkloadPubKey: rawPub}, &out)
 	if err != nil {
 		return time.Time{}, err
 	}
 
-	err = rc.installIdentity(priv, out.WorkloadCertDER, out.CABundlePEM)
+	_, hostID, _, _, runtimeAlg := rc.sessionSnapshot()
+	err = rc.installIdentity(priv, hostID, version, runtimeAlg, out.WorkloadCertDER, out.CABundlePEM, out.CryptoBundles)
 	if err != nil {
 		return time.Time{}, err
 	}
+	rc.observeFloor(out.CryptoFloor)
 
 	rc.cfg.log.InfoContext(ctx, "Renewed workload certificate")
 	return time.UnixMilli(out.CertNotAfterMs), nil
+}
+
+// observeFloor records a floor a runtime reported
+// Once a session authenticated with ML-DSA-87 reports floor 3, the host stops trusting Ed25519 in memory
+func (rc *runtimeClient) observeFloor(floor int) {
+	if rc.cfg.forceLegacyCrypto {
+		return
+	}
+	rc.cfg.floor.Observe(components.CryptoLevel(floor))
+
+	if components.CryptoLevel(floor) >= components.CryptoLevelPQ {
+		_, _, _, _, runtimeAlg := rc.sessionSnapshot()
+		if rc.cfg.trust.retireLegacy(runtimeAlg) {
+			rc.cfg.log.Info("The cluster retired Ed25519 credentials; this host no longer trusts them. Remove the Ed25519 root from the pinned CA, since a restart reads it again")
+		}
+	}
+}
+
+// followCryptoFloor records the floor a runtime reported at registration, and converts the host's credentials if the cluster already switched
+func (rc *runtimeClient) followCryptoFloor(ctx context.Context, session *webtransport.Session, floor int) {
+	rc.observeFloor(floor)
+	rc.maybeConvert(ctx, session)
+}
+
+// maybeConvert converts the host's Ed25519 credential to ML-DSA-87 once the cluster floor reaches 2
+// It renews over the current v1 session with an ML-DSA-87 key, which keeps the host ID and needs no new bootstrap credential, then closes the session so the host reconnects with the new certificate
+func (rc *runtimeClient) maybeConvert(ctx context.Context, session *webtransport.Session) {
+	if rc.cfg.forceLegacyCrypto || rc.cfg.floor.Get() < components.CryptoLevelTrustPQ {
+		return
+	}
+	if rc.certAlgorithm() != ca.AlgorithmEd25519 || !rc.cfg.trust.trustsMLDSA87() {
+		return
+	}
+	if !rc.converting.CompareAndSwap(false, true) {
+		return
+	}
+	defer rc.converting.Store(false)
+
+	_, err := rc.renewCertAt(ctx, protocol.ProtocolVersionV2)
+	if err != nil {
+		if ctx.Err() == nil {
+			rc.cfg.log.WarnContext(ctx, "Failed to convert the workload certificate to ML-DSA-87; will retry after the next health check", slog.Any("error", err))
+		}
+		return
+	}
+
+	rc.cfg.log.InfoContext(ctx, "Converted the workload certificate to ML-DSA-87; reconnecting to authenticate with it")
+	rc.reconnectSame.Store(true)
+	_ = session.CloseWithError(0, "converting to ML-DSA-87")
 }
 
 // runHealthChecks sends periodic health checks and closes the session after the retry policy is exhausted
@@ -755,9 +1028,14 @@ func (rc *runtimeClient) runHealthChecks(ctx context.Context, session *webtransp
 				reqCtx, cancel := context.WithTimeout(ctx, policy.AttemptTimeout())
 				defer cancel()
 
+				var resp protocol.HealthCheckResponse
 				rErr := rc.doRequest(reqCtx, protocol.KindHealthCheck, protocol.HealthCheckRequest{
-					Retry: policy.Attempts() > 0,
-				}, nil)
+					Retry:       policy.Attempts() > 0,
+					CryptoLevel: int(rc.cryptoLevel()),
+				}, &resp)
+				if rErr == nil {
+					rc.observeFloor(resp.CryptoFloor)
+				}
 				if isProtocolErrorCode(rErr, protocol.ErrCodeHostUnregistered) || isProtocolErrorCode(rErr, protocol.ErrCodeSessionSuperseded) {
 					return struct{}{}, backoff.Permanent(rErr)
 				}
@@ -1142,8 +1420,14 @@ func (rc *runtimeClient) beginTeardown(shuttingDown bool) (teardown bool, timeou
 	return true, timeout
 }
 
-// doRequest sends a host-to-runtime request on a new stream and decodes the response into out
-func (rc *runtimeClient) doRequest(ctx context.Context, kind string, payload any, out any) (err error) {
+// doRequest sends a host-to-runtime request on a new stream at the session's protocol version and decodes the response into out
+func (rc *runtimeClient) doRequest(ctx context.Context, kind string, payload any, out any) error {
+	return rc.doRequestVersion(ctx, 0, kind, payload, out)
+}
+
+// doRequestVersion sends a host-to-runtime request on a new stream and decodes the response into out
+// A zero version stamps the session's protocol version, which binds the request to the session, and only a conversion renewal uses another one
+func (rc *runtimeClient) doRequestVersion(ctx context.Context, version uint16, kind string, payload any, out any) (err error) {
 	// Span the host-to-runtime call as a client span before propagating the trace context to the runtime
 	ctx, span := tracing.Start(ctx, "rpc.runtime."+kind,
 		trace.WithSpanKind(trace.SpanKindClient),
@@ -1155,9 +1439,12 @@ func (rc *runtimeClient) doRequest(ctx context.Context, kind string, payload any
 
 	// Snapshot the live session and identity
 	// Without a session there is nowhere to send the request
-	session, hostID, sessionID := rc.snapshot()
+	session, hostID, sessionID, sessionVersion, _ := rc.sessionSnapshot()
 	if session == nil {
 		return errNotConnected
+	}
+	if version == 0 {
+		version = sessionVersion
 	}
 
 	// Build the request and stamp our identity so the runtime can reject it if our session was superseded
@@ -1165,6 +1452,7 @@ func (rc *runtimeClient) doRequest(ctx context.Context, kind string, payload any
 	if err != nil {
 		return err
 	}
+	req.ProtocolVersion = version
 	req.HostID = hostID
 	req.SessionID = sessionID
 
@@ -1372,14 +1660,18 @@ func (rc *runtimeClient) DeleteJob(ctx context.Context, req protocol.DeleteJobRe
 	return rc.doRequest(ctx, protocol.KindDeleteJob, req, nil)
 }
 
-// setSession records the active session and its negotiated identity
-func (rc *runtimeClient) setSession(session *webtransport.Session, hostID string, sessionID string, healthDeadline time.Duration) {
+// setSession records the active session, its negotiated identity, and its protocol version
+func (rc *runtimeClient) setSession(session *webtransport.Session, hostID string, sessionID string, healthDeadline time.Duration, version uint16) {
+	runtimeAlg := sessionRuntimeAlgorithm(session)
+
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	rc.stopDisconnectWatcherLocked()
 	rc.session = session
 	rc.hostID = hostID
 	rc.sessionID = sessionID
+	rc.sessionVersion = version
+	rc.sessionRuntimeAlg = runtimeAlg
 	rc.sessionGen++
 	rc.lastHealthCheck = rc.cfg.clock.Now()
 	rc.healthDeadline = healthDeadline
@@ -1483,6 +1775,13 @@ func (rc *runtimeClient) snapshot() (*webtransport.Session, string, string) {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
 	return rc.session, rc.hostID, rc.sessionID
+}
+
+// sessionSnapshot returns the current session, its identity, its protocol version, and the algorithm of the runtime's certificate on it, under the lock
+func (rc *runtimeClient) sessionSnapshot() (*webtransport.Session, string, string, uint16, ca.Algorithm) {
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	return rc.session, rc.hostID, rc.sessionID, rc.sessionVersion, rc.sessionRuntimeAlg
 }
 
 // backoffDelay returns an exponential backoff with jitter, capped at the configured maximum

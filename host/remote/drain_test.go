@@ -21,7 +21,9 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
 	"github.com/italypaleale/francis/internal/hosttls"
+	"github.com/italypaleale/francis/internal/legacycrypto"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tls/certholder"
@@ -78,6 +80,7 @@ func startScriptedRuntime(t *testing.T) *scriptedRuntime {
 		resp, _ := req.ReplyWith(protocol.KindRegisterHostResponse, protocol.RegisterHostResponse{
 			HostID:                "host-1",
 			SessionID:             "session-1",
+			ProtocolVersion:       req.ProtocolVersion,
 			Reattached:            true,
 			HealthCheckDeadlineMs: rt.healthDeadlineMs.Load(),
 		})
@@ -150,7 +153,7 @@ func (rt *scriptedRuntime) send(t *testing.T, session *webtransport.Session, kin
 func newReconnectingClient(t *testing.T, addr string, cfg runtimeClientConfig) *runtimeClient {
 	t.Helper()
 
-	cas, err := ca.CABundle([][]byte{testRuntimePSK})
+	cas, err := legacycrypto.Ed25519Bundle([][]byte{testRuntimePSK})
 	require.NoError(t, err)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -163,7 +166,7 @@ func newReconnectingClient(t *testing.T, addr string, cfg runtimeClientConfig) *
 	cfg.addresses = []string{addr}
 	cfg.peerAddress = "127.0.0.1:7010"
 	cfg.actorTypes = []protocol.ActorHostType{{ActorType: "T", IdleTimeoutMs: 60000}}
-	cfg.tlsConfig = hosttls.RuntimeClientTLSConfig(holder)
+	cfg.tlsConfig = hosttls.RuntimeClientTLSConfig(holder, cryptopolicy.NewFloor())
 	cfg.holder = holder
 	cfg.minBackoff = 20 * time.Millisecond
 	cfg.maxBackoff = 50 * time.Millisecond

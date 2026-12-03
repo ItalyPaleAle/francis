@@ -81,6 +81,7 @@
       "items": { "type": "string" }
     },
     "runtimeId": { "type": "string" },
+    "forceLegacyCrypto": { "type": "boolean" },
     "bootstrap": {
       "type": "object",
       "properties": {

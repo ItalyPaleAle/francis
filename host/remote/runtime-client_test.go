@@ -20,10 +20,12 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/hosttls"
+	"github.com/italypaleale/francis/internal/legacycrypto"
+	"github.com/italypaleale/francis/internal/runtime"
 	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tls/certholder"
-	"github.com/italypaleale/francis/internal/hosttls"
-	"github.com/italypaleale/francis/internal/runtime"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
 )
@@ -44,13 +46,13 @@ func testBootstrap(t *testing.T) (*certholder.Holder, *bootstrapauth.PSK, *tls.C
 	holder := certholder.New(nil, nil)
 	psk, err := bootstrapauth.NewPSK(testHostPSK)
 	require.NoError(t, err)
-	return holder, psk, hosttls.RuntimeClientTLSConfig(holder)
+	return holder, psk, hosttls.RuntimeClientTLSConfig(holder, cryptopolicy.NewFloor())
 }
 
-// testRuntimeServerTLS builds a server TLS config presenting a runtime certificate signed by the test CA
+// testRuntimeServerTLS builds a server TLS config presenting an Ed25519 runtime certificate signed by the test CA, like a cluster that hasn't switched yet
 func testRuntimeServerTLS(t *testing.T) *tls.Config {
 	t.Helper()
-	cas, err := ca.CABundle([][]byte{testRuntimePSK})
+	cas, err := legacycrypto.Ed25519Bundle([][]byte{testRuntimePSK})
 	require.NoError(t, err)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -275,7 +277,7 @@ func TestRuntimeClientCanReconnect(t *testing.T) {
 // TestRuntimeClientReconnectIdentity verifies that an mTLS reconnect keeps its key and replaces its certificate only when the host identity changes
 // A provider may replace an expired host registration instead of reattaching it, so retaining the old certificate would make every later reconnect fail authentication
 func TestRuntimeClientReconnectIdentity(t *testing.T) {
-	cas, err := ca.CABundle([][]byte{testRuntimePSK})
+	cas, err := legacycrypto.Ed25519Bundle([][]byte{testRuntimePSK})
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
@@ -323,14 +325,15 @@ func TestRuntimeClientReconnectIdentity(t *testing.T) {
 				}
 
 				resp := protocol.RegisterHostResponse{
-					HostID:     tc.hostID,
-					Reattached: tc.reattached,
+					HostID:          tc.hostID,
+					Reattached:      tc.reattached,
+					ProtocolVersion: req.ProtocolVersion,
 					CABundlePEM: [][]byte{
 						cas[0].CertPEM(),
 					},
 				}
 				if !tc.reattached {
-					resp.WorkloadCertDER, serveErr = cas[0].IssueWorkloadCert(ca.HostURI(tc.hostID), registration.WorkloadPubKey, time.Hour)
+					resp.WorkloadCertDER, serveErr = cas[0].IssueWorkloadCert(ca.HostURI(tc.hostID), ed25519.PublicKey(registration.WorkloadPubKey), time.Hour)
 					if serveErr != nil {
 						return serveErr
 					}
@@ -346,7 +349,7 @@ func TestRuntimeClientReconnectIdentity(t *testing.T) {
 				serverErr <- serve()
 			}()
 
-			out, reconnectErr := rc.reconnect(t.Context(), hostStream)
+			out, reconnectErr := rc.reconnect(t.Context(), hostStream, protocol.ProtocolVersionV1, ca.AlgorithmEd25519)
 			require.NoError(t, reconnectErr)
 			require.NoError(t, <-serverErr)
 			assert.Equal(t, tc.hostID, out.HostID)

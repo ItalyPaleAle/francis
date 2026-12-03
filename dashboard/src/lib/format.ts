@@ -12,6 +12,20 @@ export function formatVersion(version: string): string {
     return /^\d/.test(version) ? `v${version}` : version
 }
 
+// Describes a crypto level by the credentials a member at that level uses
+export function formatCryptoLevel(level: number): string {
+    switch (level) {
+        case 1:
+            return 'Ed25519'
+        case 2:
+            return 'Trusts ML-DSA-87'
+        case 3:
+            return 'ML-DSA-87'
+        default:
+            return `Level ${level}`
+    }
+}
+
 export function formatCount(n: number): string {
     return numberFormat.format(n)
 }

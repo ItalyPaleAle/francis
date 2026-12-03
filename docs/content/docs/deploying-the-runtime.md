@@ -198,6 +198,7 @@ The `dashboard` subcommand, which serves the [standalone dashboard](/docs/dashbo
 | `alarmsPollInterval` | How often the runtime polls for due alarms. Default `1500ms`. |
 | `alarmsLeaseDuration` | How long an alarm lease is held while executing. Default `20s`. |
 | `shutdownGracePeriod` | Grace period for a clean shutdown. Default `30s`. |
+| `forceLegacyCrypto` | Keep this runtime on Ed25519 credentials, which holds the whole cluster on them while the runtime is running. Set it only during an upgrade where the whole cluster restarts at once, or an old remote worker is offline and must rejoin, and unset it afterwards. The runtime refuses to start, or stops, once the cluster has switched to ML-DSA-87. This option is transitional and will be deprecated in a future release. See [Post-quantum credentials](/docs/security#post-quantum-credentials). Default `false`. |
 | `log.level` | `debug`, `info`, `warn`, or `error`. |
 | `log.json` | Log in structured JSON instead of text. Default `false`. |
 | `management.enabled` | Serve the [management REST API](/docs/management-api) and its [dashboard](/docs/dashboard). Default `false`, in which case no TCP port is opened. |
@@ -264,6 +265,8 @@ docker run --rm \
 ```
 
 Pass the PEM output to the worker via `remote.WithPinnedCA(caPEM)`. Pinning is strongly recommended — especially with JWT bootstrap, where a bearer token would otherwise be exposed to a meddler-in-the-middle on the first connection. Only use `remote.WithUnsafeNoPinnedCA()` for local testing.
+
+The output holds two roots per runtime PSK, each preceded by a comment line naming its algorithm: the post-quantum ML-DSA-87 root first, then the Ed25519 root of earlier releases. A new cluster switches to ML-DSA-87 credentials as soon as it starts, so pin only the ML-DSA-87 roots. When you upgrade a cluster that started on an earlier release, pin both until the switch has finished, then remove the Ed25519 roots. A worker that pins no ML-DSA-87 root keeps the whole cluster on Ed25519. See [Post-quantum credentials](/docs/security#post-quantum-credentials).
 
 ## Connecting workers
 

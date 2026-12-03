@@ -49,6 +49,11 @@ type ActorProvider interface {
 	// If the host doesn't exist, returns ErrHostUnregistered.
 	UpdateActorHost(ctx context.Context, hostID string, req UpdateActorHostReq) error
 
+	// RaiseCryptoFloor recomputes the cluster crypto floor and returns it
+	// The floor becomes the greater of its current value and the lowest crypto level among live hosts and runtimes, so it never decreases, and an empty cluster leaves it unchanged
+	// Members call it periodically, because a crashed host lingers until its registration expires and nothing else recomputes the floor then
+	RaiseCryptoFloor(ctx context.Context) (CryptoLevel, error)
+
 	// UnregisterHost unregisters an actor host.
 	// If the host doesn't exist, returns ErrHostUnregistered.
 	// When opts.SessionID is set and the registration is now owned by a different session, the host is left in place and ErrHostSuperseded is returned.
@@ -212,6 +217,10 @@ type RegisterHostReq struct {
 	// RuntimeID is the ID of the runtime replica that owns the host's session, stored next to SessionID and replaced with it on every reattach
 	// Empty for hosts that are not connected through a runtime, such as in-process hosts
 	RuntimeID string
+	// CryptoLevel is the host's crypto level, recorded with the registration and checked against the cluster floor
+	// A registration, including a reattach, whose level is below the floor is rejected with ErrCryptoLevelBelowFloor
+	// Zero is treated as CryptoLevelLegacy
+	CryptoLevel CryptoLevel
 }
 
 // RegisterHostRes is the response object for the RegisterHost method.
@@ -221,6 +230,8 @@ type RegisterHostRes struct {
 	// Reattached is true if the registration reattached to an existing host (matching req.ExistingHostID)
 	// If false, a new host registration was created
 	Reattached bool
+	// CryptoFloor is the cluster crypto floor as of this registration
+	CryptoFloor CryptoLevel
 }
 
 // UpdateActorHostReq is the request object for the UpdateActorHost method.
@@ -239,6 +250,9 @@ type UpdateActorHostReq struct {
 	Draining bool
 	// SessionID, when non-empty, makes the update conditional on the registration still being owned by this session (returning ErrHostSuperseded otherwise)
 	SessionID string
+	// CryptoLevel, when non-zero, replaces the host's recorded crypto level
+	// Hosts report it with their health checks, so a host that finishes converting is counted at its new level
+	CryptoLevel CryptoLevel
 }
 
 // UnregisterHostOpts contains options for UnregisterHost.
@@ -302,6 +316,8 @@ type HostInfo struct {
 	Address string
 	// Time of the host's last health check
 	LastHealthCheck time.Time
+	// CryptoLevel is the host's recorded crypto level, where rows written by releases without crypto levels read as CryptoLevelLegacy
+	CryptoLevel CryptoLevel
 }
 
 // LookupActorOpts contains options for LookupActor.

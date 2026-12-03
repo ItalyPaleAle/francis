@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+
+	sqltransactions "github.com/italypaleale/go-sql-utils/transactions/sql"
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/clusterstate"
@@ -244,4 +247,130 @@ func (s *SQLiteProvider) ReleaseExclusiveLease(ctx context.Context, owner string
 		return fmt.Errorf("error releasing exclusive lease: %w", err)
 	}
 	return nil
+}
+
+// cryptoLevelBelowFloorMessage is the message the fence triggers abort with
+const cryptoLevelBelowFloorMessage = "CRYPTO_LEVEL_BELOW_FLOOR"
+
+// mapCryptoLevelError turns the abort the fence triggers raise into components.ErrCryptoLevelBelowFloor
+// SQLite reports a trigger abort as a constraint error, so callers must check this before treating a constraint error as a duplicate
+func mapCryptoLevelError(err error) error {
+	if err == nil || !strings.Contains(err.Error(), cryptoLevelBelowFloorMessage) {
+		return err
+	}
+	return components.ErrCryptoLevelBelowFloor
+}
+
+// readCryptoFloor reads the cluster crypto floor, treating a missing row as level 1
+func (s *SQLiteProvider) readCryptoFloor(ctx context.Context, db querier) (components.CryptoLevel, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	var floor int
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := db.QueryRowContext(queryCtx,
+		`SELECT crypto_floor FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1`,
+	).Scan(&floor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return components.CryptoLevelLegacy, nil
+	} else if err != nil {
+		return 0, fmt.Errorf("error reading the cluster crypto floor: %w", err)
+	}
+	return components.CryptoLevel(floor), nil
+}
+
+// minLiveCryptoLevel returns the lowest crypto level among live hosts and runtimes, and false when there are none
+// A member without a recorded level counts as level 1
+func (s *SQLiteProvider) minLiveCryptoLevel(ctx context.Context, db querier, nowMs int64) (components.CryptoLevel, bool, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	var minLevel sql.NullInt64
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := db.QueryRowContext(queryCtx,
+		`SELECT min(lvl) FROM (
+			SELECT coalesce(host_crypto_level, 1) AS lvl
+			FROM `+s.tablePrefix+`hosts
+			WHERE host_last_health_check >= ?
+			UNION ALL
+			SELECT coalesce(runtime_crypto_level, 1) AS lvl
+			FROM `+s.tablePrefix+`runtimes
+			WHERE runtime_expires_at >= ?
+		)`,
+		nowMs-s.cfg.HostHealthCheckDeadline.Milliseconds(),
+		nowMs,
+	).Scan(&minLevel)
+	if err != nil {
+		return 0, false, fmt.Errorf("error reading the lowest crypto level: %w", err)
+	}
+	if !minLevel.Valid {
+		return 0, false, nil
+	}
+	return components.CryptoLevel(minLevel.Int64), true, nil
+}
+
+// raiseCryptoFloorTx recomputes the cluster crypto floor inside a write transaction and returns it
+// The transaction holds the database write lock (txlock=immediate), so no member can register between reading the minimum and raising the floor
+// SQLite has no stored functions, so this performs in Go what raise_crypto_floor_v1 does in Postgres
+func (s *SQLiteProvider) raiseCryptoFloorTx(ctx context.Context, tx querier, nowMs int64) (components.CryptoLevel, error) {
+	floor, err := s.readCryptoFloor(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+
+	// The floor never decreases, and an empty cluster leaves it unchanged
+	minLevel, ok, err := s.minLiveCryptoLevel(ctx, tx, nowMs)
+	if err != nil || !ok || minLevel <= floor {
+		return floor, err
+	}
+
+	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err = tx.ExecContext(queryCtx,
+		`UPDATE `+s.tablePrefix+`cluster_config SET crypto_floor = ? WHERE cluster_config_id = 1`,
+		int(minLevel),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("error raising the cluster crypto floor: %w", err)
+	}
+	return minLevel, nil
+}
+
+// admitCryptoLevel checks a member's crypto level against the cluster floor inside a registration transaction, after the member's row was written, and returns the floor
+// The recompute runs first, so it counts the new member and the hosts the registration just deleted for having expired
+func (s *SQLiteProvider) admitCryptoLevel(ctx context.Context, tx querier, level components.CryptoLevel, nowMs int64) (components.CryptoLevel, error) {
+	floor, err := s.raiseCryptoFloorTx(ctx, tx, nowMs)
+	if err != nil {
+		return 0, err
+	}
+
+	level = level.Normalize()
+	if level < floor {
+		return 0, fmt.Errorf("%w: crypto level %d is below the cluster crypto floor %d", components.ErrCryptoLevelBelowFloor, level, floor)
+	}
+	return floor, nil
+}
+
+// RaiseCryptoFloor recomputes the cluster crypto floor and returns it
+func (s *SQLiteProvider) RaiseCryptoFloor(ctx context.Context) (components.CryptoLevel, error) {
+	nowMs := s.clock.Now().UnixMilli()
+
+	// Check without a write transaction first, so periodic calls don't take the write lock when nothing can change
+	// This can only skip a raise, never perform one, so it is safe without the lock
+	floor, err := s.readCryptoFloor(ctx, s.db)
+	if err != nil {
+		return 0, err
+	}
+	minLevel, ok, err := s.minLiveCryptoLevel(ctx, s.db, nowMs)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || minLevel <= floor {
+		return floor, nil
+	}
+
+	return sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (components.CryptoLevel, error) {
+		return s.raiseCryptoFloorTx(ctx, tx, s.clock.Now().UnixMilli())
+	})
 }

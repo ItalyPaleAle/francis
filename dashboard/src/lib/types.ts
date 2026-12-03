@@ -42,11 +42,20 @@ export interface BoundedCount {
     truncated: boolean
 }
 
+// A member's crypto level: 1 presents and trusts Ed25519 only, 2 also trusts the ML-DSA-87 roots, and 3 presents ML-DSA-87
+export type CryptoLevel = 1 | 2 | 3
+
+export interface ClusterCrypto {
+    floor: CryptoLevel
+    hostLevels: Record<string, number>
+}
+
 export interface ClusterSummary {
     topology: 'remote' | 'local'
     exclusiveLease: { owner: string; expiresAt: string } | null
     runtimes: number | null
     hosts: { total: number; connected: number; draining: number; unreachable: number }
+    crypto: ClusterCrypto
     placements: number
     activations: { live: number; partial: boolean; errors: HostError[] }
     jobs: Record<string, BoundedCount>
@@ -57,6 +66,7 @@ export interface ClusterSummary {
 export interface Runtime {
     runtimeId: string
     address: string
+    cryptoLevel: CryptoLevel
     self: boolean
     connectedHosts: number | null
     error?: string
@@ -75,6 +85,7 @@ export interface Host {
     lastHealthCheck: string
     actorTypeCount: number
     placementCount: number
+    cryptoLevel: CryptoLevel
 }
 
 export interface Capacity {

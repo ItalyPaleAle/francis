@@ -135,7 +135,7 @@ func (b *managementBackend) querySessions(ctx context.Context, runtimeID string,
 func checkPeerAddress(runtimeID string, address string) error {
 	switch {
 	case address == "":
-		return fmt.Errorf("runtime %s has no live membership", runtimeID)
+		return fmt.Errorf("runtime %s has no live membership with an address, or doesn't serve the management API", runtimeID)
 	case isUnspecifiedAddress(address):
 		return fmt.Errorf("runtime %s advertises the address '%s', which other replicas can't dial; set advertiseAddress on that replica", runtimeID, address)
 	default:
@@ -277,6 +277,12 @@ func (b *managementBackend) Runtimes(ctx context.Context) ([]management.RuntimeS
 			n := b.rt.hosts.Count()
 			res[i].Self = true
 			res[i].ConnectedHosts = &n
+			continue
+		}
+
+		// A replica without the management API registers no address, so it can't be asked about its sessions
+		if r.Address == "" {
+			res[i].Error = "the replica doesn't serve the management API, so its host sessions can't be listed"
 			continue
 		}
 

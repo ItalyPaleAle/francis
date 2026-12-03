@@ -2,8 +2,6 @@ package certholder
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -20,14 +18,14 @@ import (
 )
 
 func TestRunRenewalRotatesAtMidpointAndRetriesOnError(t *testing.T) {
-	root, err := ca.DeriveCA([]byte("0123456789abcdef0123456789abcdef"))
+	root, err := ca.DeriveMLDSA87CA([]byte("0123456789abcdef0123456789abcdef"))
 	require.NoError(t, err)
 	pool := ca.NewCertPool([]*ca.CA{root})
 
 	mint := func(ttl time.Duration, now time.Time) (*tls.Certificate, time.Time) {
-		pub, priv, genErr := ed25519.GenerateKey(rand.Reader)
+		priv, genErr := ca.GenerateKey(ca.AlgorithmMLDSA87)
 		require.NoError(t, genErr)
-		der, issErr := root.IssueWorkloadCert(ca.HostURI("h1"), pub, ttl)
+		der, issErr := root.IssueWorkloadCert(ca.HostURI("h1"), priv.Public(), ttl)
 		require.NoError(t, issErr)
 		leaf, pErr := x509.ParseCertificate(der)
 		require.NoError(t, pErr)

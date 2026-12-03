@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -235,14 +236,14 @@ func (p *PostgresProvider) queryHostDetails(ctx context.Context, filterClause st
 	// #nosec G202 -- the only concatenated values are the static table prefix, static clauses, and placeholders, not user input
 	rows, err := p.db.Query(queryCtx,
 		`WITH h AS (
-			SELECT host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_draining
+			SELECT host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_draining, coalesce(host_crypto_level, 1) AS host_crypto_level
 			FROM `+p.tablePrefix+`hosts
 			WHERE host_last_health_check >= ((now() AT TIME ZONE 'utc') - $1::interval)`+filterClause+`
 			ORDER BY host_id
 			LIMIT `+limitArg+`
 		)
 		SELECT
-			h.host_id, h.host_address, h.host_last_health_check, h.host_session_id, h.host_runtime_id, h.host_draining,
+			h.host_id, h.host_address, h.host_last_health_check, h.host_session_id, h.host_runtime_id, h.host_draining, h.host_crypto_level,
 			hat.actor_type, hat.actor_idle_timeout, hat.actor_concurrency_limit,
 			hat.actor_completed_job_retention, hat.actor_dead_lettered_job_retention,
 			(
@@ -268,6 +269,7 @@ func (p *PostgresProvider) queryHostDetails(ctx context.Context, filterClause st
 			lastHealthCheck               time.Time
 			sessionID, runtimeID          *string
 			draining                      bool
+			cryptoLevel                   int
 			actorType                     *string
 			idleTimeout                   *time.Duration
 			concurrencyLimit              *int32
@@ -275,7 +277,7 @@ func (p *PostgresProvider) queryHostDetails(ctx context.Context, filterClause st
 			activeCount                   int
 		)
 		err = rows.Scan(
-			&hostID, &address, &lastHealthCheck, &sessionID, &runtimeID, &draining,
+			&hostID, &address, &lastHealthCheck, &sessionID, &runtimeID, &draining, &cryptoLevel,
 			&actorType, &idleTimeout, &concurrencyLimit, &completedRet, &deadLetteredRet, &activeCount,
 		)
 		if err != nil {
@@ -291,6 +293,7 @@ func (p *PostgresProvider) queryHostDetails(ctx context.Context, filterClause st
 				SessionID:       derefString(sessionID),
 				RuntimeID:       derefString(runtimeID),
 				Draining:        draining,
+				CryptoLevel:     components.CryptoLevel(cryptoLevel),
 				ActorTypes:      make([]components.HostActorTypeDetails, 0),
 			})
 		}
@@ -799,22 +802,23 @@ func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.R
 	var ok bool
 	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
 	err := p.db.QueryRow(queryCtx,
-		`INSERT INTO `+p.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at)
-		VALUES ($1, $2, `+nowMsExpr+`, `+nowMsExpr+` + $3::bigint)
+		`INSERT INTO `+p.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, runtime_crypto_level)
+		VALUES ($1, $2, `+nowMsExpr+`, `+nowMsExpr+` + $3::bigint, $4)
 		ON CONFLICT (runtime_id) DO UPDATE SET
 			runtime_address = EXCLUDED.runtime_address,
 			runtime_last_heartbeat = EXCLUDED.runtime_last_heartbeat,
-			runtime_expires_at = EXCLUDED.runtime_expires_at
+			runtime_expires_at = EXCLUDED.runtime_expires_at,
+			runtime_crypto_level = EXCLUDED.runtime_crypto_level
 		WHERE
 			`+p.tablePrefix+`runtimes.runtime_address = EXCLUDED.runtime_address
 			OR `+p.tablePrefix+`runtimes.runtime_expires_at < `+nowMsExpr+`
 		RETURNING true`,
-		req.RuntimeID, req.Address, req.TTL.Milliseconds(),
+		req.RuntimeID, req.Address, req.TTL.Milliseconds(), int(req.CryptoLevel.Normalize()),
 	).Scan(&ok)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return components.ErrRuntimeIDInUse
 	} else if err != nil {
-		return fmt.Errorf("error registering runtime: %w", err)
+		return fmt.Errorf("error registering runtime: %w", mapCryptoLevelError(err))
 	}
 
 	return nil
@@ -834,6 +838,13 @@ func (p *PostgresProvider) UnregisterRuntime(ctx context.Context, runtimeID stri
 		return fmt.Errorf("error unregistering runtime: %w", err)
 	}
 
+	// Removing a runtime can raise the cluster crypto floor
+	// The removal already happened, so a failure here is only logged, and the next periodic recompute catches up
+	_, err = p.RaiseCryptoFloor(ctx)
+	if err != nil {
+		p.log.WarnContext(ctx, "Failed to recompute the cluster crypto floor after unregistering a runtime", slog.Any("error", err))
+	}
+
 	return nil
 }
 
@@ -844,7 +855,7 @@ func (p *PostgresProvider) ListRuntimes(ctx context.Context) ([]components.Runti
 
 	// #nosec G202 -- the only concatenated values are the static table prefix and a static expression, not user input
 	rows, err := p.db.Query(queryCtx,
-		`SELECT runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at
+		`SELECT runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, coalesce(runtime_crypto_level, 1)
 		FROM `+p.tablePrefix+`runtimes
 		WHERE runtime_expires_at >= `+nowMsExpr+`
 		ORDER BY runtime_id`,
@@ -860,7 +871,7 @@ func (p *PostgresProvider) ListRuntimes(ctx context.Context) ([]components.Runti
 			info                  components.RuntimeInfo
 			heartbeatMs, expiryMs int64
 		)
-		err = rows.Scan(&info.RuntimeID, &info.Address, &heartbeatMs, &expiryMs)
+		err = rows.Scan(&info.RuntimeID, &info.Address, &heartbeatMs, &expiryMs, &info.CryptoLevel)
 		if err != nil {
 			return nil, fmt.Errorf("error scanning runtime: %w", err)
 		}

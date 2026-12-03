@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"github.com/quic-go/webtransport-go"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tracing"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
@@ -32,6 +34,13 @@ type hostConn struct {
 	address   string
 
 	protocolVersion uint16
+
+	// peerAlgorithm is the algorithm of the certificate the host presented on this connection, empty for a bootstrap that presented none
+	peerAlgorithm ca.Algorithm
+	// tlsGroup is the key exchange group the connection negotiated
+	tlsGroup tls.CurveID
+	// pinnedAlgorithms lists the algorithms of the roots the host reported it pins
+	pinnedAlgorithms []string
 
 	// actorTypes holds the host's advertised actor type configuration
 	// It is stored as an atomic pointer to an immutable slice

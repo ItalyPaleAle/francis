@@ -73,6 +73,8 @@ func WithHostBootstrapJWTFile(path string) HostOption {
 
 // WithPinnedCA pins one or more PEM-encoded cluster CA certificates the host trusts before its first connection
 // Pinning closes the bootstrap trust gap, so the host verifies the runtime from the very first connection
+// Pin the ML-DSA-87 root printed by the print-ca subcommand, together with the Ed25519 root until the cluster has switched, and then only the ML-DSA-87 root
+// A host without an ML-DSA-87 pin holds the cluster on Ed25519 credentials
 // Exactly one of WithPinnedCA or WithUnsafeNoPinnedCA must be set
 func WithPinnedCA(caPEM ...[]byte) HostOption {
 	return func(o *newHostOptions) { o.PinnedCAPEM = caPEM }
@@ -83,6 +85,14 @@ func WithPinnedCA(caPEM ...[]byte) HostOption {
 // Exactly one of WithPinnedCA or WithUnsafeNoPinnedCA must be set
 func WithUnsafeNoPinnedCA() HostOption {
 	return func(o *newHostOptions) { o.UnsafeNoPinnedCA = true }
+}
+
+// WithForceLegacyCrypto keeps the host on Ed25519 credentials at crypto level 1, which holds the cluster crypto floor at 1 while the host is connected
+// It's meant for upgrades where an old worker is temporarily offline, or the whole cluster restarts at once
+// A host with it set is rejected once the floor is 2 or higher, since a switch that already happened can't be reversed
+// This option is transitional and will be deprecated in a future release
+func WithForceLegacyCrypto(force bool) HostOption {
+	return func(o *newHostOptions) { o.ForceLegacyCrypto = force }
 }
 
 // WithLogger sets the instance of the slog logger
@@ -121,6 +131,7 @@ type newHostOptions struct {
 	BootstrapTokenFn    func() (string, error)
 	PinnedCAPEM         [][]byte
 	UnsafeNoPinnedCA    bool
+	ForceLegacyCrypto   bool
 	Logger              *slog.Logger
 	ShutdownGracePeriod time.Duration
 	RequestTimeout      time.Duration

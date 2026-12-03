@@ -64,7 +64,8 @@ type ActorHostType struct {
 type RegisterAuth struct {
 	// Method is the bootstrap method, either "psk" or "jwt"
 	Method string `msgpack:"method"`
-	// Proof is the host's channel-bound proof: an HMAC proof for PSK, or an Ed25519 signature by WorkloadPubKey over the TLS channel binding and token for JWT
+	// Proof is the host's channel-bound proof: an HMAC proof for PSK, or for JWT a signature by WorkloadPubKey over the TLS channel binding and token (and, in v2, the submitted key)
+	// The JWT proof is an Ed25519 signature in v1 and an ML-DSA-87 signature in v2
 	Proof []byte `msgpack:"proof,omitempty"`
 	// Token is the bearer token for the JWT method
 	Token string `msgpack:"token,omitempty"`
@@ -97,13 +98,22 @@ type RegisterHostRequest struct {
 	ActorTypes []ActorHostType `msgpack:"actorTypes,omitempty"`
 	// Auth is the bootstrap credential, omitted on an mTLS reconnect where identity comes from the client certificate
 	Auth RegisterAuth `msgpack:"auth,omitempty"`
-	// WorkloadPubKey is the host's freshly-generated Ed25519 public key the runtime signs into a workload certificate
+	// WorkloadPubKey is the host's freshly-generated public key the runtime signs into a workload certificate
+	// In v1 it's a raw Ed25519 key, and in v2 an ML-DSA-87 key encoded as DER SubjectPublicKeyInfo
 	// It is omitted on an mTLS reconnect that does not need a new certificate
 	WorkloadPubKey []byte `msgpack:"wlpub,omitempty"`
+	// CryptoLevel is the host's crypto level, which counts toward the cluster crypto floor
+	// Releases before crypto levels omit it, and runtimes count them as level 1, while those releases ignore the field
+	CryptoLevel int `msgpack:"cl,omitempty"`
+	// PinnedAlgorithms lists the algorithms of the roots the host pins, so the cluster can flag hosts that still pin Ed25519 after the switch
+	PinnedAlgorithms []string `msgpack:"pins,omitempty"`
 }
 
 // RegisterHostResponse is the runtime's response to RegisterHostRequest
 type RegisterHostResponse struct {
+	// CryptoBundles carries the trust anchors of the other algorithm and the cluster crypto floor, which releases before the switch ignore
+	CryptoBundles
+
 	// HostID is the provider-backed stable host identity
 	HostID string `msgpack:"hostId"`
 	// SessionID identifies this runtime session and is echoed on subsequent messages so the runtime can detect a superseded session
@@ -116,7 +126,8 @@ type RegisterHostResponse struct {
 	Reattached bool `msgpack:"reattached,omitempty"`
 	// WorkloadCertDER is the host's newly issued workload certificate, omitted when no new certificate was issued
 	WorkloadCertDER []byte `msgpack:"wlcert,omitempty"`
-	// CABundlePEM is the set of trust anchors the host should trust, carrying more than one entry during a root rotation
+	// CABundlePEM is the set of trust anchors for the session's algorithm, carrying more than one entry during a root rotation
+	// In v1 it holds only Ed25519 roots, so releases before the switch can parse it, and in v2 only ML-DSA-87 roots
 	CABundlePEM [][]byte `msgpack:"cabundle,omitempty"`
 	// CertNotAfterMs is the workload certificate's expiry in Unix milliseconds, used to schedule renewal
 	CertNotAfterMs int64 `msgpack:"certExp,omitempty"`
@@ -124,7 +135,22 @@ type RegisterHostResponse struct {
 	ServerProof []byte `msgpack:"sproof,omitempty"`
 }
 
+// CryptoBundles carries the cluster crypto floor and the trust anchors a session's main bundle doesn't
+// A host applies each partition only under the rules of its trust store, so a session authenticated with Ed25519 can never change ML-DSA-87 trust
+type CryptoBundles struct {
+	// CryptoFloor is the cluster crypto floor as the runtime knows it
+	CryptoFloor int `msgpack:"floor,omitempty"`
+	// PQCABundlePEM holds the ML-DSA-87 roots on a v1 session, whose main bundle holds the Ed25519 roots
+	PQCABundlePEM [][]byte `msgpack:"pqcabundle,omitempty"`
+	// LegacyCABundlePEM holds the Ed25519 roots on a v2 session while the floor is below 3
+	// When RetireLegacy is set instead, the cluster has retired Ed25519 and the host drops those roots
+	LegacyCABundlePEM [][]byte `msgpack:"edcabundle,omitempty"`
+	// RetireLegacy tells the host to drop its Ed25519 roots, which it accepts only on a session authenticated with ML-DSA-87
+	RetireLegacy bool `msgpack:"retireEd,omitempty"`
+}
+
 // RenewCertRequest asks the runtime for a fresh workload certificate over an already authenticated session
+// The key's encoding follows the version of the request envelope, which matches the session's version, except for a conversion renewal: a v2 request on a v1 session, which exchanges an Ed25519 credential for an ML-DSA-87 one once the cluster floor reaches 2
 type RenewCertRequest struct {
 	// WorkloadPubKey is the host's public key for the renewed certificate, which may be a freshly rotated key
 	WorkloadPubKey []byte `msgpack:"wlpub"`
@@ -132,9 +158,12 @@ type RenewCertRequest struct {
 
 // RenewCertResponse carries a renewed workload certificate and the current trust bundle
 type RenewCertResponse struct {
+	// CryptoBundles carries the trust anchors of the other algorithm and the cluster crypto floor, which releases before the switch ignore
+	CryptoBundles
+
 	// WorkloadCertDER is the renewed workload certificate
 	WorkloadCertDER []byte `msgpack:"wlcert"`
-	// CABundlePEM is the current set of trust anchors
+	// CABundlePEM is the current set of trust anchors for the algorithm of the renewed certificate
 	CABundlePEM [][]byte `msgpack:"cabundle"`
 	// CertNotAfterMs is the renewed certificate's expiry in Unix milliseconds
 	CertNotAfterMs int64 `msgpack:"certExp"`
@@ -171,6 +200,15 @@ type HealthCheckRequest struct {
 	ActorTypes []ActorHostType `msgpack:"actorTypes,omitempty"`
 	// Retry indicates this request repeats an earlier attempt that failed without a definitive answer
 	Retry bool `msgpack:"retry,omitempty"`
+	// CryptoLevel is the host's current crypto level, which releases before crypto levels omit
+	CryptoLevel int `msgpack:"cl,omitempty"`
+}
+
+// HealthCheckResponse acknowledges a health report
+// Releases before crypto levels sent no payload and ignore one
+type HealthCheckResponse struct {
+	// CryptoFloor is the cluster crypto floor as the runtime knows it, which hosts follow
+	CryptoFloor int `msgpack:"floor,omitempty"`
 }
 
 // LookupActorRequest asks the runtime for the placement of an actor

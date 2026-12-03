@@ -142,19 +142,24 @@ func buildHealthcheckTLSConfig(cfg *config, insecureSkipVerify bool) (*tls.Confi
 	if err != nil {
 		return nil, fmt.Errorf("error parsing runtime PSKs: %w", err)
 	}
+	// The probe trusts the roots of both algorithms, so it works on either side of the cluster's switch to ML-DSA-87
 	bundle, err := runtime.CABundlePEM(psks...)
 	if err != nil {
 		return nil, fmt.Errorf("error deriving CA: %w", err)
 	}
-	pool, err := ca.PoolFromPEM(bundle)
+	pems := make([][]byte, len(bundle))
+	for i, root := range bundle {
+		pems[i] = root.PEM
+	}
+	pool, err := ca.PoolFromPEM(pems)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing CA bundle: %w", err)
 	}
 
 	roots := func() *x509.CertPool { return pool }
 
-	// #nosec G402 G123 -- VerifyPeerCertificate verifies the runtime cert against the CA derived from the runtime PSKs. The probe makes a single fresh dial with no session resumption, and the QUIC transport is the session boundary.
-	tlsConfig.VerifyPeerCertificate = ca.VerifyPeerSPIFFE(roots, ca.RuntimePrefix, nil)
+	// VerifyConnection verifies the runtime cert against the CA derived from the runtime PSKs, and runs on resumed connections too, though the probe makes a single fresh dial
+	tlsConfig.VerifyConnection = ca.VerifyConnectionSPIFFE(roots, ca.RuntimePrefix, nil)
 
 	return tlsConfig, nil
 }

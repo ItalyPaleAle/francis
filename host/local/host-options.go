@@ -38,6 +38,14 @@ func WithRuntimePSKs(psks ...[]byte) HostOption {
 	return func(o *newHostOptions) { o.RuntimePSKs = psks }
 }
 
+// WithForceLegacyCrypto keeps the host at crypto level 1, which holds the cluster crypto floor at 1 while the host is live
+// It's meant for upgrades where an old worker is temporarily offline, or the whole cluster restarts at once
+// A host with it set is rejected at registration once the floor is 2 or higher, and stops if the floor rises while it runs
+// This option is transitional and will be deprecated in a future release
+func WithForceLegacyCrypto(force bool) HostOption {
+	return func(o *newHostOptions) { o.ForceLegacyCrypto = force }
+}
+
 // WithLogger sets the instance of the slog logger
 func WithLogger(logger *slog.Logger) HostOption {
 	return func(o *newHostOptions) { o.Logger = logger }
@@ -128,6 +136,7 @@ type newHostOptions struct {
 	BindPort                  int
 	BindAddress               string
 	RuntimePSKs               [][]byte
+	ForceLegacyCrypto         bool
 	Logger                    *slog.Logger
 	ProviderOptions           components.ProviderOptions
 	HostHealthCheckDeadline   time.Duration

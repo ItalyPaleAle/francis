@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,10 +20,10 @@ import (
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
-	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tls/certholder"
 	"github.com/italypaleale/francis/protocol"
 )
@@ -159,23 +160,29 @@ func newHost(options *newHostOptions) (*Host, error) {
 		return nil, errors.New("the cluster CA trust must be set explicitly: use WithPinnedCA to pin the CA, or WithUnsafeNoPinnedCA to trust the runtime on first connection")
 	}
 
-	// Seed the trust bundle with the pinned CA so the host can verify the runtime from its very first connection
+	// Seed the trust partitions with the pinned roots so the host can verify the runtime from its very first connection
 	holder := certholder.New(nil, nil)
-	if hasPinned {
-		pool, poolErr := ca.PoolFromPEM(options.PinnedCAPEM)
-		if poolErr != nil {
-			return nil, fmt.Errorf("failed to parse pinned CA: %w", poolErr)
-		}
-		holder.SetRoots(pool)
-	} else {
+	trust, err := newTrustStore(holder, options.PinnedCAPEM)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case !hasPinned:
 		// Without a pinned CA the host trusts the runtime certificate on its first connection, so warn loudly up front
 		options.Logger.Warn("Connecting to a runtime without a pinned CA: trusting the runtime certificate on first use. Pin the cluster CA to close this gap, especially for JWT bootstrap")
+	case !trust.trustsMLDSA87():
+		// Without the ML-DSA-87 pin the host stays at crypto level 1, which keeps the whole cluster on Ed25519
+		options.Logger.Warn("The pinned CA has no ML-DSA-87 root, so this host keeps the cluster on Ed25519 credentials: add the ML-DSA-87 root printed by the print-ca subcommand to the pinned CA")
+	}
+	if options.ForceLegacyCrypto {
+		options.Logger.Warn("forceLegacyCrypto is set: this host keeps the cluster on Ed25519 credentials while it's connected; the option is transitional and will be deprecated in a future release")
 	}
 
-	// Build the TLS configurations, which all read the live certificate and trust bundle from the holder
-	runtimeTLSConfig := hosttls.RuntimeClientTLSConfig(holder)
-	peerClientTLSConfig := hosttls.PeerClientTLSConfig(holder)
-	peerServerTLSConfig := hosttls.PeerServerTLSConfig(holder)
+	// Build the TLS configurations, which all read the live certificate and trust bundle from the holder, and the crypto policy from the floor
+	floor := cryptopolicy.NewFloor()
+	runtimeTLSConfig := hosttls.RuntimeClientTLSConfig(holder, floor)
+	peerClientTLSConfig := hosttls.PeerClientTLSConfig(holder, floor)
+	peerServerTLSConfig := hosttls.PeerServerTLSConfig(holder, floor)
 
 	// Create the host
 	// A client-only host advertises the placeholder address and binds nothing, since it registers no actor types and so can never be the target of a peer invocation
@@ -211,24 +218,37 @@ func newHost(options *newHostOptions) (*Host, error) {
 
 	// The peer client invokes actors owned by other hosts, presenting this host's workload certificate for mutual authentication
 	h.peerClient = peer.NewClient(peer.ClientConfig{
-		TLSConfig:   peerClientTLSConfig,
+		TLSConfig: peerClientTLSConfig,
+		TLSPolicy: func(cfg *tls.Config) *tls.Config {
+			return hosttls.ApplyClientPolicy(cfg, floor)
+		},
 		DialTimeout: options.RequestTimeout,
 		Log:         options.Logger,
+	})
+
+	// Once the cluster retires Ed25519, drop the pooled peer connections that may still be authenticated with it
+	floor.Subscribe(func(level components.CryptoLevel) {
+		if level >= components.CryptoLevelPQ {
+			h.peerClient.DropSessions()
+		}
 	})
 
 	// The runtime client maintains the session to the runtime, bootstraps the host, installs the issued workload certificate, and serves runtime-initiated requests
 	// Its actor types are filled in at Run, once all actor types have been registered
 	h.runtimeClient = newRuntimeClient(runtimeClientConfig{
-		addresses:        options.RuntimeAddresses,
-		peerAddress:      h.address,
-		tlsConfig:        runtimeTLSConfig,
-		holder:           holder,
-		bootstrapPSK:     bootstrapPSK,
-		bootstrapTokenFn: options.BootstrapTokenFn,
-		requestTimeout:   options.RequestTimeout,
-		log:              options.Logger,
-		clock:            options.clock,
-		onDrainStart:     func() { h.draining.Store(true) },
+		addresses:         options.RuntimeAddresses,
+		peerAddress:       h.address,
+		tlsConfig:         runtimeTLSConfig,
+		holder:            holder,
+		trust:             trust,
+		floor:             floor,
+		forceLegacyCrypto: options.ForceLegacyCrypto,
+		bootstrapPSK:      bootstrapPSK,
+		bootstrapTokenFn:  options.BootstrapTokenFn,
+		requestTimeout:    options.RequestTimeout,
+		log:               options.Logger,
+		clock:             options.clock,
+		onDrainStart:      func() { h.draining.Store(true) },
 		// On graceful shutdown the runtime client drains local actors while the session is still alive, so their deactivation can still persist state and clear placement through the runtime
 		onDrain: h.drainActors,
 		// When a session ends, drop cached placements so they are re-resolved against the next session

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
     formatBounded,
     formatCapacity,
+    formatCryptoLevel,
     formatDuration,
     formatJobRetention,
     formatRelative,
@@ -60,6 +61,15 @@ describe('formatDuration', () => {
         expect(formatDuration(30_000)).toBe('30s')
         expect(formatDuration(5_400_000)).toBe('1h 30m')
         expect(formatDuration(90_061_000)).toBe('1d 1h')
+    })
+})
+
+describe('formatCryptoLevel', () => {
+    it('names the credentials of each level', () => {
+        expect(formatCryptoLevel(1)).toBe('Ed25519')
+        expect(formatCryptoLevel(2)).toBe('Trusts ML-DSA-87')
+        expect(formatCryptoLevel(3)).toBe('ML-DSA-87')
+        expect(formatCryptoLevel(4)).toBe('Level 4')
     })
 })
 

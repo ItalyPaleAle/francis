@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/italypaleale/francis/builtin/workflow"
@@ -35,6 +36,16 @@ type clusterHostsJSON struct {
 	Unreachable int `json:"unreachable"`
 } //	@name	ClusterHosts
 
+// clusterCryptoJSON reports how far the cluster has switched from Ed25519 to ML-DSA-87 credentials
+//
+//	@Description	How far the cluster has switched from Ed25519 to ML-DSA-87 credentials.
+type clusterCryptoJSON struct {
+	// The cluster crypto floor, the lowest crypto level among live members, which only rises: 1 uses Ed25519, 2 is switching, and 3 uses ML-DSA-87 only
+	Floor int `json:"floor" enums:"1,2,3"`
+	// The number of hosts at each crypto level, keyed by level, with every level always present
+	HostLevels map[string]int `json:"hostLevels"`
+} //	@name	ClusterCrypto
+
 type clusterActivationsJSON struct {
 	// The number of in-memory activations reported by the hosts that answered
 	Live int `json:"live"`
@@ -49,8 +60,9 @@ type clusterSummaryJSON struct {
 	// The holder of the cluster exclusive-access lease, `null` when none is held; while held, actions are refused
 	ExclusiveLease *exclusiveLeaseJSON `json:"exclusiveLease" extensions:"x-nullable"`
 	// The number of runtime replicas with a live membership, `null` in the local topology
-	Runtimes *int             `json:"runtimes" extensions:"x-nullable"`
-	Hosts    clusterHostsJSON `json:"hosts"`
+	Runtimes *int              `json:"runtimes" extensions:"x-nullable"`
+	Hosts    clusterHostsJSON  `json:"hosts"`
+	Crypto   clusterCryptoJSON `json:"crypto"`
 	// Total placements across all hosts, from the provider
 	Placements  int                    `json:"placements"`
 	Activations clusterActivationsJSON `json:"activations"`
@@ -67,7 +79,7 @@ type clusterSummaryJSON struct {
 //	@ID				getClusterSummary
 //	@Description	Requires scope `cluster:read`.
 //	@Description
-//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, placements, live activations, jobs by status, and workflow instances by status.
+//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the crypto floor and hosts by crypto level, placements, live activations, jobs by status, and workflow instances by status.
 //	@Description		Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
 //	@Description		The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
 //	@Description		The counts are gathered from separate reads and are not transactionally consistent with each other.
@@ -90,6 +102,9 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 
 	res := clusterSummaryJSON{
 		Topology: string(s.backend.Topology()),
+		Crypto: clusterCryptoJSON{
+			HostLevels: map[string]int{"1": 0, "2": 0, "3": 0},
+		},
 		Activations: clusterActivationsJSON{
 			Errors: []hostErrorJSON{},
 		},
@@ -104,6 +119,13 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 	if lease.IsHeld() {
 		res.ExclusiveLease = &exclusiveLeaseJSON{Owner: lease.Owner, ExpiresAt: lease.ExpiresAt.UTC()}
 	}
+
+	// Read the crypto floor, which recomputing never lowers
+	floor, err := provider.RaiseCryptoFloor(ctx)
+	if err != nil {
+		return s.fail(r, "failed to read the cluster crypto floor", err)
+	}
+	res.Crypto.Floor = int(floor.Normalize())
 
 	runtimes, err := s.backend.Runtimes(ctx)
 	switch {
@@ -136,6 +158,7 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 			res.Hosts.Unreachable++
 		}
 		res.Placements += item.PlacementCount
+		res.Crypto.HostLevels[strconv.Itoa(item.CryptoLevel)]++
 		if item.State != HostStateUnreachable {
 			reachable = append(reachable, h)
 		}

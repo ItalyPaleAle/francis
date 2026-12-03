@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 	"uuid"
@@ -58,7 +59,7 @@ func (s *SQLiteProvider) queryHostDetails(ctx context.Context, filterClause stri
 		defer cancel()
 		// #nosec G202 -- the only concatenated values are the static table prefix and a static filter, not user input
 		rows, err := tx.QueryContext(queryCtx,
-			`SELECT host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_draining
+			`SELECT host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_draining, coalesce(host_crypto_level, 1)
 			FROM `+s.tablePrefix+`hosts
 			WHERE host_last_health_check >= ?`+filterClause+`
 			ORDER BY host_id
@@ -79,7 +80,7 @@ func (s *SQLiteProvider) queryHostDetails(ctx context.Context, filterClause stri
 				runtimeID     sql.NullString
 				draining      int
 			)
-			err = rows.Scan(&h.HostID, &h.Address, &healthCheckMs, &sessionID, &runtimeID, &draining)
+			err = rows.Scan(&h.HostID, &h.Address, &healthCheckMs, &sessionID, &runtimeID, &draining, &h.CryptoLevel)
 			if err != nil {
 				return nil, fmt.Errorf("error scanning host row: %w", err)
 			}
@@ -812,19 +813,20 @@ func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.Reg
 	// A row held by another address with a live lease leaves the statement with no affected rows
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	res, err := s.db.ExecContext(queryCtx,
-		`INSERT INTO `+s.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at)
-		VALUES (?, ?, ?, ?)
+		`INSERT INTO `+s.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, runtime_crypto_level)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (runtime_id) DO UPDATE SET
 			runtime_address = excluded.runtime_address,
 			runtime_last_heartbeat = excluded.runtime_last_heartbeat,
-			runtime_expires_at = excluded.runtime_expires_at
+			runtime_expires_at = excluded.runtime_expires_at,
+			runtime_crypto_level = excluded.runtime_crypto_level
 		WHERE
 			runtime_address = excluded.runtime_address
 			OR runtime_expires_at < ?`,
-		req.RuntimeID, req.Address, now.UnixMilli(), now.Add(req.TTL).UnixMilli(), now.UnixMilli(),
+		req.RuntimeID, req.Address, now.UnixMilli(), now.Add(req.TTL).UnixMilli(), int(req.CryptoLevel.Normalize()), now.UnixMilli(),
 	)
 	if err != nil {
-		return fmt.Errorf("error registering runtime: %w", err)
+		return fmt.Errorf("error registering runtime: %w", mapCryptoLevelError(err))
 	}
 
 	affected, err := res.RowsAffected()
@@ -852,6 +854,13 @@ func (s *SQLiteProvider) UnregisterRuntime(ctx context.Context, runtimeID string
 		return fmt.Errorf("error unregistering runtime: %w", err)
 	}
 
+	// Removing a runtime can raise the cluster crypto floor
+	// The removal already happened, so a failure here is only logged, and the next periodic recompute catches up
+	_, err = s.RaiseCryptoFloor(ctx)
+	if err != nil {
+		s.log.WarnContext(ctx, "Failed to recompute the cluster crypto floor after unregistering a runtime", slog.Any("error", err))
+	}
+
 	return nil
 }
 
@@ -863,7 +872,7 @@ func (s *SQLiteProvider) ListRuntimes(ctx context.Context) ([]components.Runtime
 	// The lease has the same boundary as the exclusive-access lease: it is live until strictly after its expiry
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	rows, err := s.db.QueryContext(queryCtx,
-		`SELECT runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at
+		`SELECT runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, coalesce(runtime_crypto_level, 1)
 		FROM `+s.tablePrefix+`runtimes
 		WHERE runtime_expires_at >= ?
 		ORDER BY runtime_id`,
@@ -880,7 +889,7 @@ func (s *SQLiteProvider) ListRuntimes(ctx context.Context) ([]components.Runtime
 			info                  components.RuntimeInfo
 			heartbeatMs, expiryMs int64
 		)
-		err = rows.Scan(&info.RuntimeID, &info.Address, &heartbeatMs, &expiryMs)
+		err = rows.Scan(&info.RuntimeID, &info.Address, &heartbeatMs, &expiryMs, &info.CryptoLevel)
 		if err != nil {
 			return nil, fmt.Errorf("error scanning runtime: %w", err)
 		}

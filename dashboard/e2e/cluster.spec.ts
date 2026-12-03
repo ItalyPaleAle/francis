@@ -10,6 +10,11 @@ test('the overview summarizes the cluster', async ({ page }) => {
     await expect(page.getByText(/^Remote topology · observed/)).toBeVisible()
     await expect(page.getByText('Runtime replicas', { exact: true })).toBeVisible()
 
+    // A new cluster switches to ML-DSA-87 credentials on its own
+    const floor = page.getByText('Crypto floor', { exact: true }).locator('..')
+    await expect(floor.getByText('Level 3', { exact: true })).toBeVisible()
+    await expect(floor.getByText('ML-DSA-87')).toBeVisible()
+
     // The seeded instances show in the workflow table, linked to the filtered instance list
     const row = page.getByRole('row', { name: /checkout/ })
     await expect(row).toBeVisible()
@@ -31,6 +36,7 @@ test('hosts list their state and link to their page', async ({ page }) => {
     const row = page.getByRole('row', { name: new RegExp(id) })
     await expect(row.getByText('connected', { exact: true })).toBeVisible()
     await expect(row.getByText(SEED_HOST_ADDRESS)).toBeVisible()
+    await expect(row.getByText('ML-DSA-87', { exact: true })).toBeVisible()
 
     // Filtering by a state no host is in shows an empty list
     await page.getByRole('link', { name: 'Unreachable', exact: true }).click()
@@ -47,6 +53,7 @@ test('a host page shows its registration, actor types, and activations', async (
     await page.goto(`/hosts/${id}`)
 
     await expect(page.getByText(SEED_HOST_ADDRESS)).toBeVisible()
+    await expect(page.getByText('3 · ML-DSA-87', { exact: true })).toBeVisible()
     await expect(page.getByRole('link', { name: 'counter', exact: true })).toBeVisible()
     await expect(page.getByRole('cell', { name: 'checkout', exact: true })).toBeVisible()
 
@@ -60,4 +67,8 @@ test('a host page shows its registration, actor types, and activations', async (
 test('the runtime list marks the replica serving the page', async ({ page }) => {
     await page.goto('/runtimes')
     await expect(page.getByText('serving this page')).toBeVisible()
+
+    // The replica presents ML-DSA-87 credentials
+    const row = page.getByRole('row', { name: /serving this page/ })
+    await expect(row.getByText('ML-DSA-87', { exact: true })).toBeVisible()
 })

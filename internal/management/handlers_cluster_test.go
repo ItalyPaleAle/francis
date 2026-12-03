@@ -26,6 +26,7 @@ func TestClusterSummaryCounts(t *testing.T) {
 	// expectEmptyCluster sets up a cluster with no lease, runtimes, or hosts, so only the counts are read
 	expectEmptyCluster := func(ts *testServer) {
 		ts.provider.EXPECT().GetExclusiveLease(mock.Anything).Return(components.ExclusiveLeaseInfo{}, nil)
+		ts.provider.EXPECT().RaiseCryptoFloor(mock.Anything).Return(components.CryptoLevelTrustPQ, nil)
 		ts.provider.EXPECT().ListHostDetails(mock.Anything, mock.Anything).Return(components.ListHostDetailsRes{}, nil)
 	}
 
@@ -61,6 +62,10 @@ func TestClusterSummaryCounts(t *testing.T) {
 		}).Times(7)
 
 		res := decodeJSON(t, ts.do(t, http.MethodGet, "/api/v1/cluster/summary", testReadOnlyToken, ""), http.StatusOK)
+		assert.Equal(t, map[string]any{
+			"floor":      float64(2),
+			"hostLevels": map[string]any{"1": float64(0), "2": float64(0), "3": float64(0)},
+		}, res["crypto"])
 		assert.Equal(t, map[string]any{
 			"pending":   map[string]any{"count": float64(summaryCountCap), "truncated": true},
 			"active":    map[string]any{"count": float64(3), "truncated": false},

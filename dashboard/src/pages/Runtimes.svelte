@@ -6,7 +6,7 @@ import Loader from '$components/Loader.svelte'
 import PageHeader from '$components/PageHeader.svelte'
 import Time from '$components/Time.svelte'
 import { isApiError, listRuntimes } from '$lib/api'
-import { formatCount } from '$lib/format'
+import { formatCount, formatCryptoLevel } from '$lib/format'
 import { Query } from '$lib/query.svelte'
 
 const runtimes = new Query(() => ({ key: 'runtimes', load: (signal) => listRuntimes(signal) }))
@@ -29,6 +29,7 @@ const runtimes = new Query(() => ({ key: 'runtimes', load: (signal) => listRunti
                                 <th>Runtime</th>
                                 <th>Address</th>
                                 <th class="num">Connected hosts</th>
+                                <th>Crypto</th>
                                 <th>Last heartbeat</th>
                                 <th>Membership expires</th>
                             </tr>
@@ -45,8 +46,9 @@ const runtimes = new Query(() => ({ key: 'runtimes', load: (signal) => listRunti
                                             <p class="mt-1 max-w-md text-xs whitespace-normal text-red-700 dark:text-red-400">{rt.error}</p>
                                         {/if}
                                     </td>
-                                    <td class="font-mono">{rt.address}</td>
+                                    <td class="font-mono">{rt.address || '—'}</td>
                                     <td class="num">{rt.connectedHosts === null ? '—' : formatCount(rt.connectedHosts)}</td>
+                                    <td title={`Crypto level ${rt.cryptoLevel}`}>{formatCryptoLevel(rt.cryptoLevel)}</td>
                                     <td><Time value={rt.lastHeartbeat} /></td>
                                     <td><Time value={rt.expiresAt} /></td>
                                 </tr>
