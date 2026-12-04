@@ -324,11 +324,11 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 			}
 		}
 
-		// Reset the cluster crypto floor before inserting hosts, since the fence triggers reject hosts without a level once it's raised
+		// Reset the cluster feature floor before inserting hosts, since the fence triggers reject hosts without a level once it's raised
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-		_, err = tx.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET crypto_floor = 1 WHERE cluster_config_id = 1")
+		_, err = tx.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET feature_floor = 1 WHERE cluster_config_id = 1")
 		if err != nil {
-			return z, fmt.Errorf("reset crypto floor: %w", err)
+			return z, fmt.Errorf("reset feature floor: %w", err)
 		}
 
 		// Hosts
@@ -336,8 +336,8 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 			rows := make([][]any, len(spec.Hosts))
 			for i, h := range spec.Hosts {
 				var level *int
-				if h.CryptoLevel != components.CryptoLevelUnknown {
-					v := int(h.CryptoLevel)
+				if h.FeatureLevel != components.FeatureLevelUnknown {
+					v := int(h.FeatureLevel)
 					level = &v
 				}
 				rows[i] = []any{
@@ -350,7 +350,7 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 			_, err = tx.CopyFrom(
 				ctx,
 				p.tableIdentifier("hosts"),
-				[]string{"host_id", "host_address", "host_last_health_check", "host_crypto_level"},
+				[]string{"host_id", "host_address", "host_last_health_check", "host_feature_level"},
 				pgx.CopyFromRows(rows),
 			)
 			if err != nil {
@@ -1074,35 +1074,35 @@ func TestPostgresManagement(t *testing.T) {
 	})
 }
 
-// SetCryptoFloor implements comptesting.LegacyCryptoWriter
-func (p *PostgresProvider) SetCryptoFloor(ctx context.Context, floor components.CryptoLevel) error {
+// SetFeatureFloor implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) SetFeatureFloor(ctx context.Context, floor components.FeatureLevel) error {
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-	_, err := p.db.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET crypto_floor = $1 WHERE cluster_config_id = 1", int(floor))
+	_, err := p.db.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET feature_floor = $1 WHERE cluster_config_id = 1", int(floor))
 	return err
 }
 
-// InsertLegacyHost implements comptesting.LegacyCryptoWriter
+// InsertLegacyHost implements comptesting.LegacyReleaseWriter
 func (p *PostgresProvider) InsertLegacyHost(ctx context.Context, hostID string, address string) error {
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	_, err := p.db.Exec(ctx,
 		`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check) VALUES ($1, $2, now() AT TIME ZONE 'utc')`,
 		hostID, address,
 	)
-	return mapCryptoLevelError(err)
+	return mapFeatureLevelError(err)
 }
 
-// TouchLegacyHost implements comptesting.LegacyCryptoWriter
+// TouchLegacyHost implements comptesting.LegacyReleaseWriter
 func (p *PostgresProvider) TouchLegacyHost(ctx context.Context, hostID string) error {
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	_, err := p.db.Exec(ctx,
 		`UPDATE `+p.tablePrefix+`hosts SET host_last_health_check = now() AT TIME ZONE 'utc' WHERE host_id = $1`,
 		hostID,
 	)
-	return mapCryptoLevelError(err)
+	return mapFeatureLevelError(err)
 }
 
-// UpsertLegacyRuntime implements comptesting.LegacyCryptoWriter
-// It is the membership upsert of releases without crypto levels
+// UpsertLegacyRuntime implements comptesting.LegacyReleaseWriter
+// It is the membership upsert of releases without feature levels
 func (p *PostgresProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID string, address string, ttl time.Duration) error {
 	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
 	_, err := p.db.Exec(ctx,
@@ -1114,17 +1114,17 @@ func (p *PostgresProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID st
 			runtime_expires_at = EXCLUDED.runtime_expires_at`,
 		runtimeID, address, ttl.Milliseconds(),
 	)
-	return mapCryptoLevelError(err)
+	return mapFeatureLevelError(err)
 }
 
-func TestPostgresCryptoFloorRace(t *testing.T) {
+func TestPostgresFeatureFloorRace(t *testing.T) {
 	p, _ := initTestProvider(t, true)
 
 	t.Run("a recompute that waits for a registration counts the registered host", func(t *testing.T) {
 		// Every live host is at level 3 and the floor hasn't been recomputed yet, so it could rise to 3
 		err := p.Seed(t.Context(), comptesting.Spec{
 			Hosts: comptesting.HostSpecCollection{
-				{HostID: comptesting.SpecHostH1, Address: "10.3.0.1:8080", CryptoLevel: components.CryptoLevelPQ},
+				{HostID: comptesting.SpecHostH1, Address: "10.3.0.1:8080", FeatureLevel: components.FeatureLevelPQ},
 			},
 		})
 		require.NoError(t, err)
@@ -1141,16 +1141,16 @@ func TestPostgresCryptoFloorRace(t *testing.T) {
 		require.NoError(t, err)
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		_, err = side.Exec(t.Context(),
-			`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_crypto_level) VALUES ($1, $2, now() AT TIME ZONE 'utc', 1)`,
+			`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_feature_level) VALUES ($1, $2, now() AT TIME ZONE 'utc', 1)`,
 			uuid.NewV7().String(), "10.3.0.2:8080",
 		)
 		require.NoError(t, err)
 
 		// The recompute doesn't see the uncommitted host yet, so it takes the lock to raise the floor and has to wait
-		raised := make(chan components.CryptoLevel, 1)
+		raised := make(chan components.FeatureLevel, 1)
 		raiseErr := make(chan error, 1)
 		go func() {
-			floor, rErr := p.RaiseCryptoFloor(t.Context())
+			floor, rErr := p.RaiseFeatureFloor(t.Context())
 			raiseErr <- rErr
 			raised <- floor
 		}()
@@ -1166,7 +1166,7 @@ func TestPostgresCryptoFloorRace(t *testing.T) {
 		require.NoError(t, err)
 		err = <-raiseErr
 		require.NoError(t, err)
-		assert.Equal(t, components.CryptoLevelLegacy, <-raised)
+		assert.Equal(t, components.FeatureLevelBaseline, <-raised)
 	})
 
 	t.Run("a registration that waits for a raise is checked against the raised floor", func(t *testing.T) {
@@ -1181,13 +1181,13 @@ func TestPostgresCryptoFloorRace(t *testing.T) {
 		err = side.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&sidePID)
 		require.NoError(t, err)
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-		_, err = side.Exec(t.Context(), `UPDATE `+p.tablePrefix+`cluster_config SET crypto_floor = 2 WHERE cluster_config_id = 1`)
+		_, err = side.Exec(t.Context(), `UPDATE `+p.tablePrefix+`cluster_config SET feature_floor = 2 WHERE cluster_config_id = 1`)
 		require.NoError(t, err)
 
 		// A level-1 registration queues behind it on the cluster row
 		regErr := make(chan error, 1)
 		go func() {
-			_, rErr := p.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.3.1.1:8080", CryptoLevel: components.CryptoLevelLegacy})
+			_, rErr := p.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.3.1.1:8080", FeatureLevel: components.FeatureLevelBaseline})
 			regErr <- rErr
 		}()
 		assert.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -1200,14 +1200,14 @@ func TestPostgresCryptoFloorRace(t *testing.T) {
 		err = side.Commit(t.Context())
 		require.NoError(t, err)
 		err = <-regErr
-		require.ErrorIs(t, err, components.ErrCryptoLevelBelowFloor)
+		require.ErrorIs(t, err, components.ErrFeatureLevelBelowFloor)
 	})
 
-	t.Run("the crypto functions are volatile", func(t *testing.T) {
+	t.Run("the feature level functions are volatile", func(t *testing.T) {
 		// A stable or immutable function would reuse the caller's snapshot, which predates the wait for the cluster lock
 		rows, err := p.db.Query(t.Context(),
 			`SELECT proname, provolatile FROM pg_proc WHERE proname IN ($1, $2, $3)`,
-			p.namePrefix+"raise_crypto_floor_v1", p.namePrefix+"admit_crypto_level_v1", p.namePrefix+"crypto_level_min_v1",
+			p.namePrefix+"raise_feature_floor_v1", p.namePrefix+"admit_feature_level_v1", p.namePrefix+"feature_level_min_v1",
 		)
 		require.NoError(t, err)
 		defer rows.Close()

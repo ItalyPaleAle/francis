@@ -20,7 +20,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
-	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/legacycrypto"
 	"github.com/italypaleale/francis/internal/runtime"
@@ -46,7 +46,7 @@ func testBootstrap(t *testing.T) (*certholder.Holder, *bootstrapauth.PSK, *tls.C
 	holder := certholder.New(nil, nil)
 	psk, err := bootstrapauth.NewPSK(testHostPSK)
 	require.NoError(t, err)
-	return holder, psk, hosttls.RuntimeClientTLSConfig(holder, cryptopolicy.NewFloor())
+	return holder, psk, hosttls.RuntimeClientTLSConfig(holder, featurelevel.NewFloor())
 }
 
 // testRuntimeServerTLS builds a server TLS config presenting an Ed25519 runtime certificate signed by the test CA, like a cluster that hasn't switched yet

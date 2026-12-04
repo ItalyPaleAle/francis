@@ -53,8 +53,8 @@ type HostSpec struct {
 	HostID        string
 	Address       string
 	LastHealthAgo time.Duration // now - LastHealthAgo
-	// CryptoLevel is the host's crypto level, where 0 writes no level, as releases without crypto levels do
-	CryptoLevel components.CryptoLevel
+	// FeatureLevel is the host's feature level, where 0 writes no level, as releases without feature levels do
+	FeatureLevel components.FeatureLevel
 }
 
 // String implements fmt.Stringer and is used for debugging

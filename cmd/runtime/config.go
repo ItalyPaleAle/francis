@@ -43,7 +43,7 @@ type config struct {
 	ShutdownGracePeriod string `yaml:"shutdownGracePeriod"`
 	MaxHosts            int    `yaml:"maxHosts"`
 
-	// ForceLegacyCrypto keeps this runtime at crypto level 1, so the cluster can't switch from Ed25519 to ML-DSA-87 credentials while it's running
+	// ForceLegacyCrypto keeps this runtime at feature level 1, so the cluster can't switch from Ed25519 to ML-DSA-87 credentials while it's running
 	// It's meant for upgrades where an old worker is temporarily offline or the whole cluster restarts at once, and the runtime refuses to start once the cluster has switched
 	// It is transitional and will be deprecated in a future release
 	ForceLegacyCrypto bool `yaml:"forceLegacyCrypto"`

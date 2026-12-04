@@ -13,7 +13,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
-	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/runtime"
 	"github.com/italypaleale/francis/internal/tls/ca"
@@ -47,7 +47,7 @@ func startCryptoRuntime(t *testing.T, prov components.ActorProvider, addr string
 		runtime.WithAlarmsPollInterval(time.Hour),
 		runtime.WithRuntimePSKs(testRuntimePSK),
 		runtime.WithHostBootstrapPSK(testHostPSK),
-		runtime.WithCryptoFloorPollInterval(100 * time.Millisecond),
+		runtime.WithFeatureFloorPollInterval(100 * time.Millisecond),
 		runtime.WithLogger(testLogger()),
 	}, opts...)
 	rt, err := runtime.NewRuntime(prov, all...)
@@ -84,7 +84,7 @@ func newPinnedClient(t *testing.T, addresses []string, pins [][]byte, forceLegac
 	holder := certholder.New(nil, nil)
 	trust, err := newTrustStore(holder, pins)
 	require.NoError(t, err)
-	floor := cryptopolicy.NewFloor()
+	floor := featurelevel.NewFloor()
 	psk, err := bootstrapauth.NewPSK(testHostPSK)
 	require.NoError(t, err)
 
@@ -127,17 +127,17 @@ func newTestProvider(t *testing.T) *standalone.StandaloneMemory {
 	return prov
 }
 
-// hostLevel returns the crypto level the provider records for a host
-func hostLevel(t *testing.T, prov components.ActorProvider, hostID string) components.CryptoLevel {
+// hostLevel returns the feature level the provider records for a host
+func hostLevel(t *testing.T, prov components.ActorProvider, hostID string) components.FeatureLevel {
 	t.Helper()
 	hosts, err := prov.ListHosts(t.Context())
 	require.NoError(t, err)
 	for _, h := range hosts {
 		if h.HostID == hostID {
-			return h.CryptoLevel
+			return h.FeatureLevel
 		}
 	}
-	return components.CryptoLevelUnknown
+	return components.FeatureLevelUnknown
 }
 
 func TestRemoteHostConvertsByRenewal(t *testing.T) {
@@ -160,28 +160,28 @@ func TestRemoteHostConvertsByRenewal(t *testing.T) {
 	}
 	hostID := rc.HostID()
 	assert.Equal(t, ca.AlgorithmEd25519, rc.certAlgorithm())
-	assert.Equal(t, components.CryptoLevelTrustPQ, rc.cryptoLevel())
-	assert.Equal(t, components.CryptoLevelTrustPQ, hostLevel(t, prov, hostID))
+	assert.Equal(t, components.FeatureLevelTrustPQ, rc.featureLevel())
+	assert.Equal(t, components.FeatureLevelTrustPQ, hostLevel(t, prov, hostID))
 
 	// Runtime B is upgraded and doesn't hold the floor, but A still does
 	startCryptoRuntime(t, prov, addrB)
-	floor, err := prov.RaiseCryptoFloor(t.Context())
+	floor, err := prov.RaiseFeatureFloor(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, components.CryptoLevelLegacy, floor)
+	assert.Equal(t, components.FeatureLevelBaseline, floor)
 
 	// Once A goes away, the floor rises, and the host converts by renewal: it keeps its host ID and needs no new bootstrap credential
 	stopA()
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, ca.AlgorithmMLDSA87, rc.certAlgorithm())
 		assert.Equal(c, hostID, rc.HostID())
-		assert.Equal(c, components.CryptoLevelPQ, hostLevel(t, prov, hostID))
+		assert.Equal(c, components.FeatureLevelPQ, hostLevel(t, prov, hostID))
 	}, 20*time.Second, 50*time.Millisecond)
 
 	// With every member at level 3, the floor reaches 3, and the host stops trusting Ed25519 when the runtime reports it
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		floor, fErr := prov.RaiseCryptoFloor(t.Context())
+		floor, fErr := prov.RaiseFeatureFloor(t.Context())
 		assert.NoError(c, fErr)
-		assert.Equal(c, components.CryptoLevelPQ, floor)
+		assert.Equal(c, components.FeatureLevelPQ, floor)
 		assert.True(c, rc.cfg.trust.legacyRetired())
 	}, 20*time.Second, 50*time.Millisecond)
 	assert.Equal(t, hostID, rc.HostID())
@@ -207,8 +207,8 @@ func TestRemoteHostLevels(t *testing.T) {
 		case <-time.After(15 * time.Second):
 			t.Fatal("host did not connect to the runtime")
 		}
-		assert.Equal(t, components.CryptoLevelLegacy, rc.cryptoLevel())
-		assert.Equal(t, components.CryptoLevelLegacy, hostLevel(t, prov, rc.HostID()))
+		assert.Equal(t, components.FeatureLevelBaseline, rc.featureLevel())
+		assert.Equal(t, components.FeatureLevelBaseline, hostLevel(t, prov, rc.HostID()))
 
 		// A session authenticated with Ed25519 can't add ML-DSA-87 trust, even though the runtime sends the roots
 		assert.False(t, rc.cfg.trust.trustsMLDSA87())
@@ -216,7 +216,7 @@ func TestRemoteHostLevels(t *testing.T) {
 
 	t.Run("a host with forceLegacyCrypto is at level 1", func(t *testing.T) {
 		rc := newPinnedClient(t, []string{addr}, rootsPEM(t, ca.AlgorithmMLDSA87, ca.AlgorithmEd25519), true)
-		assert.Equal(t, components.CryptoLevelLegacy, rc.cryptoLevel())
+		assert.Equal(t, components.FeatureLevelBaseline, rc.featureLevel())
 	})
 }
 
@@ -227,9 +227,9 @@ func TestRemoteHostRejectedBelowFloor(t *testing.T) {
 	// A new cluster switches on its own, so a host that can't follow is rejected for good
 	startCryptoRuntime(t, prov, addr)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
-		floor, err := prov.RaiseCryptoFloor(t.Context())
+		floor, err := prov.RaiseFeatureFloor(t.Context())
 		assert.NoError(c, err)
-		assert.Equal(c, components.CryptoLevelPQ, floor)
+		assert.Equal(c, components.FeatureLevelPQ, floor)
 	}, 10*time.Second, 50*time.Millisecond)
 
 	t.Run("forceLegacyCrypto stops the host", func(t *testing.T) {
@@ -253,7 +253,7 @@ func TestRemoteHostRejectedBelowFloor(t *testing.T) {
 			t.Fatal("host did not connect to the runtime")
 		}
 		assert.Equal(t, ca.AlgorithmMLDSA87, rc.certAlgorithm())
-		assert.Equal(t, components.CryptoLevelPQ, hostLevel(t, prov, rc.HostID()))
+		assert.Equal(t, components.FeatureLevelPQ, hostLevel(t, prov, rc.HostID()))
 		assert.True(t, rc.cfg.trust.legacyRetired())
 	})
 }

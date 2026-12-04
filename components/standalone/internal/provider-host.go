@@ -44,7 +44,7 @@ func (p *Provider) RegisterHost(ctx context.Context, req components.RegisterHost
 	// This reads the cluster state atomically with the host count under the same lock
 	clusterClaim, admissionErr := p.checkClusterAdmission(nowMs)
 	if admissionErr == nil {
-		admissionErr = p.checkCryptoAdmission(req.CryptoLevel)
+		admissionErr = p.checkFeatureAdmission(req.FeatureLevel)
 	}
 
 	var (
@@ -82,7 +82,7 @@ func (p *Provider) RegisterHost(ctx context.Context, req components.RegisterHost
 		LastHealthCheck: now,
 		SessionID:       req.SessionID,
 		RuntimeID:       req.RuntimeID,
-		CryptoLevel:     req.CryptoLevel.Normalize(),
+		FeatureLevel:    req.FeatureLevel.Normalize(),
 	}
 	changes.Hosts.Set = append(changes.Hosts.Set, HostChange{Key: hostID, Value: h})
 
@@ -106,12 +106,12 @@ func (p *Provider) RegisterHost(ctx context.Context, req components.RegisterHost
 	}
 
 	// Recompute the floor now that the new host and the hosts that expired are accounted for
-	floor, err := p.raiseCryptoFloorLocked(ctx)
+	floor, err := p.raiseFeatureFloorLocked(ctx)
 	if err != nil {
 		return components.RegisterHostRes{}, err
 	}
 
-	return components.RegisterHostRes{HostID: hostID, CryptoFloor: floor}, nil
+	return components.RegisterHostRes{HostID: hostID, FeatureFloor: floor}, nil
 }
 
 // reattachHost reattaches a reconnecting host to its existing registration, identified by req.ExistingHostID
@@ -219,7 +219,7 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 			updatedHost.RuntimeID = req.RuntimeID
 			updatedHost.Draining = false
 			updatedHost.DrainToken = ""
-			updatedHost.CryptoLevel = req.CryptoLevel.Normalize()
+			updatedHost.FeatureLevel = req.FeatureLevel.Normalize()
 			changes.Hosts.Set = append(changes.Hosts.Set, HostChange{Key: req.ExistingHostID, Value: updatedHost})
 
 			// Replace the supported actor types and drop placements of removed types
@@ -259,12 +259,12 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		return components.RegisterHostRes{}, admissionErr
 	}
 
-	// The crypto level is checked on a reattach too, so a member that fell below a floor raised by hand has to enroll again
+	// The feature level is checked on a reattach too, so a member that fell below a floor raised by hand has to enroll again
 	p.Mu.RLock()
-	cryptoErr := p.checkCryptoAdmission(req.CryptoLevel)
+	levelErr := p.checkFeatureAdmission(req.FeatureLevel)
 	p.Mu.RUnlock()
-	if cryptoErr != nil {
-		return components.RegisterHostRes{}, cryptoErr
+	if levelErr != nil {
+		return components.RegisterHostRes{}, levelErr
 	}
 
 	if conflict {
@@ -311,11 +311,11 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 			return components.RegisterHostRes{}, err
 		}
 
-		floor, err := p.raiseCryptoFloorLocked(ctx)
+		floor, err := p.raiseFeatureFloorLocked(ctx)
 		if err != nil {
 			return components.RegisterHostRes{}, err
 		}
-		return components.RegisterHostRes{HostID: req.ExistingHostID, Reattached: true, CryptoFloor: floor}, nil
+		return components.RegisterHostRes{HostID: req.ExistingHostID, Reattached: true, FeatureFloor: floor}, nil
 	}
 
 	// The existing registration was not found: create a new one with a fresh host ID
@@ -327,7 +327,7 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		LastHealthCheck: p.Clock.Now(),
 		SessionID:       req.SessionID,
 		RuntimeID:       req.RuntimeID,
-		CryptoLevel:     req.CryptoLevel.Normalize(),
+		FeatureLevel:    req.FeatureLevel.Normalize(),
 	}
 	changes.Hosts.Set = append(changes.Hosts.Set, HostChange{Key: hostID, Value: h})
 	freshHats := buildHostActorTypes(hostID, req.ActorTypes, changes)
@@ -349,11 +349,11 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		return components.RegisterHostRes{}, err
 	}
 
-	floor, err := p.raiseCryptoFloorLocked(ctx)
+	floor, err := p.raiseFeatureFloorLocked(ctx)
 	if err != nil {
 		return components.RegisterHostRes{}, err
 	}
-	return components.RegisterHostRes{HostID: hostID, Reattached: false, CryptoFloor: floor}, nil
+	return components.RegisterHostRes{HostID: hostID, Reattached: false, FeatureFloor: floor}, nil
 }
 
 // stageConsumeJoinToken prunes expired join tokens and stages consumption of joinToken when non-empty
@@ -456,9 +456,9 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 			if req.UpdateLastHealthCheck {
 				updatedHost.LastHealthCheck = p.Clock.Now()
 
-				// Hosts report their crypto level with their health checks
-				if req.CryptoLevel != components.CryptoLevelUnknown {
-					updatedHost.CryptoLevel = req.CryptoLevel.Normalize()
+				// Hosts report their feature level with their health checks
+				if req.FeatureLevel != components.FeatureLevelUnknown {
+					updatedHost.FeatureLevel = req.FeatureLevel.Normalize()
 				}
 			}
 
@@ -591,11 +591,11 @@ func (p *Provider) UnregisterHost(ctx context.Context, hostID string, opts compo
 		return err
 	}
 
-	// Removing a host can raise the cluster crypto floor
+	// Removing a host can raise the cluster feature floor
 	// The removal already happened, so a failure here is only logged, and the next periodic recompute catches up
-	_, raiseErr := p.raiseCryptoFloorLocked(ctx)
+	_, raiseErr := p.raiseFeatureFloorLocked(ctx)
 	if raiseErr != nil {
-		p.Log.WarnContext(ctx, "Failed to recompute the cluster crypto floor after unregistering a host", slog.Any("error", raiseErr))
+		p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a host", slog.Any("error", raiseErr))
 	}
 
 	// If the host was unhealthy, we still cleaned it up, but we report it as unregistered
@@ -622,7 +622,7 @@ func (p *Provider) ListHosts(ctx context.Context) ([]components.HostInfo, error)
 			HostID:          h.ID,
 			Address:         h.Address,
 			LastHealthCheck: h.LastHealthCheck,
-			CryptoLevel:     h.CryptoLevel.Normalize(),
+			FeatureLevel:    h.FeatureLevel.Normalize(),
 		})
 	}
 

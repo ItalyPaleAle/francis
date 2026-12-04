@@ -547,7 +547,7 @@ func (p *StandaloneMemory) Seed(ctx context.Context, spec comptesting.Spec) erro
 
 	// Clear all data
 	p.clearData()
-	p.ResetCryptoStateLocked()
+	p.ResetFeatureFloorLocked()
 
 	// Seed hosts
 	for _, h := range spec.Hosts {
@@ -555,7 +555,7 @@ func (p *StandaloneMemory) Seed(ctx context.Context, spec comptesting.Spec) erro
 			ID:              h.HostID,
 			Address:         h.Address,
 			LastHealthCheck: now.Add(-h.LastHealthAgo),
-			CryptoLevel:     h.CryptoLevel,
+			FeatureLevel:    h.FeatureLevel,
 		}
 		p.Hosts[h.HostID] = host
 		p.HostsByAddress[h.Address] = h.HostID
@@ -761,7 +761,7 @@ func (p *StandaloneSQLiteBacked) Seed(ctx context.Context, spec comptesting.Spec
 
 	// Clear all data from memory
 	p.clearData()
-	p.ResetCryptoStateLocked()
+	p.ResetFeatureFloorLocked()
 
 	// Clear all data from database
 	err := p.clearDatabase(ctx)
@@ -775,7 +775,7 @@ func (p *StandaloneSQLiteBacked) Seed(ctx context.Context, spec comptesting.Spec
 			ID:              h.HostID,
 			Address:         h.Address,
 			LastHealthCheck: now.Add(-h.LastHealthAgo),
-			CryptoLevel:     h.CryptoLevel,
+			FeatureLevel:    h.FeatureLevel,
 		}
 		p.Hosts[h.HostID] = host
 		p.HostsByAddress[h.Address] = h.HostID
@@ -981,7 +981,7 @@ func (p *StandalonePostgresBacked) Seed(ctx context.Context, spec comptesting.Sp
 
 	// Clear all data from memory
 	p.clearData()
-	p.ResetCryptoStateLocked()
+	p.ResetFeatureFloorLocked()
 
 	// Clear all data from database
 	err := p.clearDatabase(ctx)
@@ -995,7 +995,7 @@ func (p *StandalonePostgresBacked) Seed(ctx context.Context, spec comptesting.Sp
 			ID:              h.HostID,
 			Address:         h.Address,
 			LastHealthCheck: now.Add(-h.LastHealthAgo),
-			CryptoLevel:     h.CryptoLevel,
+			FeatureLevel:    h.FeatureLevel,
 		}
 		p.Hosts[h.HostID] = host
 		p.HostsByAddress[h.Address] = h.HostID

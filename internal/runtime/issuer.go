@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"context"
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
@@ -22,15 +21,8 @@ import (
 // runtimeServerCertTTL is the lifetime of the runtime's own server and peer-client certificate, renewed automatically at its midpoint
 const runtimeServerCertTTL = 24 * time.Hour
 
-// cryptoFloorPollInterval is how often the runtime recomputes the cluster crypto floor
-// A crashed host doesn't unregister, so without this the floor would wait for its registration to be garbage-collected or for the next registration
-const cryptoFloorPollInterval = 10 * time.Second
-
-// sessionErrorCryptoPolicy is sent when the runtime closes a host session that the raised crypto floor no longer allows, so the host reconnects under the new policy
-const sessionErrorCryptoPolicy = 3
-
-// errForceLegacyCrypto is returned when forceLegacyCrypto is set on a cluster that has already started switching to ML-DSA-87
-var errForceLegacyCrypto = errors.New("forceLegacyCrypto is set, but the cluster crypto floor is already 2 or higher, so this runtime can't present Ed25519 credentials: unset forceLegacyCrypto, since a switch that already happened can't be reversed")
+// errForceLegacyCrypto is returned when forceLegacyCrypto is set on a cluster whose feature floor already reached the switch to ML-DSA-87
+var errForceLegacyCrypto = errors.New("forceLegacyCrypto is set, but the cluster feature floor is already 2 or higher, so the cluster has started switching to ML-DSA-87 and this runtime can't present Ed25519 credentials: unset forceLegacyCrypto, since a switch that already happened can't be reversed")
 
 // resolveBootstrap validates that exactly one host bootstrap method is configured and builds the PSK validator when that method is selected
 // The JWT validator is built later in Run so its refresh goroutine is bound to the run context
@@ -105,11 +97,6 @@ func (rt *Runtime) presentedAlgorithm() ca.Algorithm {
 	return cryptopolicy.PresentedAlgorithm(rt.floor.Get(), rt.forceLegacyCrypto)
 }
 
-// cryptoLevel returns the crypto level this runtime reports with its membership
-func (rt *Runtime) cryptoLevel() components.CryptoLevel {
-	return cryptopolicy.MemberLevel(rt.serverCertAlgorithm(), rt.forceLegacyCrypto)
-}
-
 // serverCertAlgorithm returns the algorithm of the certificate the runtime presents right now
 func (rt *Runtime) serverCertAlgorithm() ca.Algorithm {
 	cert := rt.certHolder.Certificate()
@@ -137,29 +124,11 @@ func (rt *Runtime) renewServerCert() (time.Time, error) {
 	return notAfter, nil
 }
 
-// observeCryptoFloor records a floor read from the provider, applying the switch when it rose
-func (rt *Runtime) observeCryptoFloor(floor components.CryptoLevel) {
-	rt.floor.Observe(floor)
-}
-
-// onCryptoFloorRaised switches the runtime's credentials when the cluster crypto floor rises
-// It is called by the floor tracker, in order, once per raise
-func (rt *Runtime) onCryptoFloorRaised(floor components.CryptoLevel) {
-	rt.metrics.recordCryptoFloor(floor)
-
-	// A runtime with forceLegacyCrypto set must not keep running once the cluster has switched
-	if rt.forceLegacyCrypto && floor >= components.CryptoLevelTrustPQ {
-		select {
-		case rt.cryptoFatal <- errForceLegacyCrypto:
-		default:
-		}
-		return
-	}
-
-	rt.log.Info("Cluster crypto floor raised", slog.Int("floor", int(floor)))
-
+// applyCryptoFloor switches the runtime's credentials as the cluster feature floor reaches the levels of the switch to ML-DSA-87
+// It is subscribed to the floor tracker, which calls it in order once per raise
+func (rt *Runtime) applyCryptoFloor(floor components.FeatureLevel) {
 	// From floor 2, present ML-DSA-87, which every live member can now verify
-	if floor >= components.CryptoLevelTrustPQ && rt.serverCertAlgorithm() != ca.AlgorithmMLDSA87 {
+	if floor >= components.FeatureLevelTrustPQ && rt.presentedAlgorithm() == ca.AlgorithmMLDSA87 && rt.serverCertAlgorithm() != ca.AlgorithmMLDSA87 {
 		notAfter, err := rt.renewServerCert()
 		if err != nil {
 			rt.log.Error("Failed to switch the runtime certificate to ML-DSA-87; will retry at the next renewal", slog.Any("error", err))
@@ -167,7 +136,7 @@ func (rt *Runtime) onCryptoFloorRaised(floor components.CryptoLevel) {
 			rt.serverCertNotAfter.Store(notAfter.UnixMilli())
 			rt.log.Info("Runtime certificate switched to ML-DSA-87")
 
-			// Report the new level right away, since it's what lets the floor reach 3
+			// Presenting ML-DSA-87 raises this runtime's level, so report it right away, since the floor can't rise past the old level until it does
 			select {
 			case rt.membershipNow <- struct{}{}:
 			default:
@@ -176,7 +145,7 @@ func (rt *Runtime) onCryptoFloorRaised(floor components.CryptoLevel) {
 	}
 
 	// From floor 3, stop trusting Ed25519 and close the connections still authenticated with it, so they reconnect under the strict policy
-	if floor >= components.CryptoLevelPQ {
+	if floor >= components.FeatureLevelPQ {
 		rt.certHolder.SetRoots(rt.roots.Pool(floor))
 		rt.closeLegacySessions()
 		rt.peers.DropSessions()
@@ -191,38 +160,14 @@ func (rt *Runtime) closeLegacySessions() {
 			continue
 		}
 		rt.log.Info("Closing a host session authenticated with Ed25519 after the cluster retired it", slog.String("hostId", c.hostID))
-		c.close(sessionErrorCryptoPolicy, "the cluster retired Ed25519 credentials")
+		c.close(sessionErrorFeatureFloor, "the cluster retired Ed25519 credentials")
 	}
 }
 
-// runCryptoFloor recomputes the cluster crypto floor periodically and stops the runtime when it can't follow it
-func (rt *Runtime) runCryptoFloor(ctx context.Context) error {
-	ticker := rt.clock.NewTicker(rt.cryptoFloorPollInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case err := <-rt.cryptoFatal:
-			return err
-		case <-ticker.C():
-			rCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
-			floor, err := rt.provider.RaiseCryptoFloor(rCtx)
-			cancel()
-			if err != nil {
-				rt.log.WarnContext(ctx, "Failed to recompute the cluster crypto floor", slog.Any("error", err))
-				continue
-			}
-			rt.observeCryptoFloor(floor)
-		case <-ctx.Done():
-			return nil
-		}
-	}
-}
-
-// bundles returns the main trust bundle and the crypto bundles for a session of the given version
-func (rt *Runtime) bundles(version uint16) ([][]byte, protocol.CryptoBundles) {
-	floor := rt.floor.Get()
-	extra := protocol.CryptoBundles{CryptoFloor: int(floor)}
+// bundles returns the main trust bundle and the crypto bundles for a session of the given version at the given floor
+// Callers pass the floor they report in the same response, so the bundles and the floor agree
+func (rt *Runtime) bundles(version uint16, floor components.FeatureLevel) ([][]byte, protocol.CryptoBundles) {
+	var extra protocol.CryptoBundles
 
 	// A v1 session carries the Ed25519 roots in the main bundle, so original binaries keep parsing it, and the ML-DSA-87 roots beside it
 	if version < protocol.ProtocolVersionV2 {
@@ -231,7 +176,7 @@ func (rt *Runtime) bundles(version uint16) ([][]byte, protocol.CryptoBundles) {
 	}
 
 	// A v2 session carries the ML-DSA-87 roots in the main bundle, and the Ed25519 roots until the cluster retires them
-	if floor >= components.CryptoLevelPQ {
+	if floor >= components.FeatureLevelPQ {
 		extra.RetireLegacy = true
 	} else {
 		extra.LegacyCABundlePEM = rt.roots.BundlePEM(ca.AlgorithmEd25519)
@@ -279,13 +224,24 @@ func (rt *Runtime) issueWorkloadCert(hostID string, pub crypto.PublicKey) (der [
 	return der, notAfter, nil
 }
 
-// hostCryptoLevel returns the level to record for a host, from the level it reported and the version of its session
-// A host on a v1 session presents Ed25519, so it can't be at level 3, and one on a v2 session presents ML-DSA-87, so it's at level 3
-func hostCryptoLevel(reported int, version uint16) components.CryptoLevel {
-	if version >= protocol.ProtocolVersionV2 {
-		return components.CryptoLevelPQ
+// hostFeatureLevel returns the level to record for a host: the level it reported, lowered to what its session proves
+// A host on a v1 session presents Ed25519, so it can't be past level 2 whatever it reports
+// A level above the latest this runtime knows is kept, since the host comes from a newer release, and the floor can't reach it while this runtime is live
+func hostFeatureLevel(reported int, version uint16) components.FeatureLevel {
+	level := components.FeatureLevel(reported).Normalize()
+	if version < protocol.ProtocolVersionV2 {
+		level = min(level, components.FeatureLevelTrustPQ)
 	}
-	return min(components.CryptoLevel(reported).Normalize(), components.CryptoLevelTrustPQ)
+	return level
+}
+
+// belowFloorHint returns what a host rejected below the floor must do, which depends on the feature holding it back
+// A host below level 3 is held back by its credentials, which an upgrade alone doesn't change
+func belowFloorHint(level components.FeatureLevel) string {
+	if level < components.FeatureLevelPQ {
+		return "upgrade Francis, pin the ML-DSA-87 root (see the print-ca subcommand), and unset forceLegacyCrypto"
+	}
+	return "upgrade Francis"
 }
 
 // verifyHostClientCert validates the client certificate presented on an mTLS reconnect and returns the host ID from its SPIFFE identity

@@ -22,8 +22,8 @@ type runtimeMetrics struct {
 	alarmsExecuted metric.Int64Counter
 	// hostsConnected tracks how many hosts are currently connected to the runtime
 	hostsConnected metric.Int64UpDownCounter
-	// cryptoFloor records the cluster crypto floor this runtime follows
-	cryptoFloor metric.Int64Gauge
+	// featureFloor records the cluster feature floor this runtime follows
+	featureFloor metric.Int64Gauge
 	// hostSessions counts registered host sessions, tagged by the negotiated key exchange group, the algorithm of the host's certificate, and the protocol version
 	hostSessions metric.Int64Counter
 }
@@ -64,9 +64,9 @@ func newRuntimeMetrics(meter metric.Meter) (*runtimeMetrics, error) {
 		return nil, err
 	}
 
-	cryptoFloor, err := meter.Int64Gauge(
-		"francis.runtime.crypto.floor",
-		metric.WithDescription("Cluster crypto floor the runtime follows: 1 for Ed25519, 2 while switching, 3 for ML-DSA-87"),
+	featureFloor, err := meter.Int64Gauge(
+		"francis.runtime.feature.floor",
+		metric.WithDescription("Cluster feature floor the runtime follows, the lowest feature level among live members, which decides the features the cluster uses"),
 	)
 	if err != nil {
 		return nil, err
@@ -85,14 +85,14 @@ func newRuntimeMetrics(meter metric.Meter) (*runtimeMetrics, error) {
 		rpcDuration:    rpcDuration,
 		alarmsExecuted: alarmsExecuted,
 		hostsConnected: hostsConnected,
-		cryptoFloor:    cryptoFloor,
+		featureFloor:   featureFloor,
 		hostSessions:   hostSessions,
 	}, nil
 }
 
-// recordCryptoFloor records the cluster crypto floor
-func (m *runtimeMetrics) recordCryptoFloor(floor components.CryptoLevel) {
-	m.cryptoFloor.Record(context.Background(), int64(floor))
+// recordFeatureFloor records the cluster feature floor
+func (m *runtimeMetrics) recordFeatureFloor(floor components.FeatureLevel) {
+	m.featureFloor.Record(context.Background(), int64(floor))
 }
 
 // recordHostSession records a registered host session with its negotiated key exchange group, the algorithm of the host's certificate, and its protocol version

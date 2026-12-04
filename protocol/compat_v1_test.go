@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The types below are the v1 wire declarations of releases before crypto levels, copied verbatim
+// The types below are the v1 wire declarations of releases before feature levels, copied verbatim
 // They check that those releases can still decode what this release sends on a v1 session, and that this release decodes what they send
 
 type v1RegisterAuth struct {
@@ -47,7 +47,7 @@ func TestV1WireCompatibility(t *testing.T) {
 		b, err := Marshal(RegisterHostRequest{
 			Address:          "10.0.0.1:1000",
 			WorkloadPubKey:   []byte("key"),
-			CryptoLevel:      2,
+			FeatureLevel:     2,
 			PinnedAlgorithms: []string{"Ed25519", "ML-DSA-87"},
 			Auth:             RegisterAuth{Method: "psk", Proof: []byte("p")},
 		})
@@ -68,20 +68,20 @@ func TestV1WireCompatibility(t *testing.T) {
 		var cur RegisterHostRequest
 		err = Unmarshal(b, &cur)
 		require.NoError(t, err)
-		assert.Equal(t, 0, cur.CryptoLevel)
+		assert.Equal(t, 0, cur.FeatureLevel)
 		assert.Empty(t, cur.PinnedAlgorithms)
 	})
 
-	t.Run("original hosts decode responses with the crypto bundles", func(t *testing.T) {
+	t.Run("original hosts decode responses with the crypto bundles and the floor", func(t *testing.T) {
 		b, err := Marshal(RegisterHostResponse{
 			HostID:          "h",
 			SessionID:       "s",
 			ProtocolVersion: ProtocolVersionV1,
 			CABundlePEM:     [][]byte{[]byte("ed")},
 			CryptoBundles: CryptoBundles{
-				CryptoFloor:   2,
 				PQCABundlePEM: [][]byte{[]byte("pq")},
 			},
+			FeatureFloor: 2,
 		})
 		require.NoError(t, err)
 
@@ -95,7 +95,7 @@ func TestV1WireCompatibility(t *testing.T) {
 		var cur RegisterHostResponse
 		err = Unmarshal(b, &cur)
 		require.NoError(t, err)
-		assert.Equal(t, 2, cur.CryptoFloor)
+		assert.Equal(t, 2, cur.FeatureFloor)
 		assert.Equal(t, [][]byte{[]byte("pq")}, cur.PQCABundlePEM)
 
 		var raw map[string]any
@@ -105,7 +105,7 @@ func TestV1WireCompatibility(t *testing.T) {
 		assert.Contains(t, raw, "pqcabundle")
 		assert.NotContains(t, raw, "CryptoBundles")
 
-		b, err = Marshal(RenewCertResponse{WorkloadCertDER: []byte("c"), CABundlePEM: [][]byte{[]byte("ed")}, CryptoBundles: CryptoBundles{CryptoFloor: 3, RetireLegacy: true}})
+		b, err = Marshal(RenewCertResponse{WorkloadCertDER: []byte("c"), CABundlePEM: [][]byte{[]byte("ed")}, CryptoBundles: CryptoBundles{RetireLegacy: true}, FeatureFloor: 3})
 		require.NoError(t, err)
 		var oldRenew v1RenewCertResponse
 		err = Unmarshal(b, &oldRenew)
@@ -118,7 +118,7 @@ func TestV1WireCompatibility(t *testing.T) {
 		var resp HealthCheckResponse
 		err := env.DecodePayload(&resp)
 		require.NoError(t, err)
-		assert.Equal(t, 0, resp.CryptoFloor)
+		assert.Equal(t, 0, resp.FeatureFloor)
 	})
 
 	t.Run("versions negotiate exactly", func(t *testing.T) {

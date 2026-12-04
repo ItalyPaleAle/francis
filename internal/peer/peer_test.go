@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,8 +34,8 @@ func peerTLSPair(t *testing.T) (server *tls.Config, client *tls.Config) {
 	require.NoError(t, err)
 	pool := ca.NewCertPool(cas)
 
-	server = hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"), cryptopolicy.NewFloor())
-	client = hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"), cryptopolicy.NewFloor())
+	server = hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"), featurelevel.NewFloor())
+	client = hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"), featurelevel.NewFloor())
 	return server, client
 }
 
@@ -972,8 +972,8 @@ func TestPeerInvocationPinsHostIdentity(t *testing.T) {
 	cas, err := ca.MLDSA87Bundle([][]byte{peerTestPSK})
 	require.NoError(t, err)
 	pool := ca.NewCertPool(cas)
-	srvTLS := hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"), cryptopolicy.NewFloor())
-	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"), cryptopolicy.NewFloor())
+	srvTLS := hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"), featurelevel.NewFloor())
+	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"), featurelevel.NewFloor())
 
 	// The handler records whether any invocation payload ever reached the host
 	var invoked atomic.Bool
@@ -1317,7 +1317,7 @@ func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *
 	pool := ca.NewCertPool(cas)
 
 	srvHolder := newHostHolder(t, cas[0], pool, "host-old")
-	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-caller"), cryptopolicy.NewFloor())
+	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-caller"), featurelevel.NewFloor())
 
 	var activeHostID atomic.Pointer[string]
 	oldID := "host-old"
@@ -1325,7 +1325,7 @@ func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *
 
 	ps := NewServer(ServerConfig{
 		Bind:          addr,
-		TLSConfig:     hosttls.PeerServerTLSConfig(srvHolder, cryptopolicy.NewFloor()),
+		TLSConfig:     hosttls.PeerServerTLSConfig(srvHolder, featurelevel.NewFloor()),
 		HostID:        func() string { return *activeHostID.Load() },
 		Handler:       echoHandler,
 		StreamHandler: echoStreamHandler,

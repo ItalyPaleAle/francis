@@ -20,7 +20,7 @@ import (
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
-	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
@@ -171,7 +171,7 @@ func newHost(options *newHostOptions) (*Host, error) {
 		// Without a pinned CA the host trusts the runtime certificate on its first connection, so warn loudly up front
 		options.Logger.Warn("Connecting to a runtime without a pinned CA: trusting the runtime certificate on first use. Pin the cluster CA to close this gap, especially for JWT bootstrap")
 	case !trust.trustsMLDSA87():
-		// Without the ML-DSA-87 pin the host stays at crypto level 1, which keeps the whole cluster on Ed25519
+		// Without the ML-DSA-87 pin the host stays at feature level 1, which keeps the whole cluster on Ed25519
 		options.Logger.Warn("The pinned CA has no ML-DSA-87 root, so this host keeps the cluster on Ed25519 credentials: add the ML-DSA-87 root printed by the print-ca subcommand to the pinned CA")
 	}
 	if options.ForceLegacyCrypto {
@@ -179,7 +179,7 @@ func newHost(options *newHostOptions) (*Host, error) {
 	}
 
 	// Build the TLS configurations, which all read the live certificate and trust bundle from the holder, and the crypto policy from the floor
-	floor := cryptopolicy.NewFloor()
+	floor := featurelevel.NewFloor()
 	runtimeTLSConfig := hosttls.RuntimeClientTLSConfig(holder, floor)
 	peerClientTLSConfig := hosttls.PeerClientTLSConfig(holder, floor)
 	peerServerTLSConfig := hosttls.PeerServerTLSConfig(holder, floor)
@@ -227,8 +227,8 @@ func newHost(options *newHostOptions) (*Host, error) {
 	})
 
 	// Once the cluster retires Ed25519, drop the pooled peer connections that may still be authenticated with it
-	floor.Subscribe(func(level components.CryptoLevel) {
-		if level >= components.CryptoLevelPQ {
+	floor.Subscribe(func(level components.FeatureLevel) {
+		if level >= components.FeatureLevelPQ {
 			h.peerClient.DropSessions()
 		}
 	})

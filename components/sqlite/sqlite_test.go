@@ -177,17 +177,17 @@ func (s *SQLiteProvider) Seed(ctx context.Context, spec comptesting.Spec) error 
 			}
 		}
 
-		// Reset the cluster crypto floor before inserting hosts, since the fence triggers reject hosts without a level once it's raised
+		// Reset the cluster feature floor before inserting hosts, since the fence triggers reject hosts without a level once it's raised
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-		_, err = tx.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET crypto_floor = 1 WHERE cluster_config_id = 1")
+		_, err = tx.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET feature_floor = 1 WHERE cluster_config_id = 1")
 		if err != nil {
-			return z, fmt.Errorf("reset crypto floor: %w", err)
+			return z, fmt.Errorf("reset feature floor: %w", err)
 		}
 
 		// Hosts
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		insHost, err := tx.PrepareContext(ctx,
-			`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_crypto_level)
+			`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_feature_level)
 			VALUES (?, ?, ?, ?)`,
 		)
 		if err != nil {
@@ -197,8 +197,8 @@ func (s *SQLiteProvider) Seed(ctx context.Context, spec comptesting.Spec) error 
 		for _, h := range spec.Hosts {
 			hb := now.UnixMilli() - h.LastHealthAgo.Milliseconds()
 			var level sql.NullInt64
-			if h.CryptoLevel != components.CryptoLevelUnknown {
-				level = sql.NullInt64{Int64: int64(h.CryptoLevel), Valid: true}
+			if h.FeatureLevel != components.FeatureLevelUnknown {
+				level = sql.NullInt64{Int64: int64(h.FeatureLevel), Valid: true}
 			}
 			_, err = insHost.ExecContext(ctx, h.HostID, h.Address, hb, level)
 			if err != nil {
@@ -1047,35 +1047,35 @@ func TestRuntimeMembershipSharedDatabase(t *testing.T) {
 	})
 }
 
-// SetCryptoFloor implements comptesting.LegacyCryptoWriter
-func (s *SQLiteProvider) SetCryptoFloor(ctx context.Context, floor components.CryptoLevel) error {
+// SetFeatureFloor implements comptesting.LegacyReleaseWriter
+func (s *SQLiteProvider) SetFeatureFloor(ctx context.Context, floor components.FeatureLevel) error {
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-	_, err := s.db.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET crypto_floor = ? WHERE cluster_config_id = 1", int(floor))
+	_, err := s.db.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET feature_floor = ? WHERE cluster_config_id = 1", int(floor))
 	return err
 }
 
-// InsertLegacyHost implements comptesting.LegacyCryptoWriter
+// InsertLegacyHost implements comptesting.LegacyReleaseWriter
 func (s *SQLiteProvider) InsertLegacyHost(ctx context.Context, hostID string, address string) error {
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check) VALUES (?, ?, ?)`,
 		hostID, address, s.clock.Now().UnixMilli(),
 	)
-	return mapCryptoLevelError(err)
+	return mapFeatureLevelError(err)
 }
 
-// TouchLegacyHost implements comptesting.LegacyCryptoWriter
+// TouchLegacyHost implements comptesting.LegacyReleaseWriter
 func (s *SQLiteProvider) TouchLegacyHost(ctx context.Context, hostID string) error {
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE `+s.tablePrefix+`hosts SET host_last_health_check = ? WHERE host_id = ?`,
 		s.clock.Now().UnixMilli(), hostID,
 	)
-	return mapCryptoLevelError(err)
+	return mapFeatureLevelError(err)
 }
 
-// UpsertLegacyRuntime implements comptesting.LegacyCryptoWriter
-// It is the membership upsert of releases without crypto levels
+// UpsertLegacyRuntime implements comptesting.LegacyReleaseWriter
+// It is the membership upsert of releases without feature levels
 func (s *SQLiteProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID string, address string, ttl time.Duration) error {
 	now := s.clock.Now()
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
@@ -1088,5 +1088,5 @@ func (s *SQLiteProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID stri
 			runtime_expires_at = excluded.runtime_expires_at`,
 		runtimeID, address, now.UnixMilli(), now.Add(ttl).UnixMilli(),
 	)
-	return mapCryptoLevelError(err)
+	return mapFeatureLevelError(err)
 }

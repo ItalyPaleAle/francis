@@ -72,7 +72,7 @@ func newTrustStore(holder *certholder.Holder, pinnedPEM [][]byte) (*trustStore, 
 	return t, nil
 }
 
-// trustsMLDSA87 reports whether the host trusts at least one ML-DSA-87 root, which puts it at crypto level 2 or higher
+// trustsMLDSA87 reports whether the host trusts at least one ML-DSA-87 root, which puts it at feature level 2 or higher
 func (t *trustStore) trustsMLDSA87() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -135,7 +135,7 @@ func (t *trustStore) apply(sessionAlg ca.Algorithm, mainAlg ca.Algorithm, main [
 	}
 
 	// Retiring Ed25519 needs an ML-DSA-87 session, and once retired, Ed25519 roots are rejected
-	retire := pqAuthenticated && (extra.RetireLegacy || extra.CryptoFloor >= 3)
+	retire := pqAuthenticated && extra.RetireLegacy
 	if retire {
 		t.retired = true
 	}

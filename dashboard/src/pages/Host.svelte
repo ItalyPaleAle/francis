@@ -18,8 +18,8 @@ import { getHost, isApiError, listHostActivations } from '$lib/api'
 import {
     formatCapacity,
     formatCount,
-    formatCryptoLevel,
     formatDuration,
+    formatFeatureLevel,
     formatJobRetention,
     shortHash,
 } from '$lib/format'
@@ -85,7 +85,7 @@ function deactivate(a: Activation) {
             <Fact label="Address"><span class="font-mono">{h.address}</span></Fact>
             <Fact label="Runtime"><span class="font-mono">{h.ownerRuntimeId ?? '—'}</span></Fact>
             <Fact label="Last health check"><Time value={h.lastHealthCheck} absolute /></Fact>
-            <Fact label="Crypto level">{h.cryptoLevel} · {formatCryptoLevel(h.cryptoLevel)}</Fact>
+            <Fact label="Feature level">{h.featureLevel} · {formatFeatureLevel(h.featureLevel)}</Fact>
             <Fact label="Placements">
                 <a class="link tabular-nums" href={withQuery(links.placements(), { host: h.hostId })}>{formatCount(h.placementCount)}</a>
             </Fact>

@@ -38,7 +38,7 @@ func WithRuntimePSKs(psks ...[]byte) HostOption {
 	return func(o *newHostOptions) { o.RuntimePSKs = psks }
 }
 
-// WithForceLegacyCrypto keeps the host at crypto level 1, which holds the cluster crypto floor at 1 while the host is live
+// WithForceLegacyCrypto keeps the host on Ed25519 credentials at feature level 1, which holds the cluster feature floor at 1 while the host is live
 // It's meant for upgrades where an old worker is temporarily offline, or the whole cluster restarts at once
 // A host with it set is rejected at registration once the floor is 2 or higher, and stops if the floor rises while it runs
 // This option is transitional and will be deprecated in a future release

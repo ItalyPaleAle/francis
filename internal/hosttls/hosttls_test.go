@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/italypaleale/francis/components"
-	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/legacycrypto"
 	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tls/certholder"
@@ -73,8 +73,8 @@ func dial(addr string, cfg *tls.Config) (tls.ConnectionState, error) {
 }
 
 // floorAt returns a floor raised to the given level
-func floorAt(level components.CryptoLevel) *cryptopolicy.Floor {
-	f := cryptopolicy.NewFloor()
+func floorAt(level components.FeatureLevel) *featurelevel.Floor {
+	f := featurelevel.NewFloor()
 	f.Observe(level)
 	return f
 }
@@ -88,7 +88,7 @@ func TestPeerServerTLSConfigDisablesSessionTicketsAndEnforcesRootRotation(t *tes
 	bothPool := ca.NewCertPool([]*ca.CA{newCA, oldCA})
 	srvHolder := issueHolder(t, newCA, "server-host", bothPool)
 	cliHolder := issueHolder(t, oldCA, "client-host", bothPool)
-	floor := cryptopolicy.NewFloor()
+	floor := featurelevel.NewFloor()
 
 	srvCfg := PeerServerTLSConfig(srvHolder, floor)
 	assert.True(t, srvCfg.SessionTicketsDisabled)
@@ -113,7 +113,7 @@ func TestInternalConfigsNeverResume(t *testing.T) {
 	root, err := ca.DeriveMLDSA87CA([]byte("0123456789abcdef0123456789abcdef"))
 	require.NoError(t, err)
 	holder := issueHolder(t, root, "host-1", ca.NewCertPool([]*ca.CA{root}))
-	floor := cryptopolicy.NewFloor()
+	floor := featurelevel.NewFloor()
 
 	// Servers never issue tickets, and clients never cache sessions
 	assert.True(t, PeerServerTLSConfig(holder, floor).SessionTicketsDisabled)
@@ -127,7 +127,7 @@ func TestInternalConfigsNeverResume(t *testing.T) {
 	}
 }
 
-func TestPeerTLSFollowsCryptoFloor(t *testing.T) {
+func TestPeerTLSFollowsFeatureFloor(t *testing.T) {
 	psk := []byte("0123456789abcdef0123456789abcdef")
 	pq, err := ca.DeriveMLDSA87CA(psk)
 	require.NoError(t, err)
@@ -136,7 +136,7 @@ func TestPeerTLSFollowsCryptoFloor(t *testing.T) {
 	bothPool := ca.NewCertPool([]*ca.CA{pq, ed})
 
 	t.Run("level 1 keeps Go's default groups and accepts Ed25519", func(t *testing.T) {
-		floor := cryptopolicy.NewFloor()
+		floor := featurelevel.NewFloor()
 		addr := serveTLS(t, PeerServerTLSConfig(issueHolder(t, ed, "server", bothPool), floor))
 		cli := PeerClientTLSConfig(issueHolder(t, ed, "client", bothPool), floor)
 		cli.NextProtos = nil
@@ -147,7 +147,7 @@ func TestPeerTLSFollowsCryptoFloor(t *testing.T) {
 	})
 
 	t.Run("level 2 requires a hybrid group and still accepts Ed25519", func(t *testing.T) {
-		floor := floorAt(components.CryptoLevelTrustPQ)
+		floor := floorAt(components.FeatureLevelTrustPQ)
 		addr := serveTLS(t, PeerServerTLSConfig(issueHolder(t, pq, "server", bothPool), floor))
 		cli := PeerClientTLSConfig(issueHolder(t, ed, "client", bothPool), floor)
 		cli.NextProtos = nil
@@ -164,7 +164,7 @@ func TestPeerTLSFollowsCryptoFloor(t *testing.T) {
 	})
 
 	t.Run("level 3 offers only SecP384r1MLKEM1024 and rejects Ed25519 peers", func(t *testing.T) {
-		floor := floorAt(components.CryptoLevelPQ)
+		floor := floorAt(components.FeatureLevelPQ)
 		pqPool := ca.NewCertPool([]*ca.CA{pq})
 		addr := serveTLS(t, PeerServerTLSConfig(issueHolder(t, pq, "server", pqPool), floor))
 
@@ -183,13 +183,13 @@ func TestPeerTLSFollowsCryptoFloor(t *testing.T) {
 		assert.Equal(t, tls.SecP384r1MLKEM1024, cs.CurveID)
 
 		// An Ed25519 client is refused even when its root is in the pool, because the floor retired the algorithm
-		edCli := PeerClientTLSConfig(issueHolder(t, ed, "client", bothPool), floorAt(components.CryptoLevelTrustPQ))
+		edCli := PeerClientTLSConfig(issueHolder(t, ed, "client", bothPool), floorAt(components.FeatureLevelTrustPQ))
 		edCli.NextProtos = nil
 		_, err = dial(addr, edCli)
 		require.Error(t, err)
 
 		// And a server that presents Ed25519 is refused by a client at level 3
-		edAddr := serveTLS(t, PeerServerTLSConfig(issueHolder(t, ed, "server", bothPool), floorAt(components.CryptoLevelTrustPQ)))
+		edAddr := serveTLS(t, PeerServerTLSConfig(issueHolder(t, ed, "server", bothPool), floorAt(components.FeatureLevelTrustPQ)))
 		strictCli := PeerClientTLSConfig(issueHolder(t, pq, "client", bothPool), floor)
 		strictCli.NextProtos = nil
 		_, err = dial(edAddr, ApplyClientPolicy(strictCli, floor))

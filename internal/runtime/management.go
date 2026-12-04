@@ -17,6 +17,7 @@ import (
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/netutils"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
@@ -131,71 +132,20 @@ func (rt *Runtime) advertisedAddress(ctx context.Context) string {
 	return rt.membershipAddress(ctx)
 }
 
-// registerMembership records or renews this replica's membership lease, with the crypto level it currently reports
+// registerMembership records or renews this replica's membership lease, with the feature level it currently reports
 func (rt *Runtime) registerMembership(ctx context.Context, address string) error {
 	rCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
 	defer cancel()
 	return rt.provider.RegisterRuntime(rCtx, components.RegisterRuntimeReq{
-		RuntimeID:   rt.runtimeID,
-		Address:     address,
-		TTL:         runtimeMembershipTTL,
-		CryptoLevel: rt.cryptoLevel(),
+		RuntimeID:    rt.runtimeID,
+		Address:      address,
+		TTL:          runtimeMembershipTTL,
+		FeatureLevel: rt.featureLevel(),
 	})
 }
 
-// initCryptoFloor records this replica's membership and reads the cluster crypto floor before the runtime serves anything
-// The membership comes first, so a replica with forceLegacyCrypto set holds the floor before it's computed
-func (rt *Runtime) initCryptoFloor(ctx context.Context) error {
-	address := rt.advertisedAddress(ctx)
-	err := rt.registerMembership(ctx, address)
-	if err != nil && !errors.Is(err, components.ErrRuntimeIDInUse) {
-		return fmt.Errorf("failed to register runtime membership: %w", err)
-	}
-
-	rCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
-	floor, err := rt.provider.RaiseCryptoFloor(rCtx)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("failed to read the cluster crypto floor: %w", err)
-	}
-
-	// A runtime that must present Ed25519 can't join a cluster that has started switching
-	if rt.forceLegacyCrypto && floor >= components.CryptoLevelTrustPQ {
-		uCtx, uCancel := context.WithTimeout(context.WithoutCancel(ctx), rt.providerRequestTimeout)
-		_ = rt.provider.UnregisterRuntime(uCtx, rt.runtimeID, address)
-		uCancel()
-		return errForceLegacyCrypto
-	}
-	if rt.forceLegacyCrypto {
-		rt.log.WarnContext(ctx, "forceLegacyCrypto is set: this runtime keeps the cluster on Ed25519 credentials while it's running; the option is transitional and will be deprecated in a future release")
-	}
-
-	// Switch credentials if the cluster already switched, then report the resulting level right away and recompute, so a new cluster reaches level 3 without waiting for the next poll
-	rt.metrics.recordCryptoFloor(floor)
-	rt.observeCryptoFloor(floor)
-	if floor >= components.CryptoLevelTrustPQ {
-		err = rt.registerMembership(ctx, address)
-		if err != nil && !errors.Is(err, components.ErrRuntimeIDInUse) {
-			rt.log.WarnContext(ctx, "Failed to renew runtime membership", slog.Any("error", err))
-		}
-
-		rCtx, cancel = context.WithTimeout(ctx, rt.providerRequestTimeout)
-		floor, err = rt.provider.RaiseCryptoFloor(rCtx)
-		cancel()
-		if err == nil {
-			rt.observeCryptoFloor(floor)
-		}
-	}
-
-	rt.log.InfoContext(ctx, "Joined the cluster crypto floor",
-		slog.Int("floor", int(rt.floor.Get())),
-		slog.String("presenting", string(rt.serverCertAlgorithm())),
-	)
-	return nil
-}
-
 // runMembership keeps this replica's membership lease registered until the context is canceled, then removes it
-// The membership counts toward the cluster crypto floor, and with the management API enabled it also lets other replicas route management requests to this one
+// The membership counts toward the cluster feature floor, and with the management API enabled it also lets other replicas route management requests to this one
 // A runtime ID held by another live replica is logged and retried rather than stopping the runtime, since the other replica may be a previous process that has not expired yet
 func (rt *Runtime) runMembership(ctx context.Context) error {
 	address := rt.advertisedAddress(ctx)
@@ -254,8 +204,8 @@ func (rt *Runtime) runMembership(ctx context.Context) error {
 
 // newRuntimePeerClient returns the client used to send management requests to other runtime replicas
 // It presents this replica's live runtime certificate from certHolder and accepts only peers with a runtime identity from the cluster CA
-// The key exchange groups and the accepted credentials follow the cluster crypto floor
-func newRuntimePeerClient(certHolder *certholder.Holder, floor *cryptopolicy.Floor, log *slog.Logger) *peer.Client {
+// The key exchange groups and the accepted credentials follow the cluster feature floor
+func newRuntimePeerClient(certHolder *certholder.Holder, floor *featurelevel.Floor, log *slog.Logger) *peer.Client {
 	verifyPeer := ca.VerifyConnectionSPIFFE(certHolder.Roots, ca.RuntimePrefix, nil)
 	return peer.NewClient(peer.ClientConfig{
 		TLSConfig: &tls.Config{
@@ -284,7 +234,7 @@ func newRuntimePeerClient(certHolder *certholder.Holder, floor *cryptopolicy.Flo
 // handleRuntimePeerConnect upgrades a WebTransport session from another runtime replica
 // Host workload certificates chain to the same CA, so the runtime SPIFFE namespace is required
 func (rt *Runtime) handleRuntimePeerConnect(ctx context.Context, wtServer *webtransport.Server, handlers *sync.WaitGroup) http.HandlerFunc {
-	// The trust anchors and the crypto policy follow the cluster crypto floor
+	// The trust anchors and the crypto policy follow the cluster feature floor
 	verify := ca.VerifyConnectionSPIFFE(rt.certHolder.Roots, ca.RuntimePrefix, nil)
 
 	return func(w http.ResponseWriter, r *http.Request) {

@@ -371,27 +371,35 @@ components:
       - live
       - partial
       type: object
-    ClusterCrypto:
-      description: How far the cluster has switched from Ed25519 to ML-DSA-87 credentials.
+    ClusterFeatureLevels:
+      description: 'The cluster feature floor and the number of hosts at each feature
+        level. Each member reports the highest feature level it supports and can use,
+        and a feature introduced at a level is enabled cluster-wide once the floor
+        reaches it. Levels 2 and 3 belong to the switch from Ed25519 to ML-DSA-87
+        credentials: from level 2 members present ML-DSA-87, and from level 3 Ed25519
+        is retired.'
       properties:
         floor:
-          description: 'The cluster crypto floor, the lowest crypto level among live
-            members, which only rises: 1 uses Ed25519, 2 is switching, and 3 uses
-            ML-DSA-87 only'
-          enum:
-          - 1
-          - 2
-          - 3
+          description: The cluster feature floor, the lowest feature level among live
+            members, which only rises
+          minimum: 1
           type: integer
         hostLevels:
           additionalProperties:
             type: integer
-          description: The number of hosts at each crypto level, keyed by level, with
-            every level always present
+          description: The number of hosts at each feature level, keyed by level,
+            with every level from 1 to `latest` always present, and higher levels
+            present when hosts of a newer release report them
           type: object
+        latest:
+          description: The highest feature level the replica serving this request
+            supports
+          minimum: 1
+          type: integer
       required:
       - floor
       - hostLevels
+      - latest
       type: object
     ClusterHosts:
       properties:
@@ -413,14 +421,14 @@ components:
       properties:
         activations:
           $ref: '#/components/schemas/ClusterActivations'
-        crypto:
-          $ref: '#/components/schemas/ClusterCrypto'
         exclusiveLease:
           allOf:
           - $ref: '#/components/schemas/ExclusiveLease'
           description: The holder of the cluster exclusive-access lease, `null` when
             none is held; while held, actions are refused
           nullable: true
+        featureLevels:
+          $ref: '#/components/schemas/ClusterFeatureLevels'
         hosts:
           $ref: '#/components/schemas/ClusterHosts'
         jobs:
@@ -458,8 +466,8 @@ components:
           type: object
       required:
       - activations
-      - crypto
       - exclusiveLease
+      - featureLevels
       - hosts
       - jobs
       - observedAt
@@ -707,16 +715,14 @@ components:
           type: integer
         address:
           type: string
-        cryptoLevel:
-          description: 'The host''s crypto level: 1 presents and trusts Ed25519 only,
-            2 also trusts the ML-DSA-87 roots, and 3 presents ML-DSA-87'
-          enum:
-          - 1
-          - 2
-          - 3
-          type: integer
         draining:
           type: boolean
+        featureLevel:
+          description: 'The host''s feature level, the highest cluster feature level
+            it supports and can use: 2 trusts the ML-DSA-87 roots while presenting
+            Ed25519, and 3 presents ML-DSA-87'
+          minimum: 1
+          type: integer
         hostId:
           type: string
         lastHealthCheck:
@@ -740,8 +746,8 @@ components:
       required:
       - actorTypeCount
       - address
-      - cryptoLevel
       - draining
+      - featureLevel
       - hostId
       - lastHealthCheck
       - placementCount
@@ -798,16 +804,14 @@ components:
           type: array
         address:
           type: string
-        cryptoLevel:
-          description: 'The host''s crypto level: 1 presents and trusts Ed25519 only,
-            2 also trusts the ML-DSA-87 roots, and 3 presents ML-DSA-87'
-          enum:
-          - 1
-          - 2
-          - 3
-          type: integer
         draining:
           type: boolean
+        featureLevel:
+          description: 'The host''s feature level, the highest cluster feature level
+            it supports and can use: 2 trusts the ML-DSA-87 roots while presenting
+            Ed25519, and 3 presents ML-DSA-87'
+          minimum: 1
+          type: integer
         hostId:
           type: string
         lastHealthCheck:
@@ -843,8 +847,8 @@ components:
       - actorTypeCount
       - actorTypes
       - address
-      - cryptoLevel
       - draining
+      - featureLevel
       - hostId
       - lastHealthCheck
       - observedAt
@@ -1251,14 +1255,6 @@ components:
             it could not be queried
           nullable: true
           type: integer
-        cryptoLevel:
-          description: 'The replica''s crypto level: 1 presents and trusts Ed25519
-            only, 2 also trusts the ML-DSA-87 roots, and 3 presents ML-DSA-87'
-          enum:
-          - 1
-          - 2
-          - 3
-          type: integer
         error:
           description: Set when the replica could not be queried
           type: string
@@ -1266,6 +1262,12 @@ components:
           description: When the replica's membership expires unless renewed
           format: date-time
           type: string
+        featureLevel:
+          description: 'The replica''s feature level, the highest cluster feature
+            level it supports and can use: 2 trusts the ML-DSA-87 roots while presenting
+            Ed25519, and 3 presents ML-DSA-87'
+          minimum: 1
+          type: integer
         lastHeartbeat:
           format: date-time
           type: string
@@ -1277,8 +1279,8 @@ components:
       required:
       - address
       - connectedHosts
-      - cryptoLevel
       - expiresAt
+      - featureLevel
       - lastHeartbeat
       - runtimeId
       - self
@@ -2285,7 +2287,7 @@ paths:
       description: |-
         Requires scope `cluster:read`.
 
-        Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the crypto floor and hosts by crypto level, placements, live activations, jobs by status, and workflow instances by status.
+        Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, placements, live activations, jobs by status, and workflow instances by status.
         Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
         The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
         The counts are gathered from separate reads and are not transactionally consistent with each other.

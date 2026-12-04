@@ -102,16 +102,16 @@ type RegisterHostRequest struct {
 	// In v1 it's a raw Ed25519 key, and in v2 an ML-DSA-87 key encoded as DER SubjectPublicKeyInfo
 	// It is omitted on an mTLS reconnect that does not need a new certificate
 	WorkloadPubKey []byte `msgpack:"wlpub,omitempty"`
-	// CryptoLevel is the host's crypto level, which counts toward the cluster crypto floor
-	// Releases before crypto levels omit it, and runtimes count them as level 1, while those releases ignore the field
-	CryptoLevel int `msgpack:"cl,omitempty"`
+	// FeatureLevel is the host's feature level, the highest level it supports and can use right now, which counts toward the cluster feature floor
+	// Releases before feature levels omit it, and runtimes count them as level 1, while those releases ignore the field
+	FeatureLevel int `msgpack:"fl,omitempty"`
 	// PinnedAlgorithms lists the algorithms of the roots the host pins, so the cluster can flag hosts that still pin Ed25519 after the switch
 	PinnedAlgorithms []string `msgpack:"pins,omitempty"`
 }
 
 // RegisterHostResponse is the runtime's response to RegisterHostRequest
 type RegisterHostResponse struct {
-	// CryptoBundles carries the trust anchors of the other algorithm and the cluster crypto floor, which releases before the switch ignore
+	// CryptoBundles carries the trust anchors of the other algorithm, which releases before the switch to ML-DSA-87 ignore
 	CryptoBundles
 
 	// HostID is the provider-backed stable host identity
@@ -133,13 +133,13 @@ type RegisterHostResponse struct {
 	CertNotAfterMs int64 `msgpack:"certExp,omitempty"`
 	// ServerProof is the runtime's channel-bound HMAC proof for PSK bootstrap, sent only after the host's proof has been verified
 	ServerProof []byte `msgpack:"sproof,omitempty"`
+	// FeatureFloor is the cluster feature floor as the runtime knows it, which hosts follow and releases before feature levels ignore
+	FeatureFloor int `msgpack:"floor,omitempty"`
 }
 
-// CryptoBundles carries the cluster crypto floor and the trust anchors a session's main bundle doesn't
+// CryptoBundles carries the trust anchors a session's main bundle doesn't
 // A host applies each partition only under the rules of its trust store, so a session authenticated with Ed25519 can never change ML-DSA-87 trust
 type CryptoBundles struct {
-	// CryptoFloor is the cluster crypto floor as the runtime knows it
-	CryptoFloor int `msgpack:"floor,omitempty"`
 	// PQCABundlePEM holds the ML-DSA-87 roots on a v1 session, whose main bundle holds the Ed25519 roots
 	PQCABundlePEM [][]byte `msgpack:"pqcabundle,omitempty"`
 	// LegacyCABundlePEM holds the Ed25519 roots on a v2 session while the floor is below 3
@@ -158,7 +158,7 @@ type RenewCertRequest struct {
 
 // RenewCertResponse carries a renewed workload certificate and the current trust bundle
 type RenewCertResponse struct {
-	// CryptoBundles carries the trust anchors of the other algorithm and the cluster crypto floor, which releases before the switch ignore
+	// CryptoBundles carries the trust anchors of the other algorithm, which releases before the switch to ML-DSA-87 ignore
 	CryptoBundles
 
 	// WorkloadCertDER is the renewed workload certificate
@@ -167,6 +167,8 @@ type RenewCertResponse struct {
 	CABundlePEM [][]byte `msgpack:"cabundle"`
 	// CertNotAfterMs is the renewed certificate's expiry in Unix milliseconds
 	CertNotAfterMs int64 `msgpack:"certExp"`
+	// FeatureFloor is the cluster feature floor as the runtime knows it, which hosts follow and releases before feature levels ignore
+	FeatureFloor int `msgpack:"floor,omitempty"`
 }
 
 // StartDrainRequest notifies the runtime that the host is beginning a graceful drain
@@ -200,15 +202,15 @@ type HealthCheckRequest struct {
 	ActorTypes []ActorHostType `msgpack:"actorTypes,omitempty"`
 	// Retry indicates this request repeats an earlier attempt that failed without a definitive answer
 	Retry bool `msgpack:"retry,omitempty"`
-	// CryptoLevel is the host's current crypto level, which releases before crypto levels omit
-	CryptoLevel int `msgpack:"cl,omitempty"`
+	// FeatureLevel is the host's current feature level, which releases before feature levels omit
+	FeatureLevel int `msgpack:"fl,omitempty"`
 }
 
 // HealthCheckResponse acknowledges a health report
-// Releases before crypto levels sent no payload and ignore one
+// Releases before feature levels sent no payload and ignore one
 type HealthCheckResponse struct {
-	// CryptoFloor is the cluster crypto floor as the runtime knows it, which hosts follow
-	CryptoFloor int `msgpack:"floor,omitempty"`
+	// FeatureFloor is the cluster feature floor as the runtime knows it, which hosts follow
+	FeatureFloor int `msgpack:"floor,omitempty"`
 }
 
 // LookupActorRequest asks the runtime for the placement of an actor

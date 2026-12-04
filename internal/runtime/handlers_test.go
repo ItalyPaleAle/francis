@@ -77,7 +77,7 @@ func TestHandleRenewCert(t *testing.T) {
 	t.Run("a v1 session renews an Ed25519 key and gets both bundles", func(t *testing.T) {
 		out := requireIssued(t, renew(t, protocol.ProtocolVersionV1, protocol.ProtocolVersionV1, edPub), ca.AlgorithmEd25519)
 		assert.NotEmpty(t, out.PQCABundlePEM)
-		assert.Equal(t, 1, out.CryptoFloor)
+		assert.Equal(t, 1, out.FeatureFloor)
 	})
 
 	t.Run("a v2 session renews an ML-DSA-87 key", func(t *testing.T) {
@@ -95,7 +95,7 @@ func TestHandleRenewCert(t *testing.T) {
 	t.Run("a conversion renewal needs floor 2", func(t *testing.T) {
 		requireError(t, renew(t, protocol.ProtocolVersionV1, protocol.ProtocolVersionV2, spki), protocol.ErrCodeProtocolVersion)
 
-		rt.floor.Observe(components.CryptoLevelTrustPQ)
+		rt.floor.Observe(components.FeatureLevelTrustPQ)
 		requireIssued(t, renew(t, protocol.ProtocolVersionV1, protocol.ProtocolVersionV2, spki), ca.AlgorithmMLDSA87)
 	})
 
@@ -112,11 +112,11 @@ func TestHandleRenewCert(t *testing.T) {
 	})
 
 	t.Run("bundles retire Ed25519 at floor 3", func(t *testing.T) {
-		rt.floor.Observe(components.CryptoLevelPQ)
+		rt.floor.Observe(components.FeatureLevelPQ)
 		out := requireIssued(t, renew(t, protocol.ProtocolVersionV2, protocol.ProtocolVersionV2, spki), ca.AlgorithmMLDSA87)
 		assert.Empty(t, out.LegacyCABundlePEM)
 		assert.True(t, out.RetireLegacy)
-		assert.Equal(t, 3, out.CryptoFloor)
+		assert.Equal(t, 3, out.FeatureFloor)
 	})
 }
 

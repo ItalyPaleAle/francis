@@ -361,7 +361,7 @@ func (c *cluster) runUnreachableHost(ctx context.Context) error {
 		ActorTypes: []components.ActorHostType{
 			{ActorType: ghostType, IdleTimeout: 10 * time.Minute},
 		},
-		CryptoLevel: components.CryptoLevelPQ,
+		FeatureLevel: components.FeatureLevelPQ,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to register the unreachable host: %w", err)

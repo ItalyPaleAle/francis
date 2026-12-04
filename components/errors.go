@@ -22,5 +22,5 @@ var (
 	ErrMaxHostsMismatch         = errors.New("host was configured with a different max hosts value than the rest of the cluster")
 	ErrExclusiveHeld            = errors.New("another exclusive-access lease is currently held")
 	ErrRuntimeIDInUse           = errors.New("the runtime ID is already in use by a runtime at a different address")
-	ErrCryptoLevelBelowFloor    = errors.New("the crypto level is below the cluster crypto floor: upgrade Francis and pin the ML-DSA-87 root")
+	ErrFeatureLevelBelowFloor   = errors.New("the member's feature level is below the cluster feature floor")
 )

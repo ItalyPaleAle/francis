@@ -30,6 +30,7 @@ import (
 	"github.com/italypaleale/francis/internal/bootstrapauth"
 	"github.com/italypaleale/francis/internal/channelbind"
 	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/legacycrypto"
 	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tls/certholder"
@@ -66,9 +67,9 @@ type runtimeClientConfig struct {
 	holder *certholder.Holder
 	// trust keeps the trust anchors in per-algorithm partitions and publishes them to holder
 	trust *trustStore
-	// floor tracks the cluster crypto floor the runtimes report
-	floor *cryptopolicy.Floor
-	// forceLegacyCrypto keeps the host on Ed25519 credentials at crypto level 1
+	// floor tracks the cluster feature floor the runtimes report, which decides the features the host uses
+	floor *featurelevel.Floor
+	// forceLegacyCrypto keeps the host on Ed25519 credentials at feature level 1
 	forceLegacyCrypto bool
 	// bootstrapPSK proves the host with a channel-bound challenge-response, set for PSK bootstrap
 	bootstrapPSK *bootstrapauth.PSK
@@ -133,6 +134,8 @@ type runtimeClient struct {
 	converting atomic.Bool
 	// reconnectSame is set when the client closed its session to authenticate with a converted certificate, so it reconnects to the same replica right away
 	reconnectSame atomic.Bool
+	// unreachableFloorWarned is set once the host warned that it can't reach the floor a runtime reported, so the warning isn't repeated on every health check
+	unreachableFloorWarned atomic.Bool
 
 	// inboundRejected counts streams rejected for being above the inbound concurrency limit since the last warning
 	inboundRejected atomic.Int64
@@ -149,7 +152,7 @@ func newRuntimeClient(cfg runtimeClientConfig) *runtimeClient {
 		cfg.clock = &clock.RealClock{}
 	}
 	if cfg.floor == nil {
-		cfg.floor = cryptopolicy.NewFloor()
+		cfg.floor = featurelevel.NewFloor()
 	}
 	if cfg.trust == nil {
 		// Without a configured trust store the client behaves like the unpinned path, starting from whatever roots the holder already has
@@ -364,7 +367,7 @@ func (rc *runtimeClient) connectAndServe(ctx context.Context, addr string) (bool
 	go rc.runCertRenewal(serveCtx, rc.certNotAfter(resp.CertNotAfterMs))
 
 	// Follow the floor the runtime reported, converting to ML-DSA-87 right away if the cluster already switched
-	go rc.followCryptoFloor(serveCtx, session, resp.CryptoFloor)
+	go rc.followFeatureFloor(serveCtx, session, resp.FeatureFloor)
 
 	// Serve runtime-initiated requests until the session ends or the context is canceled
 	waitInbound := rc.serveInbound(serveCtx, session, sessionIdentity{hostID: resp.HostID, sessionID: resp.SessionID})
@@ -423,7 +426,7 @@ func (rc *runtimeClient) dial(ctx context.Context, addr string) (*webtransport.S
 }
 
 // dialQUIC dials the QUIC connection of a new session for the transport, the same way the transport does by default, and records it in dialedConn
-// The offered key exchange groups follow the cluster crypto floor at the time of the dial
+// The offered key exchange groups follow the cluster feature floor at the time of the dial
 func (rc *runtimeClient) dialQUIC(ctx context.Context, addr string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
 	if rc.cfg.floor != nil {
 		tlsConfig = cryptopolicy.ApplyClient(tlsConfig, rc.cfg.floor.Get())
@@ -480,21 +483,21 @@ func (rc *runtimeClient) register(ctx context.Context, session *webtransport.Ses
 
 // registrationFailed turns a registration error into the error connectAndServe returns, deciding whether the host can still succeed
 func (rc *runtimeClient) registrationFailed(session *webtransport.Session, err error) error {
-	// A host below the cluster crypto floor can recover on its own only if it trusts ML-DSA-87 and may present it, by enrolling again with ML-DSA-87
-	// Otherwise the rejection is final, since every replica reads the same floor
-	if isProtocolErrorCode(err, protocol.ErrCodeCryptoLevel) {
-		if rc.cfg.forceLegacyCrypto || !rc.cfg.trust.trustsMLDSA87() {
-			return fmt.Errorf("%w: the cluster has switched to ML-DSA-87 credentials, and this host can't follow: upgrade Francis, pin the ML-DSA-87 root (see the print-ca subcommand), and unset forceLegacyCrypto: %w", errFatalRegistration, err)
+	// A host below the cluster feature floor recovers on its own only when it can raise its level, which it can do by enrolling again with ML-DSA-87 if it still presents Ed25519
+	// Otherwise the rejection is final, since every replica reads the same floor and the floor never decreases
+	if isProtocolErrorCode(err, protocol.ErrCodeFeatureLevel) {
+		if rc.canEnrollMLDSA87() && rc.certAlgorithm() != ca.AlgorithmMLDSA87 {
+			rc.cfg.holder.SetCertificate(nil)
+			return fmt.Errorf("failed to register with runtime: %w", err)
 		}
-		rc.cfg.holder.SetCertificate(nil)
-		return fmt.Errorf("failed to register with runtime: %w", err)
+		return fmt.Errorf("%w: this host's feature level is below the cluster feature floor, and it can't reach the floor: %s: %w", errFatalRegistration, rc.belowFloorHint(), err)
 	}
 
 	// A runtime presenting ML-DSA-87 that refuses protocol v1 has retired Ed25519, so a host holding an Ed25519 certificate enrolls again with ML-DSA-87
 	if isProtocolErrorCode(err, protocol.ErrCodeProtocolVersion) &&
 		rc.certAlgorithm() == ca.AlgorithmEd25519 &&
 		sessionRuntimeAlgorithm(session) == ca.AlgorithmMLDSA87 &&
-		!rc.cfg.forceLegacyCrypto && rc.cfg.trust.trustsMLDSA87() {
+		rc.canEnrollMLDSA87() {
 		rc.cfg.holder.SetCertificate(nil)
 	}
 
@@ -524,18 +527,32 @@ func (rc *runtimeClient) certAlgorithm() ca.Algorithm {
 	return alg
 }
 
-// cryptoLevel returns the host's crypto level: 3 once it presents ML-DSA-87, 2 while it trusts an ML-DSA-87 root, and 1 otherwise or with forceLegacyCrypto set
-func (rc *runtimeClient) cryptoLevel() components.CryptoLevel {
-	switch {
-	case rc.cfg.forceLegacyCrypto:
-		return components.CryptoLevelLegacy
-	case rc.certAlgorithm() == ca.AlgorithmMLDSA87:
-		return components.CryptoLevelPQ
-	case rc.cfg.trust.trustsMLDSA87():
-		return components.CryptoLevelTrustPQ
-	default:
-		return components.CryptoLevelLegacy
+// featureLevel returns the host's feature level: the latest level it supports, lowered to the limit of each feature
+func (rc *runtimeClient) featureLevel() components.FeatureLevel {
+	return featurelevel.Report(rc.cryptoLevelLimit(rc.certAlgorithm()))
+}
+
+// cryptoLevelLimit returns the highest feature level a host presenting the given algorithm can report
+// A host that pins no ML-DSA-87 root couldn't verify the runtimes once the cluster switches, so it's held at level 1
+func (rc *runtimeClient) cryptoLevelLimit(presented ca.Algorithm) components.FeatureLevel {
+	if presented != ca.AlgorithmMLDSA87 && !rc.cfg.trust.trustsMLDSA87() {
+		return components.FeatureLevelBaseline
 	}
+	return cryptopolicy.LevelLimit(presented, rc.cfg.forceLegacyCrypto)
+}
+
+// canEnrollMLDSA87 reports whether the host may enroll with ML-DSA-87 credentials, which needs an ML-DSA-87 root to verify the runtime with and forceLegacyCrypto unset
+func (rc *runtimeClient) canEnrollMLDSA87() bool {
+	return !rc.cfg.forceLegacyCrypto && rc.cfg.trust.trustsMLDSA87()
+}
+
+// belowFloorHint returns what an operator must do for a host the cluster rejected below its feature floor
+// A host held back by its credentials needs a pin or a setting changed, which an upgrade alone doesn't do
+func (rc *runtimeClient) belowFloorHint() string {
+	if !rc.canEnrollMLDSA87() {
+		return "upgrade Francis, pin the ML-DSA-87 root (see the print-ca subcommand), and unset forceLegacyCrypto"
+	}
+	return "upgrade Francis"
 }
 
 // sessionRuntimeAlgorithm returns the algorithm of the certificate the runtime presented on a session
@@ -595,7 +612,7 @@ func (rc *runtimeClient) bootstrap(ctx context.Context, session *webtransport.Se
 		Address:          rc.cfg.peerAddress,
 		ActorTypes:       rc.cfg.actorTypes,
 		WorkloadPubKey:   rawPub,
-		CryptoLevel:      int(rc.bootstrapLevel(version)),
+		FeatureLevel:     int(rc.bootstrapLevel(version)),
 		PinnedAlgorithms: rc.cfg.trust.pinnedAlgorithms,
 	}
 
@@ -649,18 +666,9 @@ func (rc *runtimeClient) bootstrap(ctx context.Context, session *webtransport.Se
 	return out, nil
 }
 
-// bootstrapLevel returns the level a bootstrapping host reports for a protocol version
-func (rc *runtimeClient) bootstrapLevel(version uint16) components.CryptoLevel {
-	switch {
-	case rc.cfg.forceLegacyCrypto:
-		return components.CryptoLevelLegacy
-	case version >= protocol.ProtocolVersionV2:
-		return components.CryptoLevelPQ
-	case rc.cfg.trust.trustsMLDSA87():
-		return components.CryptoLevelTrustPQ
-	default:
-		return components.CryptoLevelLegacy
-	}
+// bootstrapLevel returns the level a bootstrapping host reports for a protocol version, which decides the algorithm of the certificate it enrolls for
+func (rc *runtimeClient) bootstrapLevel(version uint16) components.FeatureLevel {
+	return featurelevel.Report(rc.cryptoLevelLimit(bundleAlgorithm(version)))
 }
 
 // signJWTProof signs the JWT bootstrap proof in the format of a protocol version
@@ -702,7 +710,7 @@ func (rc *runtimeClient) reconnect(ctx context.Context, stream protocol.Stream, 
 		Address:          rc.cfg.peerAddress,
 		ActorTypes:       rc.cfg.actorTypes,
 		WorkloadPubKey:   rawPub,
-		CryptoLevel:      int(rc.cryptoLevel()),
+		FeatureLevel:     int(rc.featureLevel()),
 		PinnedAlgorithms: rc.cfg.trust.pinnedAlgorithms,
 	})
 	if err != nil {
@@ -946,30 +954,43 @@ func (rc *runtimeClient) renewCertAt(ctx context.Context, version uint16) (time.
 	if err != nil {
 		return time.Time{}, err
 	}
-	rc.observeFloor(out.CryptoFloor)
+	rc.observeFloor(out.FeatureFloor)
 
 	rc.cfg.log.InfoContext(ctx, "Renewed workload certificate")
 	return time.UnixMilli(out.CertNotAfterMs), nil
 }
 
-// observeFloor records a floor a runtime reported
-// Once a session authenticated with ML-DSA-87 reports floor 3, the host stops trusting Ed25519 in memory
-func (rc *runtimeClient) observeFloor(floor int) {
-	if rc.cfg.forceLegacyCrypto {
+// observeFloor follows a floor a runtime reported
+// A host that can't reach the floor doesn't follow it, and the runtimes reject it once it reconnects, since a raised floor admits no member below it
+func (rc *runtimeClient) observeFloor(reported int) {
+	floor := components.FeatureLevel(reported)
+	err := featurelevel.CheckReachable(floor, cryptopolicy.ReachableLevel(rc.cfg.forceLegacyCrypto))
+	if err != nil {
+		if !rc.unreachableFloorWarned.Swap(true) {
+			rc.cfg.log.Warn("This host can't follow the cluster feature floor; "+rc.belowFloorHint(), slog.Any("error", err))
+		}
 		return
 	}
-	rc.cfg.floor.Observe(components.CryptoLevel(floor))
+	rc.cfg.floor.Observe(floor)
 
-	if components.CryptoLevel(floor) >= components.CryptoLevelPQ {
-		_, _, _, _, runtimeAlg := rc.sessionSnapshot()
-		if rc.cfg.trust.retireLegacy(runtimeAlg) {
-			rc.cfg.log.Info("The cluster retired Ed25519 credentials; this host no longer trusts them. Remove the Ed25519 root from the pinned CA, since a restart reads it again")
-		}
+	// Apply the floor to each feature on every report, since some steps depend on the session the report arrived on
+	rc.applyCryptoFloor(floor)
+}
+
+// applyCryptoFloor applies the levels of the switch to ML-DSA-87 that don't need a new certificate
+// Once a session authenticated with ML-DSA-87 reports floor 3, the host stops trusting Ed25519 in memory, while maybeConvert handles floor 2
+func (rc *runtimeClient) applyCryptoFloor(floor components.FeatureLevel) {
+	if floor < components.FeatureLevelPQ {
+		return
+	}
+	_, _, _, _, runtimeAlg := rc.sessionSnapshot()
+	if rc.cfg.trust.retireLegacy(runtimeAlg) {
+		rc.cfg.log.Info("The cluster retired Ed25519 credentials; this host no longer trusts them. Remove the Ed25519 root from the pinned CA, since a restart reads it again")
 	}
 }
 
-// followCryptoFloor records the floor a runtime reported at registration, and converts the host's credentials if the cluster already switched
-func (rc *runtimeClient) followCryptoFloor(ctx context.Context, session *webtransport.Session, floor int) {
+// followFeatureFloor records the floor a runtime reported at registration, and converts the host's credentials if the cluster already switched
+func (rc *runtimeClient) followFeatureFloor(ctx context.Context, session *webtransport.Session, floor int) {
 	rc.observeFloor(floor)
 	rc.maybeConvert(ctx, session)
 }
@@ -977,7 +998,7 @@ func (rc *runtimeClient) followCryptoFloor(ctx context.Context, session *webtran
 // maybeConvert converts the host's Ed25519 credential to ML-DSA-87 once the cluster floor reaches 2
 // It renews over the current v1 session with an ML-DSA-87 key, which keeps the host ID and needs no new bootstrap credential, then closes the session so the host reconnects with the new certificate
 func (rc *runtimeClient) maybeConvert(ctx context.Context, session *webtransport.Session) {
-	if rc.cfg.forceLegacyCrypto || rc.cfg.floor.Get() < components.CryptoLevelTrustPQ {
+	if rc.cfg.forceLegacyCrypto || rc.cfg.floor.Get() < components.FeatureLevelTrustPQ {
 		return
 	}
 	if rc.certAlgorithm() != ca.AlgorithmEd25519 || !rc.cfg.trust.trustsMLDSA87() {
@@ -1030,11 +1051,11 @@ func (rc *runtimeClient) runHealthChecks(ctx context.Context, session *webtransp
 
 				var resp protocol.HealthCheckResponse
 				rErr := rc.doRequest(reqCtx, protocol.KindHealthCheck, protocol.HealthCheckRequest{
-					Retry:       policy.Attempts() > 0,
-					CryptoLevel: int(rc.cryptoLevel()),
+					Retry:        policy.Attempts() > 0,
+					FeatureLevel: int(rc.featureLevel()),
 				}, &resp)
 				if rErr == nil {
-					rc.observeFloor(resp.CryptoFloor)
+					rc.observeFloor(resp.FeatureFloor)
 				}
 				if isProtocolErrorCode(rErr, protocol.ErrCodeHostUnregistered) || isProtocolErrorCode(rErr, protocol.ErrCodeSessionSuperseded) {
 					return struct{}{}, backoff.Permanent(rErr)

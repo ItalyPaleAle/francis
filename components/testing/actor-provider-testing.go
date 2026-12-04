@@ -15,7 +15,7 @@ type ActorProviderTesting interface {
 	CleanupExpired(ctx context.Context) error
 
 	// Seed seeds the data into the database
-	// It also resets the cluster crypto floor to level 1
+	// It also resets the cluster feature floor to level 1
 	Seed(ctx context.Context, spec Spec) error
 
 	// Now returns the current time
@@ -33,18 +33,18 @@ type ActorProviderTesting interface {
 	GetAllHosts(ctx context.Context) (Spec, error)
 }
 
-// LegacyCryptoWriter is implemented by test providers backed by a database, which can write rows the way releases without crypto levels do
-// The shared suite uses it to check that the fence triggers reject those writes once the cluster has started switching
-type LegacyCryptoWriter interface {
-	// SetCryptoFloor sets the cluster crypto floor directly, the way an administrator would
-	SetCryptoFloor(ctx context.Context, floor components.CryptoLevel) error
+// LegacyReleaseWriter is implemented by test providers backed by a database, which can write rows the way releases without feature levels do
+// The shared suite uses it to check that the fence triggers reject those writes once the floor is above level 1
+type LegacyReleaseWriter interface {
+	// SetFeatureFloor sets the cluster feature floor directly, the way an administrator would
+	SetFeatureFloor(ctx context.Context, floor components.FeatureLevel) error
 
-	// InsertLegacyHost inserts a live host row without a crypto level
+	// InsertLegacyHost inserts a live host row without a feature level
 	InsertLegacyHost(ctx context.Context, hostID string, address string) error
 
-	// TouchLegacyHost refreshes a host's health check without writing its crypto level
+	// TouchLegacyHost refreshes a host's health check without writing its feature level
 	TouchLegacyHost(ctx context.Context, hostID string) error
 
-	// UpsertLegacyRuntime upserts a runtime membership without a crypto level
+	// UpsertLegacyRuntime upserts a runtime membership without a feature level
 	UpsertLegacyRuntime(ctx context.Context, runtimeID string, address string, ttl time.Duration) error
 }

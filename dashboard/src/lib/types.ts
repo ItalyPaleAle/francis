@@ -42,11 +42,15 @@ export interface BoundedCount {
     truncated: boolean
 }
 
-// A member's crypto level: 1 presents and trusts Ed25519 only, 2 also trusts the ML-DSA-87 roots, and 3 presents ML-DSA-87
-export type CryptoLevel = 1 | 2 | 3
+// A member's feature level, the highest cluster feature level it supports and can use
+// Levels 2 and 3 belong to the switch to ML-DSA-87 credentials, and newer releases can report levels this dashboard doesn't know
+export type FeatureLevel = number
 
-export interface ClusterCrypto {
-    floor: CryptoLevel
+export interface ClusterFeatureLevels {
+    // The lowest feature level among live members, which only rises
+    floor: FeatureLevel
+    // The highest feature level the replica serving the request supports
+    latest: FeatureLevel
     hostLevels: Record<string, number>
 }
 
@@ -55,7 +59,7 @@ export interface ClusterSummary {
     exclusiveLease: { owner: string; expiresAt: string } | null
     runtimes: number | null
     hosts: { total: number; connected: number; draining: number; unreachable: number }
-    crypto: ClusterCrypto
+    featureLevels: ClusterFeatureLevels
     placements: number
     activations: { live: number; partial: boolean; errors: HostError[] }
     jobs: Record<string, BoundedCount>
@@ -66,7 +70,7 @@ export interface ClusterSummary {
 export interface Runtime {
     runtimeId: string
     address: string
-    cryptoLevel: CryptoLevel
+    featureLevel: FeatureLevel
     self: boolean
     connectedHosts: number | null
     error?: string
@@ -85,7 +89,7 @@ export interface Host {
     lastHealthCheck: string
     actorTypeCount: number
     placementCount: number
-    cryptoLevel: CryptoLevel
+    featureLevel: FeatureLevel
 }
 
 export interface Capacity {

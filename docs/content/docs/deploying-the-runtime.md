@@ -304,6 +304,26 @@ For forwarding to work:
 - Make sure replicas can reach each other on that address over UDP. If you use Kubernetes NetworkPolicies or firewall rules, allow traffic between the runtime pods on the runtime's UDP port.
 - If you set `runtimeId`, give each replica a distinct one, for example with `FRANCIS_RUNTIME_ID`. A replica can't register with a runtime ID that another live replica holds with a different advertised address. Without a `runtimeId`, each replica picks a random one on every start.
 
+## Upgrading
+
+Some changes work only once every runtime and host in the cluster supports them, such as a new kind of credential. Francis rolls these changes out with **feature levels**:
+
+- Every runtime and host reports a feature level: the highest level it supports and can use right now. Members of a release without feature levels count as level 1.
+- The cluster records the lowest level among its live members as its **feature floor**. The floor only rises: it doesn't fall back when members leave, or when a member at a lower level tries to join.
+- A feature introduced at a level turns on across the cluster once the floor reaches that level. From then on, members below that level can't join.
+
+The floor rises on its own as soon as every live member reports a higher level, so upgrading every member is all a new level needs. A member that's offline during the upgrade must be upgraded before it rejoins. The [dashboard](/docs/dashboard) shows each host's and runtime's level and the floor, which the [management API](/docs/management-api) also returns, and runtimes export the floor as the `francis.runtime.feature.floor` [metric](/docs/observability).
+
+| Level | Feature |
+| --- | --- |
+| 1 | The baseline of releases without feature levels, which use Ed25519 credentials. |
+| 2 | Trusts the post-quantum ML-DSA-87 roots. Once the floor reaches 2, members present ML-DSA-87 credentials. |
+| 3 | Presents ML-DSA-87 credentials. Once the floor reaches 3, Ed25519 credentials are retired. |
+
+Levels 2 and 3 have their own requirements for remote workers and an option to delay them, described in [Post-quantum credentials](/docs/security#post-quantum-credentials).
+
+Downgrading once the floor has risen is unsupported. A runtime or local host of an older release refuses to start when the floor is above the levels it knows, and Francis refuses writes from releases without feature levels once the floor is above 1.
+
 ## Management API
 
 The runtime can serve an optional REST API for inspecting the cluster and for administrative actions, such as draining a host or cancelling a workflow instance. It's disabled by default and listens on a separate TCP port:

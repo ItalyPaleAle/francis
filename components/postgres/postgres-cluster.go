@@ -229,54 +229,54 @@ func (p *PostgresProvider) ReleaseExclusiveLease(ctx context.Context, owner stri
 	return nil
 }
 
-// cryptoLevelBelowFloorMessage is the message of the exception the crypto-level functions and fence triggers raise
-const cryptoLevelBelowFloorMessage = "CRYPTO_LEVEL_BELOW_FLOOR"
+// featureLevelBelowFloorMessage is the message of the exception the feature level functions and fence triggers raise
+const featureLevelBelowFloorMessage = "FEATURE_LEVEL_BELOW_FLOOR"
 
-// admitCryptoLevel checks a member's crypto level against the cluster floor inside a registration transaction, after the member's row was written, and returns the floor
-// The check runs in the database through admit_crypto_level_v1, which recomputes the floor under the cluster_config row lock that registration already holds
-func (p *PostgresProvider) admitCryptoLevel(ctx context.Context, tx pgx.Tx, level components.CryptoLevel) (components.CryptoLevel, error) {
+// admitFeatureLevel checks a member's feature level against the cluster floor inside a registration transaction, after the member's row was written, and returns the floor
+// The check runs in the database through admit_feature_level_v1, which recomputes the floor under the cluster_config row lock that registration already holds
+func (p *PostgresProvider) admitFeatureLevel(ctx context.Context, tx pgx.Tx, level components.FeatureLevel) (components.FeatureLevel, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
 	var floor int
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	err := tx.QueryRow(queryCtx,
-		`SELECT `+p.tablePrefix+`admit_crypto_level_v1($1, $2::interval)`,
+		`SELECT `+p.tablePrefix+`admit_feature_level_v1($1, $2::interval)`,
 		int(level.Normalize()),
 		p.cfg.HostHealthCheckDeadline,
 	).Scan(&floor)
 	if err != nil {
-		return 0, mapCryptoLevelError(err)
+		return 0, mapFeatureLevelError(err)
 	}
-	return components.CryptoLevel(floor), nil
+	return components.FeatureLevel(floor), nil
 }
 
-// RaiseCryptoFloor recomputes the cluster crypto floor through raise_crypto_floor_v1 and returns it
-func (p *PostgresProvider) RaiseCryptoFloor(ctx context.Context) (components.CryptoLevel, error) {
+// RaiseFeatureFloor recomputes the cluster feature floor through raise_feature_floor_v1 and returns it
+func (p *PostgresProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
 	var floor int
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	err := p.db.QueryRow(queryCtx,
-		`SELECT `+p.tablePrefix+`raise_crypto_floor_v1($1::interval)`,
+		`SELECT `+p.tablePrefix+`raise_feature_floor_v1($1::interval)`,
 		p.cfg.HostHealthCheckDeadline,
 	).Scan(&floor)
 	if err != nil {
-		return 0, fmt.Errorf("error raising the cluster crypto floor: %w", err)
+		return 0, fmt.Errorf("error raising the cluster feature floor: %w", err)
 	}
-	return components.CryptoLevel(floor), nil
+	return components.FeatureLevel(floor), nil
 }
 
-// mapCryptoLevelError turns the exception the crypto-level functions and fence triggers raise into components.ErrCryptoLevelBelowFloor, keeping the database's detail
-func mapCryptoLevelError(err error) error {
+// mapFeatureLevelError turns the exception the feature level functions and fence triggers raise into components.ErrFeatureLevelBelowFloor, keeping the database's detail
+func mapFeatureLevelError(err error) error {
 	pgErr, ok := errors.AsType[*pgconn.PgError](err)
-	if !ok || pgErr.Code != "P0001" || pgErr.Message != cryptoLevelBelowFloorMessage {
+	if !ok || pgErr.Code != "P0001" || pgErr.Message != featureLevelBelowFloorMessage {
 		return err
 	}
 
 	if pgErr.Detail != "" {
-		return fmt.Errorf("%w: %s", components.ErrCryptoLevelBelowFloor, pgErr.Detail)
+		return fmt.Errorf("%w: %s", components.ErrFeatureLevelBelowFloor, pgErr.Detail)
 	}
-	return components.ErrCryptoLevelBelowFloor
+	return components.ErrFeatureLevelBelowFloor
 }

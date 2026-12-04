@@ -10,8 +10,8 @@ test('the overview summarizes the cluster', async ({ page }) => {
     await expect(page.getByText(/^Remote topology · observed/)).toBeVisible()
     await expect(page.getByText('Runtime replicas', { exact: true })).toBeVisible()
 
-    // A new cluster switches to ML-DSA-87 credentials on its own
-    const floor = page.getByText('Crypto floor', { exact: true }).locator('..')
+    // A new cluster reaches the latest feature level on its own, which switches it to ML-DSA-87 credentials
+    const floor = page.getByText('Feature floor', { exact: true }).locator('..')
     await expect(floor.getByText('Level 3', { exact: true })).toBeVisible()
     await expect(floor.getByText('ML-DSA-87')).toBeVisible()
 
@@ -36,7 +36,7 @@ test('hosts list their state and link to their page', async ({ page }) => {
     const row = page.getByRole('row', { name: new RegExp(id) })
     await expect(row.getByText('connected', { exact: true })).toBeVisible()
     await expect(row.getByText(SEED_HOST_ADDRESS)).toBeVisible()
-    await expect(row.getByText('ML-DSA-87', { exact: true })).toBeVisible()
+    await expect(row.getByTitle('ML-DSA-87', { exact: true })).toHaveText('3')
 
     // Filtering by a state no host is in shows an empty list
     await page.getByRole('link', { name: 'Unreachable', exact: true }).click()
@@ -68,7 +68,7 @@ test('the runtime list marks the replica serving the page', async ({ page }) => 
     await page.goto('/runtimes')
     await expect(page.getByText('serving this page')).toBeVisible()
 
-    // The replica presents ML-DSA-87 credentials
+    // The replica is at the latest feature level, where it presents ML-DSA-87 credentials
     const row = page.getByRole('row', { name: /serving this page/ })
-    await expect(row.getByText('ML-DSA-87', { exact: true })).toBeVisible()
+    await expect(row.getByTitle('ML-DSA-87', { exact: true })).toHaveText('3')
 })

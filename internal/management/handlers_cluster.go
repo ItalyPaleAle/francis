@@ -36,15 +36,19 @@ type clusterHostsJSON struct {
 	Unreachable int `json:"unreachable"`
 } //	@name	ClusterHosts
 
-// clusterCryptoJSON reports how far the cluster has switched from Ed25519 to ML-DSA-87 credentials
+// clusterFeatureLevelsJSON reports the cluster feature floor and how many hosts are at each feature level
 //
-//	@Description	How far the cluster has switched from Ed25519 to ML-DSA-87 credentials.
-type clusterCryptoJSON struct {
-	// The cluster crypto floor, the lowest crypto level among live members, which only rises: 1 uses Ed25519, 2 is switching, and 3 uses ML-DSA-87 only
-	Floor int `json:"floor" enums:"1,2,3"`
-	// The number of hosts at each crypto level, keyed by level, with every level always present
+//	@Description	The cluster feature floor and the number of hosts at each feature level.
+//	@Description	Each member reports the highest feature level it supports and can use, and a feature introduced at a level is enabled cluster-wide once the floor reaches it.
+//	@Description	Levels 2 and 3 belong to the switch from Ed25519 to ML-DSA-87 credentials: from level 2 members present ML-DSA-87, and from level 3 Ed25519 is retired.
+type clusterFeatureLevelsJSON struct {
+	// The cluster feature floor, the lowest feature level among live members, which only rises
+	Floor int `json:"floor" minimum:"1"`
+	// The highest feature level the replica serving this request supports
+	Latest int `json:"latest" minimum:"1"`
+	// The number of hosts at each feature level, keyed by level, with every level from 1 to `latest` always present, and higher levels present when hosts of a newer release report them
 	HostLevels map[string]int `json:"hostLevels"`
-} //	@name	ClusterCrypto
+} //	@name	ClusterFeatureLevels
 
 type clusterActivationsJSON struct {
 	// The number of in-memory activations reported by the hosts that answered
@@ -60,9 +64,9 @@ type clusterSummaryJSON struct {
 	// The holder of the cluster exclusive-access lease, `null` when none is held; while held, actions are refused
 	ExclusiveLease *exclusiveLeaseJSON `json:"exclusiveLease" extensions:"x-nullable"`
 	// The number of runtime replicas with a live membership, `null` in the local topology
-	Runtimes *int              `json:"runtimes" extensions:"x-nullable"`
-	Hosts    clusterHostsJSON  `json:"hosts"`
-	Crypto   clusterCryptoJSON `json:"crypto"`
+	Runtimes      *int                     `json:"runtimes" extensions:"x-nullable"`
+	Hosts         clusterHostsJSON         `json:"hosts"`
+	FeatureLevels clusterFeatureLevelsJSON `json:"featureLevels"`
 	// Total placements across all hosts, from the provider
 	Placements  int                    `json:"placements"`
 	Activations clusterActivationsJSON `json:"activations"`
@@ -79,7 +83,7 @@ type clusterSummaryJSON struct {
 //	@ID				getClusterSummary
 //	@Description	Requires scope `cluster:read`.
 //	@Description
-//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the crypto floor and hosts by crypto level, placements, live activations, jobs by status, and workflow instances by status.
+//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, placements, live activations, jobs by status, and workflow instances by status.
 //	@Description		Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
 //	@Description		The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
 //	@Description		The counts are gathered from separate reads and are not transactionally consistent with each other.
@@ -102,8 +106,9 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 
 	res := clusterSummaryJSON{
 		Topology: string(s.backend.Topology()),
-		Crypto: clusterCryptoJSON{
-			HostLevels: map[string]int{"1": 0, "2": 0, "3": 0},
+		FeatureLevels: clusterFeatureLevelsJSON{
+			Latest:     int(components.LatestFeatureLevel),
+			HostLevels: make(map[string]int, int(components.LatestFeatureLevel)),
 		},
 		Activations: clusterActivationsJSON{
 			Errors: []hostErrorJSON{},
@@ -120,12 +125,15 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 		res.ExclusiveLease = &exclusiveLeaseJSON{Owner: lease.Owner, ExpiresAt: lease.ExpiresAt.UTC()}
 	}
 
-	// Read the crypto floor, which recomputing never lowers
-	floor, err := provider.RaiseCryptoFloor(ctx)
+	// Read the feature floor, which recomputing never lowers
+	floor, err := provider.RaiseFeatureFloor(ctx)
 	if err != nil {
-		return s.fail(r, "failed to read the cluster crypto floor", err)
+		return s.fail(r, "failed to read the cluster feature floor", err)
 	}
-	res.Crypto.Floor = int(floor.Normalize())
+	res.FeatureLevels.Floor = int(floor.Normalize())
+	for l := components.FeatureLevelBaseline; l <= components.LatestFeatureLevel; l++ {
+		res.FeatureLevels.HostLevels[strconv.Itoa(int(l))] = 0
+	}
 
 	runtimes, err := s.backend.Runtimes(ctx)
 	switch {
@@ -158,7 +166,7 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 			res.Hosts.Unreachable++
 		}
 		res.Placements += item.PlacementCount
-		res.Crypto.HostLevels[strconv.Itoa(item.CryptoLevel)]++
+		res.FeatureLevels.HostLevels[strconv.Itoa(item.FeatureLevel)]++
 		if item.State != HostStateUnreachable {
 			reachable = append(reachable, h)
 		}

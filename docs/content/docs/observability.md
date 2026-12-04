@@ -162,7 +162,7 @@ When `OTEL_METRICS_EXPORTER` is set, the runtime emits:
 | `francis.runtime.rpc.duration` | Histogram (s) | Time spent handling each request |
 | `francis.runtime.alarms.executed` | Counter | Alarms dispatched and completed |
 | `francis.runtime.hosts.connected` | Up-down counter | Hosts currently connected |
-| `francis.runtime.crypto.floor` | Gauge | Cluster crypto floor the runtime follows: `1` for Ed25519, `2` while switching, `3` for ML-DSA-87 (see [Post-quantum credentials](/docs/security#post-quantum-credentials)) |
+| `francis.runtime.feature.floor` | Gauge | Cluster feature floor the runtime follows, the lowest feature level among live members (see [Upgrading](/docs/deploying-the-runtime#upgrading)) |
 | `francis.runtime.host.sessions` | Counter | Host sessions registered, tagged by `tls.group` (the negotiated key exchange group), `peer.algorithm` (the algorithm of the host's certificate, or `none` for a bootstrap), and `protocol.version` |
 
 ## Embedded (local) topology

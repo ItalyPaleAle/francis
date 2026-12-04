@@ -87,7 +87,7 @@ func WithUnsafeNoPinnedCA() HostOption {
 	return func(o *newHostOptions) { o.UnsafeNoPinnedCA = true }
 }
 
-// WithForceLegacyCrypto keeps the host on Ed25519 credentials at crypto level 1, which holds the cluster crypto floor at 1 while the host is connected
+// WithForceLegacyCrypto keeps the host on Ed25519 credentials at feature level 1, which holds the cluster feature floor at 1 while the host is connected
 // It's meant for upgrades where an old worker is temporarily offline, or the whole cluster restarts at once
 // A host with it set is rejected once the floor is 2 or higher, since a switch that already happened can't be reversed
 // This option is transitional and will be deprecated in a future release

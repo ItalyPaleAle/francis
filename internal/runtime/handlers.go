@@ -120,7 +120,7 @@ func (rt *Runtime) acceptProtocolVersion(requested uint16) (uint16, *protocol.Er
 		return 0, protocol.NewError(protocol.ErrCodeProtocolVersion, err.Error())
 	}
 
-	if version < protocol.ProtocolVersionV2 && rt.floor.Get() >= components.CryptoLevelPQ {
+	if version < protocol.ProtocolVersionV2 && rt.floor.Get() >= components.FeatureLevelPQ {
 		return 0, protocol.NewError(protocol.ErrCodeProtocolVersion, "this cluster has retired Ed25519 credentials and requires protocol version 2: upgrade Francis and pin the ML-DSA-87 root")
 	}
 	return version, nil
@@ -403,7 +403,7 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 	// Register the host with the provider, reattaching to an existing registration when an identity is supplied
 	regCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
 	defer cancel()
-	hostLevel := hostCryptoLevel(payload.CryptoLevel, version)
+	hostLevel := hostFeatureLevel(payload.FeatureLevel, version)
 	res, err := rt.provider.RegisterHost(regCtx, components.RegisterHostReq{
 		Address:            payload.Address,
 		ActorTypes:         protocolActorTypesToComponents(payload.ActorTypes),
@@ -412,17 +412,17 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 		RuntimeID:          rt.runtimeID,
 		JoinToken:          joinToken,
 		JoinTokenExpiresAt: joinTokenExpiresAt,
-		CryptoLevel:        hostLevel,
+		FeatureLevel:       hostLevel,
 	})
 	switch {
-	case errors.Is(err, components.ErrCryptoLevelBelowFloor):
-		// Every replica reads the same floor, so this rejection is final for the host until it's upgraded or pins the ML-DSA-87 root
-		rt.log.WarnContext(ctx, "Rejected host registration below the cluster crypto floor",
+	case errors.Is(err, components.ErrFeatureLevelBelowFloor):
+		// Every replica reads the same floor, which never decreases, so this rejection is final for the host until it reaches the floor
+		rt.log.WarnContext(ctx, "Rejected host registration below the cluster feature floor",
 			slog.String("address", payload.Address),
 			slog.Int("level", int(hostLevel)),
 			slog.Int("floor", int(rt.floor.Get())),
 		)
-		return req.ErrorReply(protocol.NewErrorf(protocol.ErrCodeCryptoLevel, "the host's crypto level %d is below the cluster crypto floor: upgrade Francis, pin the ML-DSA-87 root (see the print-ca subcommand), and unset forceLegacyCrypto", hostLevel))
+		return req.ErrorReply(protocol.NewErrorf(protocol.ErrCodeFeatureLevel, "the host's feature level %d is below the cluster feature floor: %s", hostLevel, belowFloorHint(hostLevel)))
 	case errors.Is(err, components.ErrJoinTokenAlreadyConsumed):
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeUnauthorized, "join token has already been used"))
 	case errors.Is(err, components.ErrClusterLocked):
@@ -436,7 +436,7 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 	}
 
 	// Follow the floor the provider reported, which may have just been raised
-	rt.observeCryptoFloor(res.CryptoFloor)
+	rt.observeFeatureFloor(res.FeatureFloor)
 
 	// An mTLS reconnect needs a replacement certificate only when the provider assigned a new identity
 	if reattachID != "" && !res.Reattached {
@@ -445,7 +445,8 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 
 	// Build the response and mint any required workload certificate before adding c to HostManager
 	healthCheckPolicy := rt.provider.HealthCheckPolicy()
-	bundle, extra := rt.bundles(version)
+	floor := rt.floor.Get()
+	bundle, extra := rt.bundles(version, floor)
 	resp := protocol.RegisterHostResponse{
 		HostID:                res.HostID,
 		SessionID:             sessionID,
@@ -455,6 +456,7 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 		CABundlePEM:           bundle,
 		ServerProof:           pskServerProof,
 		CryptoBundles:         extra,
+		FeatureFloor:          int(floor),
 	}
 
 	if issueCert {
@@ -487,7 +489,7 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 	rt.metrics.recordHostSession(ctx, tlsState.CurveID, peerAlg, version)
 
 	// A host that still pins Ed25519 after the cluster retired it can be pulled back to v1 by someone who can forge the Ed25519 root after a restart
-	if rt.floor.Get() >= components.CryptoLevelPQ && slices.Contains(payload.PinnedAlgorithms, string(ca.AlgorithmEd25519)) {
+	if rt.floor.Get() >= components.FeatureLevelPQ && slices.Contains(payload.PinnedAlgorithms, string(ca.AlgorithmEd25519)) {
 		rt.log.WarnContext(ctx, "Host still pins the Ed25519 root after the cluster retired it; remove the Ed25519 pin from its configuration", slog.String("hostId", res.HostID))
 	}
 
@@ -546,7 +548,7 @@ func (rt *Runtime) handleRenewCert(_ context.Context, c *hostConn, req *protocol
 	if req.ProtocolVersion != c.protocolVersion {
 		conversion := c.protocolVersion == protocol.ProtocolVersionV1 &&
 			req.ProtocolVersion == protocol.ProtocolVersionV2 &&
-			rt.floor.Get() >= components.CryptoLevelTrustPQ
+			rt.floor.Get() >= components.FeatureLevelTrustPQ
 		if !conversion {
 			return req.ErrorReply(protocol.NewErrorf(protocol.ErrCodeProtocolVersion, "a renewal on a protocol version %d session can't use version %d", c.protocolVersion, req.ProtocolVersion))
 		}
@@ -568,12 +570,14 @@ func (rt *Runtime) handleRenewCert(_ context.Context, c *hostConn, req *protocol
 		rt.log.Info("Issued an ML-DSA-87 certificate to a converting host", slog.String("hostId", c.hostID))
 	}
 
-	bundle, extra := rt.bundles(version)
+	floor := rt.floor.Get()
+	bundle, extra := rt.bundles(version, floor)
 	return rt.reply(req, protocol.KindRenewCertResponse, protocol.RenewCertResponse{
 		WorkloadCertDER: der,
 		CABundlePEM:     bundle,
 		CertNotAfterMs:  notAfter.UnixMilli(),
 		CryptoBundles:   extra,
+		FeatureFloor:    int(floor),
 	})
 }
 
@@ -646,9 +650,9 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 		SessionID:             c.sessionID,
 	}
 
-	// Record the level the host reports, which releases before crypto levels omit, capped by what its session presents
-	if payload.CryptoLevel > 0 {
-		updateReq.CryptoLevel = hostCryptoLevel(payload.CryptoLevel, c.protocolVersion)
+	// Record the level the host reports, which releases before feature levels omit, capped by what its session presents
+	if payload.FeatureLevel > 0 {
+		updateReq.FeatureLevel = hostFeatureLevel(payload.FeatureLevel, c.protocolVersion)
 	}
 
 	// A non-nil actor type list replaces the host's supported types
@@ -672,8 +676,8 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to persist health check"))
 	}
 
-	// Tell the host the floor, so it can convert once the cluster switches
-	return rt.reply(req, protocol.KindHealthCheckResponse, protocol.HealthCheckResponse{CryptoFloor: int(rt.floor.Get())})
+	// Tell the host the floor, so it turns on the features the floor reached
+	return rt.reply(req, protocol.KindHealthCheckResponse, protocol.HealthCheckResponse{FeatureFloor: int(rt.floor.Get())})
 }
 
 // handleLookupActor resolves the placement of an actor, consulting the runtime placement cache when allowed

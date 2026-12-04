@@ -1,6 +1,6 @@
 // Package legacycrypto holds the classical Ed25519 credentials that clusters used before the switch to ML-DSA-87
 // It owns the Ed25519 CA derivation, Ed25519 workload keys, and the v1 bootstrap proof, so the compatibility code stays in one place
-// Once every supported cluster has reached crypto level 3, this package, protocol v1, and their fixtures can be deleted together
+// Once every supported cluster has reached feature level 3, this package, protocol v1, and their fixtures can be deleted together
 package legacycrypto
 
 import (

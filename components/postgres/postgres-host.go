@@ -26,7 +26,7 @@ func (p *PostgresProvider) RegisterHost(ctx context.Context, req components.Regi
 
 	hostID := uuid.NewV7().String()
 
-	var floor components.CryptoLevel
+	var floor components.FeatureLevel
 	_, oErr := postgrestransactions.ExecuteInTransaction(ctx, p.log, p.db, p.timeout, func(ctx context.Context, tx pgx.Tx) (zero struct{}, err error) {
 		// To start, we need to delete any actor host with the same address that has not sent a health check in the maximum allotted time
 		// We need to do this because the hosts table has a unique index on the address, so two apps can't have the same address
@@ -57,13 +57,13 @@ func (p *PostgresProvider) RegisterHost(ctx context.Context, req components.Regi
 		defer cancel()
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		_, err = tx.Exec(queryCtx,
-			`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_crypto_level)
+			`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_feature_level)
 			VALUES ($1, $2, now() AT TIME ZONE 'utc', $3, $4, $5)`,
 			hostID,
 			req.Address,
 			utils.NullString(req.SessionID),
 			utils.NullString(req.RuntimeID),
-			int(req.CryptoLevel.Normalize()),
+			int(req.FeatureLevel.Normalize()),
 		)
 		if isConstraintError(err) {
 			return zero, components.ErrHostAlreadyRegistered
@@ -71,8 +71,8 @@ func (p *PostgresProvider) RegisterHost(ctx context.Context, req components.Regi
 			return zero, fmt.Errorf("error inserting host: %w", err)
 		}
 
-		// Check the host's crypto level against the cluster floor, now that the host is counted
-		floor, err = p.admitCryptoLevel(ctx, tx, req.CryptoLevel)
+		// Check the host's feature level against the cluster floor, now that the host is counted
+		floor, err = p.admitFeatureLevel(ctx, tx, req.FeatureLevel)
 		if err != nil {
 			return zero, err
 		}
@@ -94,12 +94,12 @@ func (p *PostgresProvider) RegisterHost(ctx context.Context, req components.Regi
 		return zero, nil
 	})
 	if oErr != nil {
-		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", mapCryptoLevelError(oErr))
+		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", mapFeatureLevelError(oErr))
 	}
 
 	return components.RegisterHostRes{
-		HostID:      hostID,
-		CryptoFloor: floor,
+		HostID:       hostID,
+		FeatureFloor: floor,
 	}, nil
 }
 
@@ -113,7 +113,7 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 	var (
 		hostID     string
 		reattached bool
-		floor      components.CryptoLevel
+		floor      components.FeatureLevel
 	)
 	_, oErr := postgrestransactions.ExecuteInTransaction(ctx, p.log, p.db, p.timeout, func(ctx context.Context, tx pgx.Tx) (zero struct{}, err error) {
 		// Clean up unhealthy hosts
@@ -152,8 +152,8 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 			defer cancel()
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 			_, err = tx.Exec(queryCtx,
-				`UPDATE `+p.tablePrefix+`hosts SET host_address = $1, host_last_health_check = now() AT TIME ZONE 'utc', host_session_id = $3, host_runtime_id = $4, host_draining = false, host_drain_token = '', host_crypto_level = $5 WHERE host_id = $2`,
-				req.Address, req.ExistingHostID, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.CryptoLevel.Normalize()),
+				`UPDATE `+p.tablePrefix+`hosts SET host_address = $1, host_last_health_check = now() AT TIME ZONE 'utc', host_session_id = $3, host_runtime_id = $4, host_draining = false, host_drain_token = '', host_feature_level = $5 WHERE host_id = $2`,
+				req.Address, req.ExistingHostID, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.FeatureLevel.Normalize()),
 			)
 			if isConstraintError(err) {
 				return zero, components.ErrHostAlreadyRegistered
@@ -173,9 +173,9 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 			defer cancel()
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 			_, err = tx.Exec(queryCtx,
-				`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_crypto_level)
+				`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_feature_level)
 				VALUES ($1, $2, now() AT TIME ZONE 'utc', $3, $4, $5)`,
-				newHostID, req.Address, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.CryptoLevel.Normalize()),
+				newHostID, req.Address, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.FeatureLevel.Normalize()),
 			)
 			if isConstraintError(err) {
 				return zero, components.ErrHostAlreadyRegistered
@@ -186,8 +186,8 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 			reattached = false
 		}
 
-		// Check the host's crypto level against the cluster floor, which applies to a reattach too, so a member that fell below a floor raised by hand has to enroll again
-		floor, err = p.admitCryptoLevel(ctx, tx, req.CryptoLevel)
+		// Check the host's feature level against the cluster floor, which applies to a reattach too, so a member that fell below a floor raised by hand has to enroll again
+		floor, err = p.admitFeatureLevel(ctx, tx, req.FeatureLevel)
 		if err != nil {
 			return zero, err
 		}
@@ -209,13 +209,13 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 		return zero, nil
 	})
 	if oErr != nil {
-		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", mapCryptoLevelError(oErr))
+		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", mapFeatureLevelError(oErr))
 	}
 
 	return components.RegisterHostRes{
-		HostID:      hostID,
-		Reattached:  reattached,
-		CryptoFloor: floor,
+		HostID:       hostID,
+		Reattached:   reattached,
+		FeatureFloor: floor,
 	}, nil
 }
 
@@ -247,9 +247,9 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 			}
 		}
 
-		err := p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.CryptoLevel, p.db)
+		err := p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, p.db)
 		if err != nil {
-			return fmt.Errorf("failed to update last health check: %w", mapCryptoLevelError(err))
+			return fmt.Errorf("failed to update last health check: %w", mapFeatureLevelError(err))
 		}
 
 		return nil
@@ -258,7 +258,7 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 	_, err := postgrestransactions.ExecuteInTransaction(ctx, p.log, p.db, p.timeout, func(ctx context.Context, tx pgx.Tx) (zero struct{}, rErr error) {
 		// Update the last health check if needed
 		if req.UpdateLastHealthCheck {
-			rErr = p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.CryptoLevel, tx)
+			rErr = p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, tx)
 			if rErr != nil {
 				return zero, fmt.Errorf("failed to update last health check: %w", rErr)
 			}
@@ -316,7 +316,7 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 		return zero, nil
 	})
 	if err != nil {
-		return fmt.Errorf("failed to update host: %w", mapCryptoLevelError(err))
+		return fmt.Errorf("failed to update host: %w", mapFeatureLevelError(err))
 	}
 
 	return nil
@@ -354,11 +354,11 @@ func (p *PostgresProvider) actorHostHealthCheckedWithin(ctx context.Context, hos
 	return ok, nil
 }
 
-// updateActorHostLastHealthCheck refreshes a host's health check, and replaces its crypto level when level is non-zero
-func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, level components.CryptoLevel, db postgresadapter.PGXQuerier) error {
+// updateActorHostLastHealthCheck refreshes a host's health check, and replaces its feature level when level is non-zero
+func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, level components.FeatureLevel, db postgresadapter.PGXQuerier) error {
 	// A zero level keeps the recorded one, which the query expresses as a null
 	var levelArg *int
-	if level != components.CryptoLevelUnknown {
+	if level != components.FeatureLevelUnknown {
 		v := int(level.Normalize())
 		levelArg = &v
 	}
@@ -371,7 +371,7 @@ func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, h
 			`UPDATE `+p.tablePrefix+`hosts
 		SET
 			host_last_health_check = now() AT TIME ZONE 'utc',
-			host_crypto_level = coalesce($4::integer, host_crypto_level)
+			host_feature_level = coalesce($4::integer, host_feature_level)
 		WHERE
 			host_id = $1
 			AND ($3 = '' OR host_session_id = $3)
@@ -493,11 +493,11 @@ func (p *PostgresProvider) UnregisterHost(ctx context.Context, hostID string, op
 		return fmt.Errorf("error executing query: %w", err)
 	}
 
-	// Removing a host can raise the cluster crypto floor
+	// Removing a host can raise the cluster feature floor
 	// The removal already happened, so a failure here is only logged, and the next periodic recompute catches up
-	_, raiseErr := p.RaiseCryptoFloor(ctx)
+	_, raiseErr := p.RaiseFeatureFloor(ctx)
 	if raiseErr != nil {
-		p.log.WarnContext(ctx, "Failed to recompute the cluster crypto floor after unregistering a host", slog.Any("error", raiseErr))
+		p.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a host", slog.Any("error", raiseErr))
 	}
 
 	// If hostActive is false, there was a host, but it was unhealthy
@@ -538,7 +538,7 @@ func (p *PostgresProvider) ListHosts(ctx context.Context) ([]components.HostInfo
 	defer cancel()
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	rows, err := p.db.Query(queryCtx,
-		`SELECT host_id, host_address, host_last_health_check, coalesce(host_crypto_level, 1)
+		`SELECT host_id, host_address, host_last_health_check, coalesce(host_feature_level, 1)
 		FROM `+p.tablePrefix+`hosts
 		WHERE host_last_health_check >= ((now() AT TIME ZONE 'utc') - $1::interval)`,
 		p.cfg.HostHealthCheckDeadline,
@@ -552,7 +552,7 @@ func (p *PostgresProvider) ListHosts(ctx context.Context) ([]components.HostInfo
 	hosts := make([]components.HostInfo, 0)
 	for rows.Next() {
 		var h components.HostInfo
-		err = rows.Scan(&h.HostID, &h.Address, &h.LastHealthCheck, &h.CryptoLevel)
+		err = rows.Scan(&h.HostID, &h.Address, &h.LastHealthCheck, &h.FeatureLevel)
 		if err != nil {
 			return nil, fmt.Errorf("error scanning host row: %w", err)
 		}

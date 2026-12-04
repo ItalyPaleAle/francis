@@ -26,7 +26,7 @@ func (s *SQLiteProvider) RegisterHost(ctx context.Context, req components.Regist
 
 	hostID := uuid.NewV7().String()
 
-	var floor components.CryptoLevel
+	var floor components.FeatureLevel
 	_, oErr := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (zero struct{}, err error) {
 		now := s.clock.Now().UnixMilli()
 
@@ -65,14 +65,14 @@ func (s *SQLiteProvider) RegisterHost(ctx context.Context, req components.Regist
 		defer cancel()
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		_, err = tx.ExecContext(queryCtx,
-			`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_crypto_level)
+			`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_feature_level)
 			VALUES (?, ?, ?, ?, ?, ?)`,
 			hostID,
 			req.Address,
 			now,
 			utils.NullString(req.SessionID),
 			utils.NullString(req.RuntimeID),
-			int(req.CryptoLevel.Normalize()),
+			int(req.FeatureLevel.Normalize()),
 		)
 		if isConstraintError(err) {
 			return zero, components.ErrHostAlreadyRegistered
@@ -80,8 +80,8 @@ func (s *SQLiteProvider) RegisterHost(ctx context.Context, req components.Regist
 			return zero, fmt.Errorf("error inserting host: %w", err)
 		}
 
-		// Check the host's crypto level against the cluster floor, now that the host is counted
-		floor, err = s.admitCryptoLevel(ctx, tx, req.CryptoLevel, now)
+		// Check the host's feature level against the cluster floor, now that the host is counted
+		floor, err = s.admitFeatureLevel(ctx, tx, req.FeatureLevel, now)
 		if err != nil {
 			return zero, err
 		}
@@ -107,8 +107,8 @@ func (s *SQLiteProvider) RegisterHost(ctx context.Context, req components.Regist
 	}
 
 	return components.RegisterHostRes{
-		HostID:      hostID,
-		CryptoFloor: floor,
+		HostID:       hostID,
+		FeatureFloor: floor,
 	}, nil
 }
 
@@ -123,7 +123,7 @@ func (s *SQLiteProvider) reattachHost(ctx context.Context, req components.Regist
 	var (
 		hostID     string
 		reattached bool
-		floor      components.CryptoLevel
+		floor      components.FeatureLevel
 	)
 	_, oErr := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (zero struct{}, err error) {
 		now := s.clock.Now().UnixMilli()
@@ -163,9 +163,9 @@ func (s *SQLiteProvider) reattachHost(ctx context.Context, req components.Regist
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		res, err = tx.ExecContext(queryCtx,
 			`UPDATE `+s.tablePrefix+`hosts
-			SET host_address = ?, host_last_health_check = ?, host_session_id = ?, host_runtime_id = ?, host_draining = 0, host_drain_token = '', host_crypto_level = ?
+			SET host_address = ?, host_last_health_check = ?, host_session_id = ?, host_runtime_id = ?, host_draining = 0, host_drain_token = '', host_feature_level = ?
 			WHERE host_id = ?`,
-			req.Address, now, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.CryptoLevel.Normalize()), req.ExistingHostID,
+			req.Address, now, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.FeatureLevel.Normalize()), req.ExistingHostID,
 		)
 		if isConstraintError(err) {
 			return zero, components.ErrHostAlreadyRegistered
@@ -193,9 +193,9 @@ func (s *SQLiteProvider) reattachHost(ctx context.Context, req components.Regist
 			defer cancel()
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 			_, err = tx.ExecContext(queryCtx,
-				`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_crypto_level)
+				`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_feature_level)
 				VALUES (?, ?, ?, ?, ?, ?)`,
-				newHostID, req.Address, now, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.CryptoLevel.Normalize()),
+				newHostID, req.Address, now, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.FeatureLevel.Normalize()),
 			)
 			if isConstraintError(err) {
 				return zero, components.ErrHostAlreadyRegistered
@@ -206,8 +206,8 @@ func (s *SQLiteProvider) reattachHost(ctx context.Context, req components.Regist
 			reattached = false
 		}
 
-		// Check the host's crypto level against the cluster floor, which applies to a reattach too, so a member that fell below a floor raised by hand has to enroll again
-		floor, err = s.admitCryptoLevel(ctx, tx, req.CryptoLevel, now)
+		// Check the host's feature level against the cluster floor, which applies to a reattach too, so a member that fell below a floor raised by hand has to enroll again
+		floor, err = s.admitFeatureLevel(ctx, tx, req.FeatureLevel, now)
 		if err != nil {
 			return zero, err
 		}
@@ -233,9 +233,9 @@ func (s *SQLiteProvider) reattachHost(ctx context.Context, req components.Regist
 	}
 
 	return components.RegisterHostRes{
-		HostID:      hostID,
-		Reattached:  reattached,
-		CryptoFloor: floor,
+		HostID:       hostID,
+		Reattached:   reattached,
+		FeatureFloor: floor,
 	}, nil
 }
 
@@ -267,7 +267,7 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 			}
 		}
 
-		err := s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.CryptoLevel, s.db)
+		err := s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, s.db)
 		if err != nil {
 			return fmt.Errorf("failed to update last health check: %w", err)
 		}
@@ -278,7 +278,7 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 	_, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (zero struct{}, rErr error) {
 		// Update the last health check if needed
 		if req.UpdateLastHealthCheck {
-			rErr = s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.CryptoLevel, tx)
+			rErr = s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, tx)
 			if rErr != nil {
 				return zero, fmt.Errorf("failed to update last health check: %w", rErr)
 			}
@@ -380,13 +380,13 @@ func (s *SQLiteProvider) actorHostHealthCheckedWithin(ctx context.Context, hostI
 	return ok, nil
 }
 
-// updateActorHostLastHealthCheck refreshes a host's health check, and replaces its crypto level when level is non-zero
-func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, level components.CryptoLevel, db querier) error {
+// updateActorHostLastHealthCheck refreshes a host's health check, and replaces its feature level when level is non-zero
+func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, level components.FeatureLevel, db querier) error {
 	now := s.clock.Now().UnixMilli()
 
 	// A zero level keeps the recorded one, which the query expresses as a null
 	var levelArg sql.NullInt64
-	if level != components.CryptoLevelUnknown {
+	if level != components.FeatureLevelUnknown {
 		levelArg = sql.NullInt64{Int64: int64(level.Normalize()), Valid: true}
 	}
 
@@ -398,7 +398,7 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 			`UPDATE `+s.tablePrefix+`hosts
 		SET
 			host_last_health_check = ?,
-			host_crypto_level = coalesce(?, host_crypto_level)
+			host_feature_level = coalesce(?, host_feature_level)
 		WHERE
 			host_id = ?
 			AND (? = '' OR host_session_id = ?)
@@ -417,7 +417,7 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 			now,
 		)
 	if err != nil {
-		return fmt.Errorf("error executing query: %w", mapCryptoLevelError(err))
+		return fmt.Errorf("error executing query: %w", mapFeatureLevelError(err))
 	}
 
 	// Check how many rows were updated
@@ -548,11 +548,11 @@ func (s *SQLiteProvider) UnregisterHost(ctx context.Context, hostID string, opts
 		return err
 	}
 
-	// Removing a host can raise the cluster crypto floor
+	// Removing a host can raise the cluster feature floor
 	// The removal already happened, so a failure here is only logged, and the next periodic recompute catches up
-	_, raiseErr := s.RaiseCryptoFloor(ctx)
+	_, raiseErr := s.RaiseFeatureFloor(ctx)
 	if raiseErr != nil {
-		s.log.WarnContext(ctx, "Failed to recompute the cluster crypto floor after unregistering a host", slog.Any("error", raiseErr))
+		s.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a host", slog.Any("error", raiseErr))
 	}
 
 	// If hostActive is false, there was a host, but it was unhealthy
@@ -595,7 +595,7 @@ func (s *SQLiteProvider) ListHosts(ctx context.Context) ([]components.HostInfo, 
 	defer cancel()
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	rows, err := s.db.QueryContext(queryCtx,
-		`SELECT host_id, host_address, host_last_health_check, coalesce(host_crypto_level, 1)
+		`SELECT host_id, host_address, host_last_health_check, coalesce(host_feature_level, 1)
 		FROM `+s.tablePrefix+`hosts
 		WHERE host_last_health_check >= ?`,
 		now-s.cfg.HostHealthCheckDeadline.Milliseconds(),
@@ -612,7 +612,7 @@ func (s *SQLiteProvider) ListHosts(ctx context.Context) ([]components.HostInfo, 
 			h             components.HostInfo
 			healthCheckMs int64
 		)
-		err = rows.Scan(&h.HostID, &h.Address, &healthCheckMs, &h.CryptoLevel)
+		err = rows.Scan(&h.HostID, &h.Address, &healthCheckMs, &h.FeatureLevel)
 		if err != nil {
 			return nil, fmt.Errorf("error scanning host row: %w", err)
 		}

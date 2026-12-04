@@ -30,8 +30,8 @@ type hostJSON struct {
 	ActorTypeCount int    `json:"actorTypeCount"`
 	// Total placements on the host across its actor types
 	PlacementCount int `json:"placementCount"`
-	// The host's crypto level: 1 presents and trusts Ed25519 only, 2 also trusts the ML-DSA-87 roots, and 3 presents ML-DSA-87
-	CryptoLevel int `json:"cryptoLevel" enums:"1,2,3"`
+	// The host's feature level, the highest cluster feature level it supports and can use: 2 trusts the ML-DSA-87 roots while presenting Ed25519, and 3 presents ML-DSA-87
+	FeatureLevel int `json:"featureLevel" minimum:"1"`
 } //	@name	Host
 
 type hostDetailJSON struct {
@@ -198,7 +198,7 @@ func newHost(h components.HostDetails, reach HostReachability) hostJSON {
 		LastHealthCheck: h.LastHealthCheck.UTC(),
 		OwnerRuntimeID:  reach.OwnerRuntimeID,
 		ActorTypeCount:  len(h.ActorTypes),
-		CryptoLevel:     int(h.CryptoLevel.Normalize()),
+		FeatureLevel:    int(h.FeatureLevel.Normalize()),
 	}
 	if res.OwnerRuntimeID == "" {
 		res.OwnerRuntimeID = h.RuntimeID
@@ -355,8 +355,8 @@ type runtimeJSON struct {
 	RuntimeID string `json:"runtimeId"`
 	// The address other replicas dial to reach this one, empty when the replica doesn't serve the management API
 	Address string `json:"address"`
-	// The replica's crypto level: 1 presents and trusts Ed25519 only, 2 also trusts the ML-DSA-87 roots, and 3 presents ML-DSA-87
-	CryptoLevel int `json:"cryptoLevel" enums:"1,2,3"`
+	// The replica's feature level, the highest cluster feature level it supports and can use: 2 trusts the ML-DSA-87 roots while presenting Ed25519, and 3 presents ML-DSA-87
+	FeatureLevel int `json:"featureLevel" minimum:"1"`
 	// True for the replica serving this request
 	Self          bool      `json:"self"`
 	LastHeartbeat time.Time `json:"lastHeartbeat" format:"date-time"`
@@ -407,7 +407,7 @@ func (s *Server) handleListRuntimes(w http.ResponseWriter, r *http.Request) *api
 			ExpiresAt:      rt.ExpiresAt.UTC(),
 			ConnectedHosts: rt.ConnectedHosts,
 			Error:          rt.Error,
-			CryptoLevel:    int(rt.CryptoLevel.Normalize()),
+			FeatureLevel:   int(rt.FeatureLevel.Normalize()),
 		}
 	}
 	slices.SortFunc(items, func(a, b runtimeJSON) int {

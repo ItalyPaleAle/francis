@@ -180,8 +180,8 @@ func (s *StandaloneSQLiteBacked) Init(ctx context.Context) error {
 		return fmt.Errorf("failed to load data from database: %w", err)
 	}
 
-	// Load the cluster crypto floor, which must survive restarts because it never decreases
-	err = s.loadCryptoFloor(ctx)
+	// Load the cluster feature floor, which must survive restarts because it never decreases
+	err = s.loadFeatureFloor(ctx)
 	if err != nil {
 		return err
 	}

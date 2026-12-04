@@ -244,11 +244,11 @@ func (w *providerWrapper) UpdateActorHost(ctx context.Context, hostID string, re
 	return err
 }
 
-// RaiseCryptoFloor implements components.ActorProvider
-func (w *providerWrapper) RaiseCryptoFloor(ctx context.Context) (res components.CryptoLevel, err error) {
-	spanCtx, span, start := w.beginOp(ctx, "RaiseCryptoFloor")
-	res, err = w.base.RaiseCryptoFloor(spanCtx)
-	w.finishOp(spanCtx, span, "RaiseCryptoFloor", start, err)
+// RaiseFeatureFloor implements components.ActorProvider
+func (w *providerWrapper) RaiseFeatureFloor(ctx context.Context) (res components.FeatureLevel, err error) {
+	spanCtx, span, start := w.beginOp(ctx, "RaiseFeatureFloor")
+	res, err = w.base.RaiseFeatureFloor(spanCtx)
+	w.finishOp(spanCtx, span, "RaiseFeatureFloor", start, err)
 
 	return res, err
 }

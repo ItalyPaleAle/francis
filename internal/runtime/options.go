@@ -61,10 +61,10 @@ type runtimeOptions struct {
 	// management, when set, enables the management API server
 	management *management.Config
 
-	// forceLegacyCrypto keeps the runtime at crypto level 1, so the cluster can't switch to ML-DSA-87 while it's live
+	// forceLegacyCrypto keeps the runtime on Ed25519 credentials at feature level 1, so the cluster can't switch to ML-DSA-87 while it's live
 	forceLegacyCrypto bool
-	// cryptoFloorPollInterval is how often the runtime recomputes the cluster crypto floor
-	cryptoFloorPollInterval time.Duration
+	// featureFloorPollInterval is how often the runtime recomputes the cluster feature floor
+	featureFloorPollInterval time.Duration
 
 	// Allows setting a clock for testing
 	clock clock.WithTicker
@@ -81,7 +81,7 @@ func WithRuntimePSKs(psks ...[]byte) RuntimeOption {
 	return func(o *runtimeOptions) { o.runtimePSKs = psks }
 }
 
-// WithForceLegacyCrypto keeps the runtime at crypto level 1, which holds the cluster crypto floor at 1 while the runtime is live
+// WithForceLegacyCrypto keeps the runtime at feature level 1, which holds the cluster feature floor at 1 while the runtime is live
 // It's meant for upgrades where an old worker is temporarily offline, or the whole cluster restarts at once
 // A runtime with it set refuses to start, or stops, once the floor is 2 or higher
 // This option is transitional and will be deprecated in a future release
@@ -89,9 +89,9 @@ func WithForceLegacyCrypto(force bool) RuntimeOption {
 	return func(o *runtimeOptions) { o.forceLegacyCrypto = force }
 }
 
-// WithCryptoFloorPollInterval sets how often the runtime recomputes the cluster crypto floor, which defaults to 10 seconds
-func WithCryptoFloorPollInterval(d time.Duration) RuntimeOption {
-	return func(o *runtimeOptions) { o.cryptoFloorPollInterval = d }
+// WithFeatureFloorPollInterval sets how often the runtime recomputes the cluster feature floor, which defaults to 10 seconds
+func WithFeatureFloorPollInterval(d time.Duration) RuntimeOption {
+	return func(o *runtimeOptions) { o.featureFloorPollInterval = d }
 }
 
 // WithRuntimeID sets the identity placed in the runtime server certificate

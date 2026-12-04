@@ -12,11 +12,11 @@ export function formatVersion(version: string): string {
     return /^\d/.test(version) ? `v${version}` : version
 }
 
-// Describes a crypto level by the credentials a member at that level uses
-export function formatCryptoLevel(level: number): string {
+// Describes a feature level by the feature it introduced, since a member at a level supports every feature up to it
+export function formatFeatureLevel(level: number): string {
     switch (level) {
         case 1:
-            return 'Ed25519'
+            return 'Baseline'
         case 2:
             return 'Trusts ML-DSA-87'
         case 3:
@@ -24,6 +24,16 @@ export function formatCryptoLevel(level: number): string {
         default:
             return `Level ${level}`
     }
+}
+
+// Lists how many hosts are at each feature level below the given one, such as "2 hosts at level 1, 1 at level 2", or returns an empty string when none are
+export function formatHostsBelowLevel(hostLevels: Record<string, number>, level: number): string {
+    return Object.entries(hostLevels)
+        .map(([l, n]) => [Number(l), n] as const)
+        .filter(([l, n]) => l < level && n > 0)
+        .sort(([a], [b]) => a - b)
+        .map(([l, n], i) => `${formatCount(n)}${i === 0 ? (n === 1 ? ' host' : ' hosts') : ''} at level ${l}`)
+        .join(', ')
 }
 
 export function formatCount(n: number): string {

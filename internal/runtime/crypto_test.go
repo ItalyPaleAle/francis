@@ -19,6 +19,7 @@ import (
 	"github.com/italypaleale/francis/internal/bootstrapauth"
 	"github.com/italypaleale/francis/internal/channelbind"
 	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
@@ -57,7 +58,7 @@ func pskRegisterAt(t *testing.T, ctx context.Context, session *webtransport.Sess
 		ActorTypes:     []protocol.ActorHostType{{ActorType: "T", IdleTimeoutMs: 60000}},
 		Auth:           protocol.RegisterAuth{Method: bootstrapauth.MethodPSK, Proof: psk.ClientProof(cb, clientNonce, challenge.ServerNonce)},
 		WorkloadPubKey: wlpub,
-		CryptoLevel:    level,
+		FeatureLevel:   level,
 	})
 	require.NoError(t, err)
 	req.ProtocolVersion = version
@@ -91,7 +92,7 @@ func TestNewClusterSwitchesToMLDSA87(t *testing.T) {
 
 	// With no member at a lower level, a new runtime raises the floor to 3 on its own before serving
 	session := dialRuntime(t, t.Context(), addr)
-	assert.Equal(t, components.CryptoLevelPQ, rt.floor.Get())
+	assert.Equal(t, components.FeatureLevelPQ, rt.floor.Get())
 	runtimeAlg, ok := cryptopolicy.PeerAlgorithm(session.SessionState().ConnectionState.TLS)
 	require.True(t, ok)
 	assert.Equal(t, ca.AlgorithmMLDSA87, runtimeAlg)
@@ -100,15 +101,15 @@ func TestNewClusterSwitchesToMLDSA87(t *testing.T) {
 	runtimes, err := prov.ListRuntimes(t.Context())
 	require.NoError(t, err)
 	require.Len(t, runtimes, 1)
-	assert.Equal(t, components.CryptoLevelPQ, runtimes[0].CryptoLevel)
+	assert.Equal(t, components.FeatureLevelPQ, runtimes[0].FeatureLevel)
 	assert.Empty(t, runtimes[0].Address, "a replica without the management API registers no address")
 
 	t.Run("bootstraps a host with protocol v2", func(t *testing.T) {
 		_, spki := newSPKIKey(t)
-		out, perr := pskRegisterAt(t, t.Context(), dialRuntime(t, t.Context(), addr), protocol.ProtocolVersionV2, spki, int(components.CryptoLevelPQ))
+		out, perr := pskRegisterAt(t, t.Context(), dialRuntime(t, t.Context(), addr), protocol.ProtocolVersionV2, spki, int(components.FeatureLevelPQ))
 		require.Nil(t, perr)
 		assert.Equal(t, protocol.ProtocolVersionV2, out.ProtocolVersion)
-		assert.Equal(t, int(components.CryptoLevelPQ), out.CryptoFloor)
+		assert.Equal(t, int(components.FeatureLevelPQ), out.FeatureFloor)
 		assert.True(t, out.RetireLegacy)
 		assert.Empty(t, out.LegacyCABundlePEM)
 
@@ -126,7 +127,7 @@ func TestNewClusterSwitchesToMLDSA87(t *testing.T) {
 		hosts, err := prov.ListHosts(t.Context())
 		require.NoError(t, err)
 		require.Len(t, hosts, 1)
-		assert.Equal(t, components.CryptoLevelPQ, hosts[0].CryptoLevel)
+		assert.Equal(t, components.FeatureLevelPQ, hosts[0].FeatureLevel)
 	})
 
 	t.Run("refuses protocol v1 once Ed25519 is retired", func(t *testing.T) {
@@ -164,17 +165,17 @@ func TestForceLegacyCryptoRuntime(t *testing.T) {
 		runtimeAlg, ok := cryptopolicy.PeerAlgorithm(session.SessionState().ConnectionState.TLS)
 		require.True(t, ok)
 		assert.Equal(t, ca.AlgorithmEd25519, runtimeAlg)
-		assert.Equal(t, components.CryptoLevelLegacy, rt.floor.Get())
+		assert.Equal(t, components.FeatureLevelBaseline, rt.floor.Get())
 
 		// A v1 host is admitted and receives the ML-DSA-87 roots beside the Ed25519 ones
 		out := registerOnSession(t, t.Context(), session)
 		assert.Equal(t, protocol.ProtocolVersionV1, out.ProtocolVersion)
 		assert.NotEmpty(t, out.PQCABundlePEM)
-		assert.Equal(t, 1, out.CryptoFloor)
+		assert.Equal(t, 1, out.FeatureFloor)
 
-		floor, err := prov.RaiseCryptoFloor(t.Context())
+		floor, err := prov.RaiseFeatureFloor(t.Context())
 		require.NoError(t, err)
-		assert.Equal(t, components.CryptoLevelLegacy, floor)
+		assert.Equal(t, components.FeatureLevelBaseline, floor)
 	})
 
 	t.Run("refuses to start once the cluster switched", func(t *testing.T) {
@@ -187,7 +188,7 @@ func TestForceLegacyCryptoRuntime(t *testing.T) {
 		require.NoError(t, err)
 		err = prov.Init(t.Context())
 		require.NoError(t, err)
-		_, err = prov.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.9.9.9:1", CryptoLevel: components.CryptoLevelPQ})
+		_, err = prov.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.9.9.9:1", FeatureLevel: components.FeatureLevelPQ})
 		require.NoError(t, err)
 
 		opts := append([]RuntimeOption{WithBind(freeUDPAddr(t)), WithForceLegacyCrypto(true)}, baseRuntimeOpts()...)
@@ -205,8 +206,39 @@ func TestForceLegacyCryptoRuntime(t *testing.T) {
 }
 
 func TestRuntimeLevels(t *testing.T) {
-	assert.Equal(t, components.CryptoLevelLegacy, hostCryptoLevel(0, protocol.ProtocolVersionV1))
-	assert.Equal(t, components.CryptoLevelTrustPQ, hostCryptoLevel(2, protocol.ProtocolVersionV1))
-	assert.Equal(t, components.CryptoLevelTrustPQ, hostCryptoLevel(3, protocol.ProtocolVersionV1), "a v1 session presents Ed25519, so it can't be at level 3")
-	assert.Equal(t, components.CryptoLevelPQ, hostCryptoLevel(0, protocol.ProtocolVersionV2))
+	assert.Equal(t, components.FeatureLevelBaseline, hostFeatureLevel(0, protocol.ProtocolVersionV1))
+	assert.Equal(t, components.FeatureLevelTrustPQ, hostFeatureLevel(2, protocol.ProtocolVersionV1))
+	assert.Equal(t, components.FeatureLevelTrustPQ, hostFeatureLevel(3, protocol.ProtocolVersionV1), "a v1 session presents Ed25519, so it can't be at level 3")
+	assert.Equal(t, components.FeatureLevelPQ, hostFeatureLevel(3, protocol.ProtocolVersionV2))
+	assert.Equal(t, components.FeatureLevelBaseline, hostFeatureLevel(0, protocol.ProtocolVersionV2), "a host that reports no level is counted at level 1")
+
+	// A host from a newer release keeps the level it reports, since the floor can't reach it while this runtime is live
+	assert.Equal(t, components.LatestFeatureLevel+1, hostFeatureLevel(int(components.LatestFeatureLevel+1), protocol.ProtocolVersionV2))
+}
+
+func TestRuntimeRefusesFloorAboveLatest(t *testing.T) {
+	// A cluster whose floor a newer release raised past the levels this one knows can't take this runtime back, since downgrades are unsupported
+	prov, err := standalone.NewStandaloneMemory(slog.New(slog.DiscardHandler), standalone.StandaloneMemoryOptions{}, components.ProviderConfig{
+		HostHealthCheckDeadline:   20 * time.Second,
+		AlarmsLeaseDuration:       20 * time.Second,
+		AlarmsFetchAheadInterval:  2500 * time.Millisecond,
+		AlarmsFetchAheadBatchSize: 25,
+	})
+	require.NoError(t, err)
+	err = prov.Init(t.Context())
+	require.NoError(t, err)
+	_, err = prov.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.9.9.9:1", FeatureLevel: components.LatestFeatureLevel + 1})
+	require.NoError(t, err)
+
+	opts := append([]RuntimeOption{WithBind(freeUDPAddr(t)), WithForceLegacyCrypto(false)}, baseRuntimeOpts()...)
+	rt, err := NewRuntime(prov, opts...)
+	require.NoError(t, err)
+
+	err = rt.Run(t.Context())
+	require.ErrorIs(t, err, featurelevel.ErrAboveReachable)
+
+	// It removed its membership on the way out, so it doesn't count toward the floor
+	runtimes, err := prov.ListRuntimes(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, runtimes)
 }

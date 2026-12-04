@@ -23,6 +23,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
 	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
@@ -42,15 +43,15 @@ type Runtime struct {
 
 	// roots holds the cluster roots of both algorithms derived from the runtime PSKs, index 0 of each being the primary used to mint new certificates
 	roots *cryptopolicy.Roots
-	// floor tracks the cluster crypto floor, which decides the credentials the runtime presents and trusts
-	floor *cryptopolicy.Floor
-	// forceLegacyCrypto keeps the runtime at crypto level 1, which holds the cluster floor at 1 while it's live
+	// floor tracks the cluster feature floor, which decides the features the runtime uses, such as the credentials it presents and trusts
+	floor *featurelevel.Floor
+	// forceLegacyCrypto keeps the runtime on Ed25519 credentials at feature level 1, which holds the cluster floor at 1 while it's live
 	forceLegacyCrypto bool
-	// cryptoFatal receives an error when the runtime can no longer follow the floor, which stops it
-	cryptoFatal chan error
-	// cryptoFloorPollInterval is how often the runtime recomputes the cluster crypto floor
-	cryptoFloorPollInterval time.Duration
-	// membershipNow asks the membership loop to renew right away, so a new crypto level is reported without waiting for the next renewal
+	// floorFatal receives an error when the runtime can no longer follow the floor, which stops it
+	floorFatal chan error
+	// featureFloorPollInterval is how often the runtime recomputes the cluster feature floor
+	featureFloorPollInterval time.Duration
+	// membershipNow asks the membership loop to renew right away, so a new feature level is reported without waiting for the next renewal
 	membershipNow chan struct{}
 	// certHolder holds the runtime's own certificate and the trust anchors the current floor allows
 	certHolder *certholder.Holder
@@ -149,7 +150,7 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 
 	// Mint an Ed25519 server certificate from the primary CA to start with, since the floor isn't known until the provider is initialized
 	// Run replaces it with an ML-DSA-87 certificate before serving when the cluster has already switched
-	floor := cryptopolicy.NewFloor()
+	floor := featurelevel.NewFloor()
 	serverCert, serverCertNotAfter, err := mintServerCert(roots, cryptopolicy.PresentedAlgorithm(floor.Get(), options.forceLegacyCrypto), runtimeID, options.clock.Now())
 	if err != nil {
 		return nil, fmt.Errorf("failed to mint runtime server certificate: %w", err)
@@ -178,7 +179,7 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 	}
 
 	// The runtime requests but does not require a client certificate, so a first-time bootstrap that presents no certificate and an mTLS reconnect that does both reach the registration handler, which is the authority on whether a session is authenticated
-	// Session tickets are disabled so no connection resumes past a root rotation or a crypto floor raise, and the key exchange groups follow the floor
+	// Session tickets are disabled so no connection resumes past a root rotation or a feature floor raise, and the key exchange groups follow the floor
 	serverTLSConfig := &tls.Config{
 		MinVersion:             tls.VersionTLS13,
 		GetCertificate:         certHolder.GetCertificate,
@@ -192,43 +193,44 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 	serverTLSConfig.GetConfigForClient = cryptopolicy.ServerConfigForClient(serverTLSConfig, floor)
 
 	rt := &Runtime{
-		provider:                provider,
-		hosts:                   NewHostManager(),
-		bind:                    options.bind,
-		serverTLSConfig:         serverTLSConfig,
-		roots:                   roots,
-		floor:                   floor,
-		forceLegacyCrypto:       options.forceLegacyCrypto,
-		cryptoFatal:             make(chan error, 1),
-		cryptoFloorPollInterval: utils.PositiveOr(options.cryptoFloorPollInterval, cryptoFloorPollInterval),
-		membershipNow:           make(chan struct{}, 1),
-		certHolder:              certHolder,
-		runtimeID:               runtimeID,
-		workloadCertTTL:         options.workloadCertTTL,
-		bootstrapMethod:         bootstrapMethod,
-		bootstrapPSK:            bootstrapPSK,
-		bootstrapJWTConfig:      options.hostBootstrapJWT,
-		hostHealthCheckDeadline: options.hostHealthCheckDeadline,
-		alarmsPollInterval:      options.alarmsPollInterval,
-		providerRequestTimeout:  options.providerRequestTimeout,
-		alarmExecutionTimeout:   options.alarmExecutionTimeout,
-		shutdownGracePeriod:     options.shutdownGracePeriod,
-		registrationTimeout:     options.registrationTimeout,
-		unauthLimiter:           newUnauthHandshakeLimiter(defaultMaxUnauthHandshakes, defaultMaxUnauthHandshakesPerIP),
-		activeAlarms:            make(map[string]struct{}),
-		retryingAlarms:          make(map[string]struct{}),
-		leasedAlarms:            make(map[string]*ref.AlarmLease),
-		activeAlarmActors:       make(map[string]*actorAlarmExecutions),
-		metrics:                 metrics,
-		advertiseAddress:        advertiseAddress,
-		peers:                   newRuntimePeerClient(certHolder, floor, options.logger),
-		log:                     options.logger,
-		clock:                   options.clock,
+		provider:                 provider,
+		hosts:                    NewHostManager(),
+		bind:                     options.bind,
+		serverTLSConfig:          serverTLSConfig,
+		roots:                    roots,
+		floor:                    floor,
+		forceLegacyCrypto:        options.forceLegacyCrypto,
+		floorFatal:               make(chan error, 1),
+		featureFloorPollInterval: utils.PositiveOr(options.featureFloorPollInterval, featureFloorPollInterval),
+		membershipNow:            make(chan struct{}, 1),
+		certHolder:               certHolder,
+		runtimeID:                runtimeID,
+		workloadCertTTL:          options.workloadCertTTL,
+		bootstrapMethod:          bootstrapMethod,
+		bootstrapPSK:             bootstrapPSK,
+		bootstrapJWTConfig:       options.hostBootstrapJWT,
+		hostHealthCheckDeadline:  options.hostHealthCheckDeadline,
+		alarmsPollInterval:       options.alarmsPollInterval,
+		providerRequestTimeout:   options.providerRequestTimeout,
+		alarmExecutionTimeout:    options.alarmExecutionTimeout,
+		shutdownGracePeriod:      options.shutdownGracePeriod,
+		registrationTimeout:      options.registrationTimeout,
+		unauthLimiter:            newUnauthHandshakeLimiter(defaultMaxUnauthHandshakes, defaultMaxUnauthHandshakesPerIP),
+		activeAlarms:             make(map[string]struct{}),
+		retryingAlarms:           make(map[string]struct{}),
+		leasedAlarms:             make(map[string]*ref.AlarmLease),
+		activeAlarmActors:        make(map[string]*actorAlarmExecutions),
+		metrics:                  metrics,
+		advertiseAddress:         advertiseAddress,
+		peers:                    newRuntimePeerClient(certHolder, floor, options.logger),
+		log:                      options.logger,
+		clock:                    options.clock,
 	}
 	rt.serverCertNotAfter.Store(serverCertNotAfter.UnixMilli())
 
-	// Switch credentials as the cluster crypto floor rises
-	floor.Subscribe(rt.onCryptoFloorRaised)
+	// Follow the cluster feature floor as it rises: record the raise, then let each feature react to it
+	floor.Subscribe(rt.onFeatureFloorRaised)
+	floor.Subscribe(rt.applyCryptoFloor)
 
 	// Create the management API server when it is enabled
 	if options.management != nil {
@@ -262,8 +264,11 @@ func (rt *Runtime) Run(parentCtx context.Context) error {
 		return fmt.Errorf("failed to init provider: %w", err)
 	}
 
-	// Join the cluster's crypto floor before serving: record this runtime's membership, so it counts toward the floor, then read the floor and switch credentials if the cluster already switched
-	err = rt.initCryptoFloor(ctx)
+	// Join the cluster feature floor before serving: record this runtime's membership, so it counts toward the floor, then read the floor and follow it
+	if rt.forceLegacyCrypto {
+		rt.log.WarnContext(ctx, "forceLegacyCrypto is set: this runtime keeps the cluster on Ed25519 credentials while it's running; the option is transitional and will be deprecated in a future release")
+	}
+	err = rt.initFeatureFloor(ctx)
 	if err != nil {
 		return err
 	}
@@ -304,10 +309,10 @@ func (rt *Runtime) Run(parentCtx context.Context) error {
 		// Renew the runtime's own server and peer certificate before it expires
 		rt.runServerCertRenewal,
 
-		// Recompute the cluster crypto floor periodically and follow it
-		rt.runCryptoFloor,
+		// Recompute the cluster feature floor periodically and follow it
+		rt.runFeatureFloor,
 
-		// Keep this replica's membership registered, which counts toward the cluster crypto floor and lets other replicas route management requests to it
+		// Keep this replica's membership registered, which counts toward the cluster feature floor and lets other replicas route management requests to it
 		rt.runMembership,
 
 		// Run the actor provider

@@ -2378,23 +2378,23 @@ func (_c *MockActorProvider_QueryJobs_Call) RunAndReturn(run func(ctx context.Co
 	return _c
 }
 
-// RaiseCryptoFloor provides a mock function for the type MockActorProvider
-func (_mock *MockActorProvider) RaiseCryptoFloor(ctx context.Context) (components.CryptoLevel, error) {
+// RaiseFeatureFloor provides a mock function for the type MockActorProvider
+func (_mock *MockActorProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
 	ret := _mock.Called(ctx)
 
 	if len(ret) == 0 {
-		panic("no return value specified for RaiseCryptoFloor")
+		panic("no return value specified for RaiseFeatureFloor")
 	}
 
-	var r0 components.CryptoLevel
+	var r0 components.FeatureLevel
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context) (components.CryptoLevel, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context) (components.FeatureLevel, error)); ok {
 		return returnFunc(ctx)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context) components.CryptoLevel); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context) components.FeatureLevel); ok {
 		r0 = returnFunc(ctx)
 	} else {
-		r0 = ret.Get(0).(components.CryptoLevel)
+		r0 = ret.Get(0).(components.FeatureLevel)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context) error); ok {
 		r1 = returnFunc(ctx)
@@ -2404,18 +2404,18 @@ func (_mock *MockActorProvider) RaiseCryptoFloor(ctx context.Context) (component
 	return r0, r1
 }
 
-// MockActorProvider_RaiseCryptoFloor_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RaiseCryptoFloor'
-type MockActorProvider_RaiseCryptoFloor_Call struct {
+// MockActorProvider_RaiseFeatureFloor_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RaiseFeatureFloor'
+type MockActorProvider_RaiseFeatureFloor_Call struct {
 	*mock.Call
 }
 
-// RaiseCryptoFloor is a helper method to define mock.On call
+// RaiseFeatureFloor is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockActorProvider_Expecter) RaiseCryptoFloor(ctx any) *MockActorProvider_RaiseCryptoFloor_Call {
-	return &MockActorProvider_RaiseCryptoFloor_Call{Call: _e.mock.On("RaiseCryptoFloor", ctx)}
+func (_e *MockActorProvider_Expecter) RaiseFeatureFloor(ctx any) *MockActorProvider_RaiseFeatureFloor_Call {
+	return &MockActorProvider_RaiseFeatureFloor_Call{Call: _e.mock.On("RaiseFeatureFloor", ctx)}
 }
 
-func (_c *MockActorProvider_RaiseCryptoFloor_Call) Run(run func(ctx context.Context)) *MockActorProvider_RaiseCryptoFloor_Call {
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) Run(run func(ctx context.Context)) *MockActorProvider_RaiseFeatureFloor_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -2428,12 +2428,12 @@ func (_c *MockActorProvider_RaiseCryptoFloor_Call) Run(run func(ctx context.Cont
 	return _c
 }
 
-func (_c *MockActorProvider_RaiseCryptoFloor_Call) Return(cryptoLevel components.CryptoLevel, err error) *MockActorProvider_RaiseCryptoFloor_Call {
-	_c.Call.Return(cryptoLevel, err)
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) Return(featureLevel components.FeatureLevel, err error) *MockActorProvider_RaiseFeatureFloor_Call {
+	_c.Call.Return(featureLevel, err)
 	return _c
 }
 
-func (_c *MockActorProvider_RaiseCryptoFloor_Call) RunAndReturn(run func(ctx context.Context) (components.CryptoLevel, error)) *MockActorProvider_RaiseCryptoFloor_Call {
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) RunAndReturn(run func(ctx context.Context) (components.FeatureLevel, error)) *MockActorProvider_RaiseFeatureFloor_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -51,17 +51,17 @@ Key exchange uses a standardized hybrid of a classical and a post-quantum algori
 
 Francis doesn't resume TLS sessions on any internal connection, so every connection authenticates with the credentials the cluster currently allows.
 
-### Crypto levels
+### Feature levels
 
-Every runtime and host reports a **crypto level**, and the cluster records the lowest level among its live members as its **crypto floor**. The floor never decreases.
+The switch uses the cluster's [feature levels](/docs/deploying-the-runtime#upgrading): every runtime and host reports a level, and the cluster records the lowest level among its live members as its **feature floor**, which never decreases. Levels 2 and 3 belong to the switch:
 
-| Level | Meaning |
+| Level | Credentials |
 | --- | --- |
 | 1 | Presents and trusts Ed25519 only. Releases before this one, members with `forceLegacyCrypto` set, and remote hosts that don't pin an ML-DSA-87 root are at this level. |
 | 2 | Trusts the ML-DSA-87 roots and still presents Ed25519. Upgraded runtimes and local hosts, which derive the roots from their PSKs, and remote hosts that pin an ML-DSA-87 root start here. |
 | 3 | Presents ML-DSA-87 on every credential. |
 
-The [dashboard](/docs/dashboard) shows each host's and runtime's level and the cluster floor, which the [management API](/docs/management-api) also returns. Runtimes export the floor as the `francis.runtime.crypto.floor` metric, and count host sessions by key exchange group, certificate algorithm, and protocol version in `francis.runtime.host.sessions`.
+The [dashboard](/docs/dashboard) shows each host's and runtime's level and the floor, which the [management API](/docs/management-api) also returns. Runtimes export the floor as the `francis.runtime.feature.floor` metric, and count host sessions by key exchange group, certificate algorithm, and protocol version in `francis.runtime.host.sessions`.
 
 ### How the switch happens
 
@@ -82,7 +82,7 @@ A new cluster has no members at a lower level, so it reaches level 3 as soon as 
 3. **Watch the switch.** Members at level 1 hold the floor: hosts and runtimes that still run the previous release, remote hosts missing the ML-DSA-87 pin, and members with `forceLegacyCrypto` set. Once none is left, the floor rises to 2, members convert, and the floor reaches 3.
 4. **Harden.** Remove the Ed25519 roots from the pinned CA of your remote hosts, and unset `forceLegacyCrypto` wherever you set it.
 
-The floor rises as soon as every live member is ready, so a member that's offline during the switch can't join afterwards unless it's upgraded and pins the ML-DSA-87 root. If the whole cluster restarts at once, or an old remote host is temporarily offline and must rejoin, set `forceLegacyCrypto` on the runtimes (in their [configuration](/docs/deploying-the-runtime#configuration-reference)) or local hosts (`local.WithForceLegacyCrypto(true)`) for the duration of the upgrade. A member with `forceLegacyCrypto` set reports level 1, which holds the floor at 1 while it runs. It can't reverse a switch that already happened: once the floor is 2 or higher, a host with the option set is rejected, and a runtime with it set refuses to start. Remote hosts have the same option, `remote.WithForceLegacyCrypto(true)`. `forceLegacyCrypto` is transitional and will be deprecated in a future release.
+The floor rises as soon as every live member is ready, so a member that's offline during the switch can't join afterwards unless it's upgraded and pins the ML-DSA-87 root. If the whole cluster restarts at once, or an old remote host is temporarily offline and must rejoin, set `forceLegacyCrypto` on the runtimes (in their [configuration](/docs/deploying-the-runtime#configuration-reference)) or local hosts (`local.WithForceLegacyCrypto(true)`) for the duration of the upgrade. A member with `forceLegacyCrypto` set reports level 1, which holds the floor at 1 while it runs, and with it every later feature level too. It can't reverse a switch that already happened: once the floor is 2 or higher, a host with the option set is rejected, and a runtime with it set refuses to start. Remote hosts have the same option, `remote.WithForceLegacyCrypto(true)`. `forceLegacyCrypto` is transitional and will be deprecated in a future release.
 
 ### After the switch
 
@@ -90,11 +90,11 @@ A remote host drops its Ed25519 trust in memory once the cluster retires Ed25519
 
 ### Downgrades are unsupported
 
-Once the floor reaches 2, you can't downgrade runtimes or hosts to a release without crypto levels. Those releases don't follow the floor, so Francis refuses their writes to the data store from then on: a downgraded runtime can't register hosts or renew its membership, and the health checks of its hosts fail, so they drop out within one health check deadline. Before the floor reaches 2, downgrading is safe.
+Once the floor reaches 2, you can't downgrade runtimes or hosts to a release without feature levels. Those releases don't follow the floor, so Francis refuses their writes to the data store from then on: a downgraded runtime can't register hosts or renew its membership, and the health checks of its hosts fail, so they drop out within one health check deadline. Before the floor reaches 2, downgrading is safe.
 
 ### Bootstrap tokens
 
-The [JWT bootstrap](#host-bootstrap) method accepts the signing algorithms of your token issuer, such as RS256, ES256, or EdDSA, at every crypto level, since Francis doesn't control the issuer. Admission with JWT bootstrap is therefore only as strong as your issuer's signature algorithm, even after the switch. The proof that binds a token to the host's TLS session is signed with the host's own ML-DSA-87 key. PSK bootstrap relies only on symmetric cryptography (HMAC-SHA256 over 32-byte keys), which keeps about 128-bit security against quantum search.
+The [JWT bootstrap](#host-bootstrap) method accepts the signing algorithms of your token issuer, such as RS256, ES256, or EdDSA, at every feature level, since Francis doesn't control the issuer. Admission with JWT bootstrap is therefore only as strong as your issuer's signature algorithm, even after the switch. The proof that binds a token to the host's TLS session is signed with the host's own ML-DSA-87 key. PSK bootstrap relies only on symmetric cryptography (HMAC-SHA256 over 32-byte keys), which keeps about 128-bit security against quantum search.
 
 ## Key rotation
 

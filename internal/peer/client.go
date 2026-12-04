@@ -48,7 +48,7 @@ type ClientConfig struct {
 	// PeerID returns the identity of a peer from its certificate, which defaults to the host identity
 	// Runtime replicas set it to the runtime identity to reach each other's peer endpoint
 	PeerID func(cert *x509.Certificate) (string, error)
-	// TLSPolicy, when set, adjusts the TLS configuration of each new connection at dial time, which is how the offered key exchange groups follow the cluster crypto floor
+	// TLSPolicy, when set, adjusts the TLS configuration of each new connection at dial time, which is how the offered key exchange groups follow the cluster feature floor
 	TLSPolicy func(*tls.Config) *tls.Config
 }
 
@@ -477,7 +477,7 @@ func (c *Client) dial(ctx context.Context, address string) (*webtransport.Sessio
 }
 
 // DropSessions closes every pooled session, so the next call to each peer dials a new one
-// Members call it when the cluster crypto floor retires Ed25519, so no connection authenticated with it outlives the switch
+// Members call it when the cluster feature floor retires Ed25519, so no connection authenticated with it outlives the switch
 func (c *Client) DropSessions() {
 	c.sessionsMu.Lock()
 	toClose := make([]*webtransport.Session, 0, len(c.sessions))

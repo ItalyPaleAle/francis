@@ -21,7 +21,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
-	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/legacycrypto"
 	"github.com/italypaleale/francis/internal/ref"
@@ -166,7 +166,7 @@ func newReconnectingClient(t *testing.T, addr string, cfg runtimeClientConfig) *
 	cfg.addresses = []string{addr}
 	cfg.peerAddress = "127.0.0.1:7010"
 	cfg.actorTypes = []protocol.ActorHostType{{ActorType: "T", IdleTimeoutMs: 60000}}
-	cfg.tlsConfig = hosttls.RuntimeClientTLSConfig(holder, cryptopolicy.NewFloor())
+	cfg.tlsConfig = hosttls.RuntimeClientTLSConfig(holder, featurelevel.NewFloor())
 	cfg.holder = holder
 	cfg.minBackoff = 20 * time.Millisecond
 	cfg.maxBackoff = 50 * time.Millisecond

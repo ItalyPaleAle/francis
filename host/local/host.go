@@ -28,6 +28,7 @@ import (
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
 	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/peer"
@@ -106,12 +107,12 @@ type Host struct {
 
 	// roots holds the cluster roots of both algorithms derived from the runtime PSKs, index 0 of each being the primary used to self-issue this host's certificate
 	roots *cryptopolicy.Roots
-	// floor tracks the cluster crypto floor, which decides the credentials this host presents and trusts
-	floor *cryptopolicy.Floor
-	// forceLegacyCrypto keeps the host at crypto level 1, which holds the cluster floor at 1 while it's live
+	// floor tracks the cluster feature floor, which decides the features this host uses, such as the credentials it presents and trusts
+	floor *featurelevel.Floor
+	// forceLegacyCrypto keeps the host on Ed25519 credentials at feature level 1, which holds the cluster floor at 1 while it's live
 	forceLegacyCrypto bool
-	// cryptoFatal receives an error when the host can no longer follow the floor, which stops it
-	cryptoFatal chan error
+	// floorFatal receives an error when the host can no longer follow the floor, which stops it
+	floorFatal chan error
 	// holder stores this host's self-issued workload certificate and the trust bundle, read live by the peer TLS configs
 	holder *certholder.Holder
 	// selfCertMu serializes issuing this host's certificate between the periodic renewal and a floor raise
@@ -227,7 +228,7 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 	}
 
 	// The holder starts with the trust bundle, and this host's certificate is self-issued once its ID is known at registration
-	floor := cryptopolicy.NewFloor()
+	floor := featurelevel.NewFloor()
 	holder := certholder.New(nil, roots.Pool(floor.Get()))
 
 	// Create the host
@@ -237,7 +238,7 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 		roots:                  roots,
 		floor:                  floor,
 		forceLegacyCrypto:      options.ForceLegacyCrypto,
-		cryptoFatal:            make(chan error, 1),
+		floorFatal:             make(chan error, 1),
 		holder:                 holder,
 		activeAlarms:           map[string]struct{}{},
 		retryingAlarms:         map[string]struct{}{},
@@ -294,8 +295,9 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 		MaxRequestBodySize:        options.MaxRequestBodySize,
 	})
 
-	// Switch credentials as the cluster crypto floor rises
-	floor.Subscribe(h.onCryptoFloorRaised)
+	// Follow the cluster feature floor as it rises: log the raise, then let each feature react to it
+	floor.Subscribe(h.onFeatureFloorRaised)
+	floor.Subscribe(h.applyCryptoFloor)
 
 	// Create the management API server when it is enabled
 	if options.Management != nil {
@@ -365,29 +367,31 @@ func (h *Host) Run(parentCtx context.Context) error {
 		return fmt.Errorf("failed to init provider: %w", err)
 	}
 
-	// Read the cluster crypto floor first, so the host registers at the level it will present
+	// Read the cluster feature floor and follow it first, so the host registers at the level it reports under that floor
+	if h.forceLegacyCrypto {
+		h.logSource.WarnContext(ctx, "forceLegacyCrypto is set: this host keeps the cluster on Ed25519 credentials while it's running; the option is transitional and will be deprecated in a future release")
+	}
 	floorCtx, floorCancel := context.WithTimeout(parentCtx, h.providerRequestTimeout)
-	floor, err := h.actorProvider.RaiseCryptoFloor(floorCtx)
+	floor, err := h.actorProvider.RaiseFeatureFloor(floorCtx)
 	floorCancel()
 	if err != nil {
-		return fmt.Errorf("failed to read the cluster crypto floor: %w", err)
+		return fmt.Errorf("failed to read the cluster feature floor: %w", err)
 	}
-	if !h.forceLegacyCrypto {
-		h.floor.Observe(floor)
-	} else {
-		h.logSource.WarnContext(ctx, "forceLegacyCrypto is set: this host keeps the cluster on Ed25519 credentials while it's running; the option is transitional and will be deprecated in a future release")
+	err = h.followFeatureFloor(floor)
+	if err != nil {
+		return fmt.Errorf("failed to join the cluster: %w", err)
 	}
 
 	// Register the host
 	registerCtx, registerCancel := context.WithTimeout(parentCtx, h.providerRequestTimeout)
 	res, err := h.actorProvider.RegisterHost(registerCtx, components.RegisterHostReq{
-		Address:     h.address,
-		ActorTypes:  h.core.RegisteredActorTypes(),
-		CryptoLevel: h.cryptoLevel(),
+		Address:      h.address,
+		ActorTypes:   h.core.RegisteredActorTypes(),
+		FeatureLevel: h.featureLevel(),
 	})
 	registerCancel()
-	if errors.Is(err, components.ErrCryptoLevelBelowFloor) && h.forceLegacyCrypto {
-		return fmt.Errorf("failed to register actor host: forceLegacyCrypto is set, but the cluster has already started switching to ML-DSA-87 credentials, which can't be reversed: unset forceLegacyCrypto: %w", err)
+	if errors.Is(err, components.ErrFeatureLevelBelowFloor) && h.forceLegacyCrypto {
+		return fmt.Errorf("failed to register actor host: %w: %w", errForceLegacyCrypto, err)
 	} else if err != nil {
 		return fmt.Errorf("failed to register actor host: %w", err)
 	}
@@ -405,8 +409,9 @@ func (h *Host) Run(parentCtx context.Context) error {
 	h.selfCertNotAfter = certNotAfter
 
 	// Follow the floor the registration reported, which may have just been raised
-	if !h.forceLegacyCrypto {
-		h.floor.Observe(res.CryptoFloor)
+	err = h.followFeatureFloor(res.FeatureFloor)
+	if err != nil {
+		return fmt.Errorf("failed to join the cluster: %w", err)
 	}
 
 	h.log.InfoContext(ctx, "Registered actor host", slog.String("address", h.address))
@@ -487,8 +492,8 @@ func (h *Host) Run(parentCtx context.Context) error {
 		// Stop the host if health checks, which run on their own context, fail
 		watchHealthChecks,
 
-		// Stop the host if it can no longer follow the cluster crypto floor
-		h.watchCryptoFatal,
+		// Stop the host if it can no longer follow the cluster feature floor
+		h.watchFloorFatal,
 
 		// Run the alarm fetcher in background
 		h.runAlarmFetcher,
@@ -703,7 +708,7 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 				rErr = h.actorProvider.UpdateActorHost(ctx, hostID, components.UpdateActorHostReq{
 					UpdateLastHealthCheck: true,
 					Retry:                 policy.Attempts() > 0,
-					CryptoLevel:           h.cryptoLevel(),
+					FeatureLevel:          h.featureLevel(),
 				})
 				switch {
 				case errors.Is(rErr, components.ErrHostUnregistered):
@@ -722,8 +727,8 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 				return fmt.Errorf("failed to perform health check: %w", err)
 			}
 
-			// Recompute the cluster crypto floor after each health check, since a crashed host doesn't unregister and nothing else would raise it
-			h.refreshCryptoFloor(parentCtx)
+			// Recompute the cluster feature floor after each health check, since a crashed host doesn't unregister and nothing else would raise it
+			h.refreshFeatureFloor(parentCtx)
 		case <-parentCtx.Done():
 			// Stop when the context is canceled
 			return parentCtx.Err()

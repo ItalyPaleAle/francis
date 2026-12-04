@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest'
 import {
     formatBounded,
     formatCapacity,
-    formatCryptoLevel,
     formatDuration,
+    formatFeatureLevel,
+    formatHostsBelowLevel,
     formatJobRetention,
     formatRelative,
     formatRetention,
@@ -64,12 +65,26 @@ describe('formatDuration', () => {
     })
 })
 
-describe('formatCryptoLevel', () => {
-    it('names the credentials of each level', () => {
-        expect(formatCryptoLevel(1)).toBe('Ed25519')
-        expect(formatCryptoLevel(2)).toBe('Trusts ML-DSA-87')
-        expect(formatCryptoLevel(3)).toBe('ML-DSA-87')
-        expect(formatCryptoLevel(4)).toBe('Level 4')
+describe('formatFeatureLevel', () => {
+    it('names the feature each level introduced', () => {
+        expect(formatFeatureLevel(1)).toBe('Baseline')
+        expect(formatFeatureLevel(2)).toBe('Trusts ML-DSA-87')
+        expect(formatFeatureLevel(3)).toBe('ML-DSA-87')
+    })
+
+    it('falls back to the number for levels of newer releases', () => {
+        expect(formatFeatureLevel(4)).toBe('Level 4')
+    })
+})
+
+describe('formatHostsBelowLevel', () => {
+    it('lists the hosts below a level in order, skipping empty levels', () => {
+        expect(formatHostsBelowLevel({ '3': 5, '2': 1, '1': 2 }, 3)).toBe('2 hosts at level 1, 1 at level 2')
+        expect(formatHostsBelowLevel({ '1': 0, '2': 1, '3': 4 }, 3)).toBe('1 host at level 2')
+    })
+
+    it('is empty when every host is at the level', () => {
+        expect(formatHostsBelowLevel({ '1': 0, '2': 0, '3': 4 }, 3)).toBe('')
     })
 })
 

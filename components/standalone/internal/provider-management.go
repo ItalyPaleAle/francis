@@ -199,7 +199,7 @@ func (p *Provider) hostDetails(h *Host, counts map[HostActorTypeKey]int) compone
 		SessionID:       h.SessionID,
 		RuntimeID:       h.RuntimeID,
 		Draining:        h.Draining,
-		CryptoLevel:     h.CryptoLevel.Normalize(),
+		FeatureLevel:    h.FeatureLevel.Normalize(),
 		ActorTypes:      make([]components.HostActorTypeDetails, len(hats)),
 	}
 	for i, hat := range hats {
@@ -494,7 +494,7 @@ func (p *Provider) RegisterRuntime(_ context.Context, req components.RegisterRun
 		Address:       req.Address,
 		LastHeartbeat: now,
 		ExpiresAt:     now.Add(req.TTL),
-		CryptoLevel:   req.CryptoLevel.Normalize(),
+		FeatureLevel:  req.FeatureLevel.Normalize(),
 	}
 	return nil
 }
@@ -509,11 +509,11 @@ func (p *Provider) UnregisterRuntime(ctx context.Context, runtimeID string, addr
 	}
 	p.runtimesMu.Unlock()
 
-	// Removing a runtime can raise the cluster crypto floor
+	// Removing a runtime can raise the cluster feature floor
 	// The removal already happened, so a failure here is only logged, and the next periodic recompute catches up
-	_, err := p.RaiseCryptoFloor(ctx)
+	_, err := p.RaiseFeatureFloor(ctx)
 	if err != nil {
-		p.Log.WarnContext(ctx, "Failed to recompute the cluster crypto floor after unregistering a runtime", slog.Any("error", err))
+		p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a runtime", slog.Any("error", err))
 	}
 	return nil
 }
