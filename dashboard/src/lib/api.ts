@@ -5,6 +5,7 @@ import type {
     ActorStateItem,
     ActorTypes,
     Alarm,
+    ClusterCA,
     ClusterSummary,
     ControlAction,
     ControlResponse,
@@ -246,6 +247,10 @@ export function getClusterSummary(signal?: AbortSignal) {
 
 export function listRuntimes(signal?: AbortSignal) {
     return request<Page<Runtime>>('/runtimes', { signal })
+}
+
+export function getClusterCA(signal?: AbortSignal) {
+    return request<ClusterCA>('/cluster/ca', { signal })
 }
 
 export function listHosts(params: { state?: HostState; cursor?: string; limit?: number }, signal?: AbortSignal) {

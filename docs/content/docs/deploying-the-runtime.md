@@ -266,7 +266,9 @@ docker run --rm \
 
 Pass the PEM output to the worker via `remote.WithPinnedCA(caPEM)`. Pinning is strongly recommended — especially with JWT bootstrap, where a bearer token would otherwise be exposed to a meddler-in-the-middle on the first connection. Only use `remote.WithUnsafeNoPinnedCA()` for local testing.
 
-The output contains two roots per runtime PSK, each preceded by a comment line naming its algorithm: the post-quantum ML-DSA-87 root first, followed by the legacy Ed25519 root. New clusters use ML-DSA-87 immediately, so pin only the ML-DSA-87 roots. When upgrading an existing cluster, pin both until the migration completes, then remove the Ed25519 roots. Any worker that does not pin an ML-DSA-87 root holds the cluster on Ed25519. See [Post-quantum credentials](/docs/security#post-quantum-credentials).
+The output contains two roots per runtime PSK, each preceded by a comment line with its algorithm and SHA-256 fingerprint (in the format `openssl x509 -fingerprint -sha256` prints): the post-quantum ML-DSA-87 root first, followed by the legacy Ed25519 root. New clusters use ML-DSA-87 immediately, so pin only the ML-DSA-87 roots. When upgrading an existing cluster, pin both until the migration completes, then remove the Ed25519 roots. Any worker that does not pin an ML-DSA-87 root holds the cluster on Ed25519. See [Post-quantum credentials](/docs/security#post-quantum-credentials).
+
+The [dashboard](/docs/dashboard) shows the same roots on its **Runtimes** page, with their fingerprints and the bundle to pin. Don't use this when connecting to the management API over plain HTTP from another machine: use `print-ca` in that case, or connect over HTTPS.
 
 ## Connecting workers
 

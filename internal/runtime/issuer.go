@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
@@ -50,6 +51,10 @@ func resolveBootstrap(options *runtimeOptions) (method string, psk *bootstrapaut
 type LabeledRoot struct {
 	Algorithm ca.Algorithm
 	PEM       []byte
+	// Fingerprint is the certificate's SHA-256 fingerprint, in the format openssl x509 -fingerprint -sha256 prints
+	Fingerprint string
+	// Primary is true for the root derived from the first runtime PSK, which issues new certificates of its algorithm
+	Primary bool
 }
 
 // CABundlePEM derives the cluster roots of both algorithms from the given runtime PSKs and returns them labeled, ML-DSA-87 first
@@ -59,14 +64,35 @@ func CABundlePEM(psks ...[]byte) ([]LabeledRoot, error) {
 	if err != nil {
 		return nil, err
 	}
+	return labelRoots(roots), nil
+}
 
+// labelRoots lists the roots of both algorithms, ML-DSA-87 first and each algorithm's primary root first
+// print-ca and the management API both list the roots this way, so they show the same roots in the same order
+func labelRoots(roots *cryptopolicy.Roots) []LabeledRoot {
 	out := make([]LabeledRoot, 0, len(roots.MLDSA87)+len(roots.Ed25519))
 	for _, alg := range []ca.Algorithm{ca.AlgorithmMLDSA87, ca.AlgorithmEd25519} {
-		for _, p := range roots.BundlePEM(alg) {
-			out = append(out, LabeledRoot{Algorithm: alg, PEM: p})
+		for i, c := range roots.CAs(alg) {
+			out = append(out, LabeledRoot{
+				Algorithm:   alg,
+				PEM:         c.CertPEM(),
+				Fingerprint: c.Fingerprint(),
+				Primary:     i == 0,
+			})
 		}
 	}
-	return out, nil
+	return out
+}
+
+// FormatCABundle returns roots as a PEM bundle, each preceded by a comment line with its algorithm and fingerprint, which PEM parsers ignore
+// It's the output of print-ca, and the bundle the management API offers to pin
+func FormatCABundle(roots []LabeledRoot) []byte {
+	var b bytes.Buffer
+	for _, r := range roots {
+		fmt.Fprintf(&b, "# %s, SHA-256 fingerprint %s\n", r.Algorithm, r.Fingerprint)
+		b.Write(r.PEM)
+	}
+	return b.Bytes()
 }
 
 // mintServerCert generates a key pair of the given algorithm for the runtime server and signs a workload certificate for it with that algorithm's primary CA

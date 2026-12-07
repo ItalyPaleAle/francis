@@ -269,3 +269,74 @@ func countWorkflowInstances(ctx context.Context, provider components.ManagementP
 
 	return counts, nil
 }
+
+// clusterCAJSON is the cluster CA that remote hosts pin
+//
+//	@Description	The root certificates of the cluster CA, which remote hosts pin with `remote.WithPinnedCA` to trust the runtimes on their first connection.
+//	@Description	They're derived from the runtime PSKs, and are the same roots `francis print-ca` prints.
+type clusterCAJSON struct {
+	// The PEM bundle to pin: every root that isn't retired, each preceded by a comment line with its algorithm and fingerprint, as `francis print-ca` prints them
+	Bundle string `json:"bundle"`
+	// Every root of the cluster CA, ML-DSA-87 first, in the order `francis print-ca` prints them
+	Roots []caRootJSON `json:"roots"`
+} //	@name	ClusterCA
+
+// caRootJSON is a root certificate of the cluster CA
+type caRootJSON struct {
+	// The root's signature algorithm
+	Algorithm string `json:"algorithm" enums:"ML-DSA-87,Ed25519"`
+	// SHA-256 fingerprint of the certificate, in the format `openssl x509 -fingerprint -sha256` prints
+	Fingerprint string `json:"fingerprint"`
+	// True for the root derived from the first runtime PSK, which issues new certificates of its algorithm
+	Primary bool `json:"primary"`
+	// True for an Ed25519 root once the cluster has retired Ed25519 at feature level 2, which remote hosts should stop pinning
+	Retired bool `json:"retired"`
+	// The PEM-encoded certificate
+	PEM string `json:"pem"`
+} //	@name	CARoot
+
+// handleClusterCA serves GET /api/v1/cluster/ca
+//
+//	@Summary			Get the cluster CA to pin
+//	@ID					getClusterCA
+//	@Description		Requires scope `cluster:read`.
+//	@Description
+//	@Description		Returns the root certificates that remote hosts pin with `remote.WithPinnedCA` to verify the runtime on their first connection, and `bundle`, the PEM bundle to pin.
+//	@Description		Anyone who can tamper with the response can make hosts trust a CA of their choosing, so only fetch it over HTTPS or from the same machine, or use `francis print-ca`, which derives the same roots from the runtime PSKs offline.
+//	@Description		In the local topology no host pins a root, and the endpoint returns `404 notApplicable`.
+//	@Tags				Cluster
+//	@Security			bearerAuth
+//	@x-required-scope	"cluster:read"
+//	@Produce			json
+//	@Success			200	{object}	clusterCAJSON		"The cluster CA"
+//	@Failure			401	{object}	apiError			"`unauthorized`: the bearer token is missing or unknown"
+//	@Failure			403	{object}	apiError			"`forbidden`: the token does not grant the scope the route requires"
+//	@Failure			404	{object}	apiError			"`notApplicable`: no host pins a root in the local topology"
+//	@Failure			500	{object}	apiError			"`internal`: an unexpected server error"
+//	@Failure			504	{object}	apiError			"`timeout`: the request timed out; retryable"
+//	@Header				all	{string}	X-Request-Id		"A unique ID assigned to the request, also returned as requestId in error bodies and recorded in audit logs"
+//	@Header				401	{string}	WWW-Authenticate	"Always Bearer realm="francis-management" when the token is missing or unknown"
+//	@Router				/api/v1/cluster/ca [get]
+func (s *Server) handleClusterCA(w http.ResponseWriter, r *http.Request) *apiError {
+	ca, err := s.backend.ClusterCA(r.Context())
+	if err != nil {
+		return s.fail(r, "failed to read the cluster CA", err)
+	}
+
+	res := clusterCAJSON{
+		Bundle: string(ca.Bundle),
+		Roots:  make([]caRootJSON, len(ca.Roots)),
+	}
+	for i, root := range ca.Roots {
+		res.Roots[i] = caRootJSON{
+			Algorithm:   root.Algorithm,
+			Fingerprint: root.Fingerprint,
+			Primary:     root.Primary,
+			Retired:     root.Retired,
+			PEM:         string(root.PEM),
+		}
+	}
+
+	writeJSON(w, http.StatusOK, res)
+	return nil
+}

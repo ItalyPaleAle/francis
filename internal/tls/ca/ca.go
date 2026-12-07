@@ -262,6 +262,22 @@ func (c *CA) CertPEM() []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.certDER})
 }
 
+// Fingerprint returns the SHA-256 fingerprint of the CA certificate as uppercase hex pairs separated by colons
+// It's the format openssl x509 -fingerprint -sha256 prints, so operators can compare a pinned root against one they read elsewhere
+func (c *CA) Fingerprint() string {
+	sum := sha256.Sum256(c.certDER)
+
+	var b strings.Builder
+	b.Grow(len(sum) * 3)
+	for i, v := range sum {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		fmt.Fprintf(&b, "%02X", v)
+	}
+	return b.String()
+}
+
 // IssueWorkloadCert signs a short-lived leaf certificate for the given SPIFFE URI and public key
 // The leaf carries both server and client auth EKU so a host can use one certificate as both peer server and peer client
 func (c *CA) IssueWorkloadCert(spiffeURI *url.URL, pub crypto.PublicKey, ttl time.Duration) ([]byte, error) {

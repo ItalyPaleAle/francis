@@ -75,6 +75,24 @@ export interface Runtime {
     expiresAt: string
 }
 
+// The cluster CA that remote hosts pin to trust the runtimes, from GET /cluster/ca
+export interface ClusterCA {
+    // The PEM bundle to pin: every root that isn't retired, each preceded by a comment line, as print-ca prints them
+    bundle: string
+    roots: CARoot[]
+}
+
+export interface CARoot {
+    algorithm: 'ML-DSA-87' | 'Ed25519'
+    // SHA-256 fingerprint as uppercase hex pairs separated by colons, as openssl prints it
+    fingerprint: string
+    // The root derived from the first runtime PSK, which issues new certificates of its algorithm
+    primary: boolean
+    // An Ed25519 root the cluster no longer trusts, which remote hosts should stop pinning
+    retired: boolean
+    pem: string
+}
+
 export type HostState = 'connected' | 'draining' | 'unreachable'
 
 export interface Host {

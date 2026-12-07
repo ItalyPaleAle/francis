@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/protocol"
 )
 
@@ -297,6 +299,33 @@ func (b *managementBackend) Runtimes(ctx context.Context) ([]management.RuntimeS
 		})
 	}
 	wg.Wait()
+
+	return res, nil
+}
+
+// ClusterCA returns the roots this replica derived from the runtime PSKs, in the order print-ca prints them
+func (b *managementBackend) ClusterCA(context.Context) (management.ClusterCA, error) {
+	retireLegacy := b.rt.floor.Get() >= featurelevels.PQ()
+
+	roots := labelRoots(b.rt.roots)
+	res := management.ClusterCA{
+		Roots: make([]management.CARoot, len(roots)),
+	}
+	pinned := make([]LabeledRoot, 0, len(roots))
+	for i, r := range roots {
+		retired := retireLegacy && r.Algorithm == ca.AlgorithmEd25519
+		res.Roots[i] = management.CARoot{
+			Algorithm:   string(r.Algorithm),
+			PEM:         r.PEM,
+			Fingerprint: r.Fingerprint,
+			Primary:     r.Primary,
+			Retired:     retired,
+		}
+		if !retired {
+			pinned = append(pinned, r)
+		}
+	}
+	res.Bundle = FormatCABundle(pinned)
 
 	return res, nil
 }

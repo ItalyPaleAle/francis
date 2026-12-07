@@ -34,6 +34,7 @@ var protectedRoutes = []struct {
 }{
 	{http.MethodGet, "/api/v1/token"},
 	{http.MethodGet, "/api/v1/cluster/summary"},
+	{http.MethodGet, "/api/v1/cluster/ca"},
 	{http.MethodGet, "/api/v1/runtimes"},
 	{http.MethodGet, "/api/v1/hosts"},
 	{http.MethodGet, "/api/v1/hosts/h1"},

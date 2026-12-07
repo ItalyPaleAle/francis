@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/italypaleale/francis/builtin/workflow"
 	"github.com/italypaleale/francis/components"
@@ -88,5 +89,38 @@ func TestClusterSummaryCounts(t *testing.T) {
 		ts.provider.EXPECT().CountJobs(mock.Anything, mock.Anything).Return(0, errors.New("database is down")).Once()
 
 		decodeError(t, ts.do(t, http.MethodGet, "/api/v1/cluster/summary", testReadOnlyToken, ""), http.StatusInternalServerError, CodeInternal)
+	})
+}
+
+func TestClusterCA(t *testing.T) {
+	t.Run("returns the roots and the bundle to pin", func(t *testing.T) {
+		ts := newTestServer(t)
+		ts.backend.clusterCA = ClusterCA{
+			Roots: []CARoot{
+				{Algorithm: "ML-DSA-87", PEM: []byte("pq-pem\n"), Fingerprint: "AA:BB", Primary: true},
+				{Algorithm: "Ed25519", PEM: []byte("ed-pem\n"), Fingerprint: "CC:DD", Primary: true, Retired: true},
+			},
+			Bundle: []byte("# ML-DSA-87, SHA-256 fingerprint AA:BB\npq-pem\n"),
+		}
+
+		res := decodeJSON(t, ts.do(t, http.MethodGet, "/api/v1/cluster/ca", testReadOnlyToken, ""), http.StatusOK)
+		assert.Equal(t, "# ML-DSA-87, SHA-256 fingerprint AA:BB\npq-pem\n", res["bundle"])
+		roots := arr(t, res["roots"])
+		require.Len(t, roots, 2)
+		assert.Equal(t, map[string]any{
+			"algorithm":   "ML-DSA-87",
+			"fingerprint": "AA:BB",
+			"primary":     true,
+			"retired":     false,
+			"pem":         "pq-pem\n",
+		}, obj(t, roots[0]))
+		assert.Equal(t, true, obj(t, roots[1])["retired"])
+	})
+
+	t.Run("is not applicable in the local topology", func(t *testing.T) {
+		ts := newTestServer(t)
+		ts.backend.clusterCAErr = ErrNotApplicable
+
+		decodeError(t, ts.do(t, http.MethodGet, "/api/v1/cluster/ca", testReadOnlyToken, ""), http.StatusNotFound, CodeNotApplicable)
 	})
 }

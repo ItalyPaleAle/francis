@@ -99,3 +99,8 @@ func (b *managementBackend) DispatchJob(ctx context.Context, aRef ref.AlarmRef, 
 func (b *managementBackend) Runtimes(context.Context) ([]management.RuntimeStatus, error) {
 	return nil, management.ErrNotApplicable
 }
+
+// ClusterCA is not applicable in the local topology, where hosts derive the roots from the runtime PSKs and no host pins one
+func (b *managementBackend) ClusterCA(context.Context) (management.ClusterCA, error) {
+	return management.ClusterCA{}, management.ErrNotApplicable
+}

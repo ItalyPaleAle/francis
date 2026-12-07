@@ -1,0 +1,2 @@
+# PEM files are compared byte for byte by golden tests, so they keep LF line endings on every checkout, including Windows ones that convert to CRLF
+*.pem text eol=lf

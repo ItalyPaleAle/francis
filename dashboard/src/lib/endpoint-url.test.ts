@@ -1,5 +1,26 @@
 import { describe, expect, it } from 'vitest'
-import { endpointOrigin } from './endpoint-url'
+import { endpointOrigin, plainHTTPToRemote } from './endpoint-url'
+
+describe('plainHTTPToRemote', () => {
+    it('flags plain HTTP to another machine', () => {
+        expect(plainHTTPToRemote('http://10.0.0.5:7401')).toBe(true)
+        expect(plainHTTPToRemote('http://francis.example.com')).toBe(true)
+        expect(plainHTTPToRemote('http://[fd00::1]:7401')).toBe(true)
+    })
+
+    it('allows HTTPS and this machine', () => {
+        expect(plainHTTPToRemote('https://10.0.0.5:7401')).toBe(false)
+        expect(plainHTTPToRemote('http://localhost:7401')).toBe(false)
+        expect(plainHTTPToRemote('http://dashboard.localhost:7401')).toBe(false)
+        expect(plainHTTPToRemote('http://127.0.0.1:7401')).toBe(false)
+        expect(plainHTTPToRemote('http://127.1.2.3')).toBe(false)
+        expect(plainHTTPToRemote('http://[::1]:7401')).toBe(false)
+    })
+
+    it("doesn't flag an origin it can't parse", () => {
+        expect(plainHTTPToRemote('')).toBe(false)
+    })
+})
 
 describe('endpointOrigin', () => {
     it('takes a URL as-is', () => {

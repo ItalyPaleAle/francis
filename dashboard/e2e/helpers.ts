@@ -125,9 +125,10 @@ export function heading(page: Page) {
 }
 
 // columnCell returns the cell of a table row under the column with the given header, for values that carry no label of their own
+// It reads the headers of the row's own table, so pages with several tables work too
 // The table must have rendered before calling it, since it reads the headers once
-export async function columnCell(page: Page, row: Locator, header: string): Promise<Locator> {
-    const headers = await page.getByRole('columnheader').allTextContents()
+export async function columnCell(row: Locator, header: string): Promise<Locator> {
+    const headers = await row.locator('xpath=ancestor::table[1]').getByRole('columnheader').allTextContents()
     const index = headers.findIndex((h) => h.trim() === header)
     if (index < 0) {
         throw new Error(`no column with header "${header}"`)

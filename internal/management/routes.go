@@ -53,6 +53,7 @@ func (s *Server) routes() http.Handler {
 
 	// Cluster
 	handle(api, http.MethodGet, "/cluster/summary", s.handleClusterSummary, s.middlewareRequireScope(ScopeClusterRead))
+	handle(api, http.MethodGet, "/cluster/ca", s.handleClusterCA, s.middlewareRequireScope(ScopeClusterRead))
 	handle(api, http.MethodGet, "/runtimes", s.handleListRuntimes, s.middlewareRequireScope(ScopeClusterRead))
 	handle(api, http.MethodGet, "/hosts", s.handleListHosts, s.middlewareRequireScope(ScopeClusterRead))
 	handle(api, http.MethodGet, "/hosts/{hostId}", s.handleGetHost, s.middlewareRequireScope(ScopeClusterRead))

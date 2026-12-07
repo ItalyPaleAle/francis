@@ -55,13 +55,17 @@ func (r *Roots) Pool(floor components.FeatureLevel) *x509.CertPool {
 	return ca.NewCertPool(slices.Concat(r.MLDSA87, r.Ed25519))
 }
 
+// CAs returns the CAs for the given algorithm, primary first
+func (r *Roots) CAs(alg ca.Algorithm) []*ca.CA {
+	if alg == ca.AlgorithmMLDSA87 {
+		return r.MLDSA87
+	}
+	return r.Ed25519
+}
+
 // BundlePEM returns the PEM-encoded root certificates for the given algorithm
 func (r *Roots) BundlePEM(alg ca.Algorithm) [][]byte {
-	cas := r.Ed25519
-	if alg == ca.AlgorithmMLDSA87 {
-		cas = r.MLDSA87
-	}
-
+	cas := r.CAs(alg)
 	out := make([][]byte, len(cas))
 	for i, c := range cas {
 		out[i] = c.CertPEM()

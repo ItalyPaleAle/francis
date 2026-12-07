@@ -6,9 +6,12 @@ import (
 	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,6 +193,20 @@ func newMLDSAPub() (crypto.PublicKey, error) {
 
 // goldenPSK is the PSK of the golden root fixtures, which pin the derivation to exact bytes across releases and supported Go builds
 var goldenPSK = []byte("francis-golden-fixture-psk-0123456789")
+
+func TestFingerprint(t *testing.T) {
+	root, err := DeriveMLDSA87CA(goldenPSK)
+	require.NoError(t, err)
+
+	// The fingerprint is the SHA-256 of the DER certificate as uppercase hex pairs separated by colons, which is how openssl prints it
+	sum := sha256.Sum256(root.Certificate().Raw)
+	digest := strings.ToUpper(hex.EncodeToString(sum[:]))
+	pairs := make([]string, 0, len(sum))
+	for i := 0; i < len(digest); i += 2 {
+		pairs = append(pairs, digest[i:i+2])
+	}
+	assert.Equal(t, strings.Join(pairs, ":"), root.Fingerprint())
+}
 
 func TestDeriveMLDSA87CAGolden(t *testing.T) {
 	root, err := DeriveMLDSA87CA(goldenPSK)

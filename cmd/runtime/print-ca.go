@@ -15,7 +15,7 @@ func init() {
 }
 
 // runPrintCA derives the cluster CA roots from the configured runtime PSKs and writes them as PEM to stdout
-// ML-DSA-87 roots are printed first, each preceded by a comment line with its algorithm
+// ML-DSA-87 roots are printed first, each preceded by a comment line with its algorithm and SHA-256 fingerprint
 func runPrintCA(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("print-ca", flag.ExitOnError)
 
@@ -48,10 +48,7 @@ func runPrintCA(_ context.Context, args []string) int {
 		return 1
 	}
 
-	for _, root := range bundle {
-		fmt.Fprintf(os.Stdout, "# %s\n", root.Algorithm)
-		_, _ = os.Stdout.Write(root.PEM)
-	}
+	_, _ = os.Stdout.Write(runtime.FormatCABundle(bundle))
 
 	return 0
 }

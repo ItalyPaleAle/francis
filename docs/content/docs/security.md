@@ -41,7 +41,7 @@ runtime print-ca
 
 Pass the PEM to the worker with `remote.WithPinnedCA(caPEM)`. The worker then verifies the runtime from the first connection.
 
-The output includes both the ML-DSA-87 and Ed25519 roots, with `# <algorithm>` comment lines that PEM parsers ignore. When upgrading an existing cluster, pin both until the cluster has switched to post-quantum credentials, then keep only the ML-DSA-87 roots (see [After the switch](#after-the-switch)). Any worker that does not pin an ML-DSA-87 root holds the cluster on Ed25519.
+The output includes both the ML-DSA-87 and Ed25519 roots, each after a comment line with its algorithm and SHA-256 fingerprint, which PEM parsers ignore. When upgrading an existing cluster, pin both until the cluster has switched to post-quantum credentials, then keep only the ML-DSA-87 roots (see [After the switch](#after-the-switch)). Any worker that does not pin an ML-DSA-87 root holds the cluster on Ed25519.
 
 The alternative, `remote.WithUnsafeNoPinnedCA()`, trusts the runtime's certificate on first use. This is **unsafe**: a meddler-in-the-middle on that first connection could impersonate the runtime — and with JWT bootstrap, capture the bearer token. Use it only for local development. Exactly one of `WithPinnedCA` or `WithUnsafeNoPinnedCA` must be set.
 
