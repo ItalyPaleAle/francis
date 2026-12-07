@@ -39,7 +39,18 @@ func rootsPEM(t *testing.T, algs ...ca.Algorithm) [][]byte {
 	return out
 }
 
-// startTestRuntime runs a runtime on the provider until the returned function stops it
+// sharedProvider lets several runtimes use one in-memory provider, the way replicas share a database
+// The in-memory provider runs only once and returns ErrAlreadyRunning to a second Run, which would stop the second runtime, so each runtime's Run of it only waits for the runtime to stop
+type sharedProvider struct {
+	components.ActorProvider
+}
+
+func (sharedProvider) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+
+// startCryptoRuntime runs a runtime on the provider until the returned function stops it
 func startCryptoRuntime(t *testing.T, prov components.ActorProvider, addr string, opts ...runtime.RuntimeOption) (stop func()) {
 	t.Helper()
 
@@ -50,7 +61,7 @@ func startCryptoRuntime(t *testing.T, prov components.ActorProvider, addr string
 		runtime.WithHostBootstrapPSK(testHostPSK),
 		runtime.WithLogger(testLogger()),
 	}, opts...)
-	rt, err := runtime.NewRuntime(prov, all...)
+	rt, err := runtime.NewRuntime(sharedProvider{ActorProvider: prov}, all...)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -165,7 +176,13 @@ func TestRemoteHostConvertsByRenewal(t *testing.T) {
 	assert.Equal(t, featurelevels.TrustPQ(), hostLevel(t, prov, hostID))
 
 	// Runtime B is upgraded and doesn't hold the floor, but A still does
+	// Wait for B to register, so both runtimes are running before A goes away
 	startCryptoRuntime(t, prov, addrB)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		runtimes, lErr := prov.ListRuntimes(t.Context())
+		assert.NoError(c, lErr)
+		assert.Len(c, runtimes, 2)
+	}, 10*time.Second, 20*time.Millisecond)
 	floor, err := prov.RaiseFeatureFloor(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, components.FeatureLevel(0), floor)
