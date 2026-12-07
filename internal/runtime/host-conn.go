@@ -10,6 +10,7 @@ import (
 	"github.com/quic-go/webtransport-go"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tracing"
 	"github.com/italypaleale/francis/internal/wt"
@@ -53,6 +54,10 @@ type hostConn struct {
 	// registered records that this connection entered HostManager, so dispatch rejects it once superseded or removed
 	registered atomic.Bool
 
+	// recordedLevel is the host's feature level last recorded with the provider for this session
+	// Health checks only send the level to the provider when it differs, since a changed level is the only time a health check can raise the floor
+	recordedLevel atomic.Int64
+
 	log *slog.Logger
 }
 
@@ -74,6 +79,16 @@ func (c *hostConn) IsDraining() bool {
 // setDraining marks the host as draining
 func (c *hostConn) setDraining() {
 	c.draining.Store(true)
+}
+
+// featureLevel returns the host's feature level last recorded with the provider for this session
+func (c *hostConn) featureLevel() components.FeatureLevel {
+	return components.FeatureLevel(c.recordedLevel.Load())
+}
+
+// setFeatureLevel records the host's feature level once the provider has stored it
+func (c *hostConn) setFeatureLevel(level components.FeatureLevel) {
+	c.recordedLevel.Store(int64(level))
 }
 
 // close terminates the host's WebTransport session with the given error code

@@ -528,7 +528,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 			UpdateLastHealthCheck: true,
 			ActorTypes:            nil, // Don't update actor types
 		}
-		err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
 		require.NoError(t, err)
 
 		// Verify host still exists with same actor types (health check updated internally)
@@ -565,7 +565,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 				{ActorType: "AnotherActor", IdleTimeout: 3 * time.Minute, ConcurrencyLimit: 2},
 			},
 		}
-		err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
 		require.NoError(t, err)
 
 		// Verify host exists with updated actor types
@@ -605,7 +605,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 				{ActorType: "BothUpdatedActor", IdleTimeout: 15 * time.Minute, ConcurrencyLimit: 20},
 			},
 		}
-		err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
 		require.NoError(t, err)
 
 		// Verify host exists with updated actor types and refreshed health check
@@ -640,7 +640,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 			UpdateLastHealthCheck: false,
 			ActorTypes:            []components.ActorHostType{},
 		}
-		err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
 		require.NoError(t, err)
 
 		// Verify host exists but has no actor types
@@ -661,7 +661,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 		updateReq := components.UpdateActorHostReq{
 			UpdateLastHealthCheck: true,
 		}
-		err := s.p.UpdateActorHost(ctx, SpecHostNonExistent, updateReq)
+		_, err := s.p.UpdateActorHost(ctx, SpecHostNonExistent, updateReq)
 		require.ErrorIs(t, err, components.ErrHostUnregistered)
 	})
 
@@ -691,7 +691,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 				},
 			}))
 
-			err := s.p.UpdateActorHost(t.Context(), SpecHostH1, components.UpdateActorHostReq{
+			_, err := s.p.UpdateActorHost(t.Context(), SpecHostH1, components.UpdateActorHostReq{
 				UpdateLastHealthCheck: true,
 				Retry:                 true,
 			})
@@ -709,7 +709,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 				},
 			}))
 
-			err := s.p.UpdateActorHost(t.Context(), SpecHostH1, components.UpdateActorHostReq{
+			_, err := s.p.UpdateActorHost(t.Context(), SpecHostH1, components.UpdateActorHostReq{
 				UpdateLastHealthCheck: true,
 				Retry:                 true,
 			})
@@ -723,7 +723,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 			// The read must not report a host as healthy when the update would have rejected it
 			require.NoError(t, s.p.Seed(t.Context(), Spec{}))
 
-			err := s.p.UpdateActorHost(t.Context(), SpecHostNonExistent, components.UpdateActorHostReq{
+			_, err := s.p.UpdateActorHost(t.Context(), SpecHostNonExistent, components.UpdateActorHostReq{
 				UpdateLastHealthCheck: true,
 				Retry:                 true,
 			})
@@ -743,7 +743,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 				{ActorType: "TestActor", IdleTimeout: 5 * time.Minute, ConcurrencyLimit: 5},
 			},
 		}
-		err := s.p.UpdateActorHost(ctx, SpecHostNonExistent, updateReq)
+		_, err := s.p.UpdateActorHost(ctx, SpecHostNonExistent, updateReq)
 		require.ErrorIs(t, err, components.ErrHostUnregistered)
 	})
 
@@ -771,7 +771,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 			UpdateLastHealthCheck: true,
 			Retry:                 true,
 		}
-		err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
 		require.Error(t, err)
 		require.ErrorIs(t, err, components.ErrHostUnregistered)
 	})
@@ -801,7 +801,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 				{ActorType: "UpdatedActor", IdleTimeout: 10 * time.Minute, ConcurrencyLimit: 10},
 			},
 		}
-		err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, updateReq)
 		require.Error(t, err)
 		require.ErrorIs(t, err, components.ErrHostUnregistered)
 	})
@@ -835,7 +835,7 @@ func (s Suite) TestUpdateActorHost(t *testing.T) {
 		assert.Equal(t, h1.HostID, dropLookup.HostID)
 
 		// Remove DropType from h1 while keeping KeepType
-		err = s.p.UpdateActorHost(ctx, h1.HostID, components.UpdateActorHostReq{
+		_, err = s.p.UpdateActorHost(ctx, h1.HostID, components.UpdateActorHostReq{
 			ActorTypes: []components.ActorHostType{
 				{ActorType: "KeepType", IdleTimeout: 5 * time.Minute},
 			},
@@ -1057,7 +1057,7 @@ func (s Suite) TestDrainingHost(t *testing.T) {
 		drainingID, otherID := registerTwoHosts(t)
 
 		// Mark the first host draining
-		err := s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{Draining: true})
+		_, err := s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{Draining: true})
 		require.NoError(t, err)
 
 		// Every new placement lands on the other host
@@ -1068,7 +1068,7 @@ func (s Suite) TestDrainingHost(t *testing.T) {
 		}
 
 		// A health check does not clear the draining flag
-		err = s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+		_, err = s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 		require.NoError(t, err)
 		res, err := s.p.LookupActor(ctx, ref.NewActorRef("DrainActor", "after-health-check"), components.LookupActorOpts{})
 		require.NoError(t, err)
@@ -1080,10 +1080,12 @@ func (s Suite) TestDrainingHost(t *testing.T) {
 		drainingID, otherID := registerTwoHosts(t)
 
 		// Drain both hosts
-		require.NoError(t, s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{Draining: true}))
-		require.NoError(t, s.p.UpdateActorHost(ctx, otherID, components.UpdateActorHostReq{Draining: true}))
+		_, err := s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{Draining: true})
+		require.NoError(t, err)
+		_, err = s.p.UpdateActorHost(ctx, otherID, components.UpdateActorHostReq{Draining: true})
+		require.NoError(t, err)
 
-		_, err := s.p.LookupActor(ctx, ref.NewActorRef("DrainActor", "a1"), components.LookupActorOpts{})
+		_, err = s.p.LookupActor(ctx, ref.NewActorRef("DrainActor", "a1"), components.LookupActorOpts{})
 		require.ErrorIs(t, err, components.ErrNoHost)
 	})
 
@@ -1098,7 +1100,8 @@ func (s Suite) TestDrainingHost(t *testing.T) {
 		require.Equal(t, drainingID, res.HostID)
 
 		// Once the host drains, the existing placement is still returned rather than replaced
-		require.NoError(t, s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{Draining: true}))
+		_, err = s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{Draining: true})
+		require.NoError(t, err)
 		res, err = s.p.LookupActor(ctx, aRef, components.LookupActorOpts{})
 		require.NoError(t, err)
 		require.Equal(t, drainingID, res.HostID)
@@ -1112,7 +1115,8 @@ func (s Suite) TestDrainingHost(t *testing.T) {
 		drainingID, otherID := registerTwoHosts(t)
 
 		// Drain the first host, then have it reattach through a new session
-		require.NoError(t, s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{Draining: true}))
+		_, err := s.p.UpdateActorHost(ctx, drainingID, components.UpdateActorHostReq{Draining: true})
+		require.NoError(t, err)
 		reattachRes, err := s.p.RegisterHost(ctx, components.RegisterHostReq{
 			Address:        "192.168.1.100:8080",
 			ExistingHostID: drainingID,
@@ -1125,7 +1129,8 @@ func (s Suite) TestDrainingHost(t *testing.T) {
 		require.True(t, reattachRes.Reattached)
 
 		// Drain the other host, so the reattached host is the only candidate for a new placement
-		require.NoError(t, s.p.UpdateActorHost(ctx, otherID, components.UpdateActorHostReq{Draining: true}))
+		_, err = s.p.UpdateActorHost(ctx, otherID, components.UpdateActorHostReq{Draining: true})
+		require.NoError(t, err)
 		res, err := s.p.LookupActor(ctx, ref.NewActorRef("DrainActor", "a1"), components.LookupActorOpts{})
 		require.NoError(t, err)
 		require.Equal(t, drainingID, res.HostID)
@@ -1135,7 +1140,7 @@ func (s Suite) TestDrainingHost(t *testing.T) {
 		// Seed with empty database
 		require.NoError(t, s.p.Seed(t.Context(), Spec{}))
 
-		err := s.p.UpdateActorHost(t.Context(), SpecHostNonExistent, components.UpdateActorHostReq{Draining: true})
+		_, err := s.p.UpdateActorHost(t.Context(), SpecHostNonExistent, components.UpdateActorHostReq{Draining: true})
 		require.ErrorIs(t, err, components.ErrHostUnregistered)
 	})
 }
@@ -1293,7 +1298,7 @@ func (s Suite) TestListHosts(t *testing.T) {
 
 		// Advance partway, then refresh the health check before the deadline
 		_ = s.p.AdvanceClock(40 * time.Second) //nolint:errcheck
-		err = s.p.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 		require.NoError(t, err)
 
 		// Advance again, but the total since the refresh is still under the deadline
@@ -2785,7 +2790,7 @@ func (s Suite) TestRemoveActor(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, hDrain.HostID, warmLookup.HostID)
 
-		err = s.p.UpdateActorHost(ctx, hDrain.HostID, components.UpdateActorHostReq{Draining: true})
+		_, err = s.p.UpdateActorHost(ctx, hDrain.HostID, components.UpdateActorHostReq{Draining: true})
 		require.NoError(t, err)
 
 		due := s.p.Now().Add(-time.Second)
@@ -6941,10 +6946,10 @@ func (s Suite) TestJobs(t *testing.T) {
 				name: "an expired lease after a later holder released its lease",
 				lease: func(t *testing.T, ctx context.Context, held *ref.AlarmLease) *ref.AlarmLease {
 					_ = s.p.AdvanceClock(35 * time.Second) //nolint:errcheck
-					err := s.p.UpdateActorHost(ctx, jobHost, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+					_, err := s.p.UpdateActorHost(ctx, jobHost, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 					require.NoError(t, err)
 					_ = s.p.AdvanceClock(35 * time.Second) //nolint:errcheck
-					err = s.p.UpdateActorHost(ctx, jobHost, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+					_, err = s.p.UpdateActorHost(ctx, jobHost, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 					require.NoError(t, err)
 					nextLease := leaseFor(t, ctx, held.Key())
 					err = s.p.ReleaseAlarmLease(ctx, nextLease)
@@ -6958,7 +6963,7 @@ func (s Suite) TestJobs(t *testing.T) {
 				lease: func(t *testing.T, ctx context.Context, held *ref.AlarmLease) *ref.AlarmLease {
 					// Refresh jobHost halfway through so the 1m alarm lease expires at 75s while jobHost stays healthy against background host GC
 					_ = s.p.AdvanceClock(45 * time.Second) //nolint:errcheck
-					err := s.p.UpdateActorHost(ctx, jobHost, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+					_, err := s.p.UpdateActorHost(ctx, jobHost, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 					require.NoError(t, err)
 					_ = s.p.AdvanceClock(30 * time.Second) //nolint:errcheck
 					err = s.p.RemoveActor(ctx, held.ActorRef(), components.RemoveActorOpts{})

@@ -977,9 +977,9 @@ func TestSQLiteManagement(t *testing.T) {
 		p := initTestProvider(t, testutil.SQLiteConnString(t))
 
 		// While the lease is live, the runtime ID cannot be claimed from another address
-		err := p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "r1", Address: "a1", TTL: 10 * time.Second})
+		_, err := p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "r1", Address: "a1", TTL: 10 * time.Second})
 		require.NoError(t, err)
-		err = p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "r1", Address: "a2", TTL: 10 * time.Second})
+		_, err = p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "r1", Address: "a2", TTL: 10 * time.Second})
 		require.ErrorIs(t, err, components.ErrRuntimeIDInUse)
 
 		// After the lease expires, another address can take the ID, and the expired record is not listed
@@ -988,7 +988,7 @@ func TestSQLiteManagement(t *testing.T) {
 		list, err := p.ListRuntimes(t.Context())
 		require.NoError(t, err)
 		assert.Empty(t, list)
-		err = p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "r1", Address: "a2", TTL: 10 * time.Second})
+		_, err = p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "r1", Address: "a2", TTL: 10 * time.Second})
 		require.NoError(t, err)
 
 		// Unregistering from the wrong address is a no-op
@@ -1010,9 +1010,9 @@ func TestRuntimeMembershipSharedDatabase(t *testing.T) {
 	b := initTestProvider(t, connString)
 
 	// Register one runtime through each provider
-	err := a.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-a", Address: "127.0.0.1:7400", TTL: time.Minute})
+	_, err := a.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-a", Address: "127.0.0.1:7400", TTL: time.Minute})
 	require.NoError(t, err)
-	err = b.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-b", Address: "127.0.0.1:7410", TTL: time.Minute})
+	_, err = b.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-b", Address: "127.0.0.1:7410", TTL: time.Minute})
 	require.NoError(t, err)
 
 	t.Run("each replica sees the other", func(t *testing.T) {
@@ -1028,11 +1028,11 @@ func TestRuntimeMembershipSharedDatabase(t *testing.T) {
 	})
 
 	t.Run("a live runtime ID cannot be claimed from another address", func(t *testing.T) {
-		rErr := b.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-a", Address: "127.0.0.1:7410", TTL: time.Minute})
+		_, rErr := b.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-a", Address: "127.0.0.1:7410", TTL: time.Minute})
 		require.ErrorIs(t, rErr, components.ErrRuntimeIDInUse)
 
 		// Renewing from the same address still works
-		rErr = a.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-a", Address: "127.0.0.1:7400", TTL: time.Minute})
+		_, rErr = a.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-a", Address: "127.0.0.1:7400", TTL: time.Minute})
 		require.NoError(t, rErr)
 	})
 

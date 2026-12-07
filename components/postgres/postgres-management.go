@@ -792,17 +792,27 @@ func (p *PostgresProvider) ListWorkflowEvents(ctx context.Context, req component
 	return res, nil
 }
 
-// RegisterRuntime records or renews the membership lease of a runtime replica
-func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) error {
+// RegisterRuntime records or renews the membership lease of a runtime replica and returns the cluster feature floor
+func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
 	// A single conditional upsert is race-free: an existing row is only taken over when it has the same address (a renewal) or its lease expired
 	// A row held by another address with a live lease leaves the statement with nothing to return
-	var ok bool
+	// The previous CTE sees the row as it was before the upsert, since every part of the statement shares one snapshot
+	// A plain renewal of a live membership at the same address and a level no higher than before can't raise the floor
+	var (
+		renewal bool
+		floor   int
+	)
 	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
 	err := p.db.QueryRow(queryCtx,
-		`INSERT INTO `+p.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, runtime_feature_level)
+		`WITH previous AS (
+			SELECT runtime_address, runtime_expires_at, runtime_feature_level
+			FROM `+p.tablePrefix+`runtimes
+			WHERE runtime_id = $1
+		)
+		INSERT INTO `+p.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, runtime_feature_level)
 		VALUES ($1, $2, `+nowMsExpr+`, `+nowMsExpr+` + $3::bigint, $4)
 		ON CONFLICT (runtime_id) DO UPDATE SET
 			runtime_address = EXCLUDED.runtime_address,
@@ -812,16 +822,33 @@ func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.R
 		WHERE
 			`+p.tablePrefix+`runtimes.runtime_address = EXCLUDED.runtime_address
 			OR `+p.tablePrefix+`runtimes.runtime_expires_at < `+nowMsExpr+`
-		RETURNING true`,
+		RETURNING
+			coalesce((
+				SELECT runtime_address = $2 AND runtime_expires_at >= `+nowMsExpr+` AND coalesce(runtime_feature_level, 0) >= $4
+				FROM previous
+			), false),
+			coalesce((SELECT feature_floor FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0)`,
 		req.RuntimeID, req.Address, req.TTL.Milliseconds(), int(req.FeatureLevel.Normalize()),
-	).Scan(&ok)
+	).Scan(&renewal, &floor)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return components.ErrRuntimeIDInUse
+		return components.RegisterRuntimeRes{}, components.ErrRuntimeIDInUse
 	} else if err != nil {
-		return fmt.Errorf("error registering runtime: %w", mapFeatureLevelError(err))
+		return components.RegisterRuntimeRes{}, fmt.Errorf("error registering runtime: %w", mapFeatureLevelError(err))
+	}
+	res := components.RegisterRuntimeRes{FeatureFloor: components.FeatureLevel(floor)}
+	if renewal {
+		return res, nil
 	}
 
-	return nil
+	// A replica that joins or reports a higher level may raise the floor, for example as the first member of an empty cluster
+	// The membership is already recorded, so a failed recompute is only logged and the floor read with the write is returned
+	raised, err := p.RaiseFeatureFloor(ctx)
+	if err != nil {
+		p.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after registering a runtime", slog.Any("error", err))
+		return res, nil
+	}
+	res.FeatureFloor = raised
+	return res, nil
 }
 
 // UnregisterRuntime removes the membership record of a runtime replica if it is still held by the given address

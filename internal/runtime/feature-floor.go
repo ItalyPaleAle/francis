@@ -5,15 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/cryptopolicy"
 	"github.com/italypaleale/francis/internal/featurelevel"
 )
-
-// featureFloorPollInterval is the default interval for recomputing the cluster feature floor
-const featureFloorPollInterval = 10 * time.Second
 
 // sessionErrorFeatureFloor is the WebTransport application error code sent when closing a session retired by a feature floor increase
 const sessionErrorFeatureFloor = 3
@@ -65,14 +61,18 @@ func (rt *Runtime) raiseFeatureFloor(ctx context.Context) (components.FeatureLev
 func (rt *Runtime) initFeatureFloor(ctx context.Context) error {
 	address := rt.advertisedAddress(ctx)
 	reported := rt.featureLevel()
-	err := rt.registerMembership(ctx, address)
-	if err != nil && !errors.Is(err, components.ErrRuntimeIDInUse) {
-		return fmt.Errorf("failed to register runtime membership: %w", err)
-	}
 
-	floor, err := rt.raiseFeatureFloor(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to read the cluster feature floor: %w", err)
+	// Joining recomputes the floor, which a new cluster needs to switch on its own
+	floor, err := rt.registerMembership(ctx, address)
+	switch {
+	case errors.Is(err, components.ErrRuntimeIDInUse):
+		// Another live replica still holds this runtime ID, so read the floor directly while runMembership keeps retrying the registration
+		floor, err = rt.raiseFeatureFloor(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to read the cluster feature floor: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("failed to register runtime membership: %w", err)
 	}
 
 	// Unregister membership if this runtime cannot support the current floor so it does not hold the floor back
@@ -86,6 +86,7 @@ func (rt *Runtime) initFeatureFloor(ctx context.Context) error {
 	rt.metrics.recordFeatureFloor(floor)
 
 	// Apply the floor and re-register if this runtime's own feature level increased as a result (e.g. after switching its server cert to ML-DSA-87)
+	// The provider recomputes the floor when a membership reports a higher level, so each registration returns the floor that level allows
 	for {
 		rt.observeFeatureFloor(floor)
 		level := rt.featureLevel()
@@ -94,14 +95,9 @@ func (rt *Runtime) initFeatureFloor(ctx context.Context) error {
 		}
 		reported = level
 
-		err = rt.registerMembership(ctx, address)
-		if err != nil && !errors.Is(err, components.ErrRuntimeIDInUse) {
-			rt.log.WarnContext(ctx, "Failed to renew runtime membership", slog.Any("error", err))
-			break
-		}
-		floor, err = rt.raiseFeatureFloor(ctx)
+		floor, err = rt.registerMembership(ctx, address)
 		if err != nil {
-			rt.log.WarnContext(ctx, "Failed to recompute the cluster feature floor", slog.Any("error", err))
+			rt.log.WarnContext(ctx, "Failed to renew runtime membership", slog.Any("error", err))
 			break
 		}
 	}
@@ -113,22 +109,35 @@ func (rt *Runtime) initFeatureFloor(ctx context.Context) error {
 	return nil
 }
 
-// runFeatureFloor periodically recomputes the cluster feature floor and stops the runtime if the floor exceeds what this runtime supports
-func (rt *Runtime) runFeatureFloor(ctx context.Context) error {
-	ticker := rt.clock.NewTicker(rt.featureFloorPollInterval)
-	defer ticker.Stop()
+// reportFeatureFloor hands a floor read from the provider to runFeatureFloor, which applies it
+// Health check handlers report floors this way so they never wait for the work a raise triggers, such as reissuing the server certificate, nor close their own session when Ed25519 is retired
+func (rt *Runtime) reportFeatureFloor(floor components.FeatureLevel) {
+	// A floor this runtime already follows needs no work
+	if floor <= rt.floor.Get() {
+		return
+	}
 
+	// Keep the highest floor reported since the loop last ran, then wake it up
+	for {
+		cur := rt.reportedFloor.Load()
+		if int64(floor) <= cur || rt.reportedFloor.CompareAndSwap(cur, int64(floor)) {
+			break
+		}
+	}
+	select {
+	case rt.floorReported <- struct{}{}:
+	default:
+	}
+}
+
+// runFeatureFloor applies the floors that health checks and membership renewals report, and stops the runtime if the floor exceeds what this runtime supports
+func (rt *Runtime) runFeatureFloor(ctx context.Context) error {
 	for {
 		select {
 		case err := <-rt.floorFatal:
 			return err
-		case <-ticker.C():
-			floor, err := rt.raiseFeatureFloor(ctx)
-			if err != nil {
-				rt.log.WarnContext(ctx, "Failed to recompute the cluster feature floor", slog.Any("error", err))
-				continue
-			}
-			rt.observeFeatureFloor(floor)
+		case <-rt.floorReported:
+			rt.observeFeatureFloor(components.FeatureLevel(rt.reportedFloor.Load()))
 		case <-ctx.Done():
 			return nil
 		}

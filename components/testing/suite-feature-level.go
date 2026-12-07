@@ -30,14 +30,29 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		return floor
 	}
 
-	// healthCheck refreshes a host's health check, reporting a feature level when one is given
-	healthCheck := func(t *testing.T, hostID string, level components.FeatureLevel) {
+	// healthCheck refreshes a host's health check, reporting a feature level when one is given, and returns the floor the health check reports
+	healthCheck := func(t *testing.T, hostID string, level components.FeatureLevel) components.FeatureLevel {
 		t.Helper()
-		err := s.p.UpdateActorHost(t.Context(), hostID, components.UpdateActorHostReq{
+		res, err := s.p.UpdateActorHost(t.Context(), hostID, components.UpdateActorHostReq{
 			UpdateLastHealthCheck: true,
 			FeatureLevel:          level,
+			ReturnFeatureFloor:    true,
 		})
 		require.NoError(t, err)
+		return res.FeatureFloor
+	}
+
+	// renewRuntime records or renews a runtime membership and returns the floor the registration reports
+	renewRuntime := func(t *testing.T, runtimeID string, level components.FeatureLevel, ttl time.Duration) components.FeatureLevel {
+		t.Helper()
+		res, err := s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
+			RuntimeID:    runtimeID,
+			Address:      "10.9.1.1:7000",
+			TTL:          ttl,
+			FeatureLevel: level,
+		})
+		require.NoError(t, err)
+		return res.FeatureFloor
 	}
 
 	t.Run("starts at the baseline level 0 and an empty cluster leaves it unchanged", func(t *testing.T) {
@@ -60,9 +75,8 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		assert.Equal(t, components.FeatureLevel(0), b.FeatureFloor)
 		assert.Equal(t, components.FeatureLevel(0), raise(t))
 
-		// Once the first host reports the TrustPQ level with its health check, the floor follows
-		healthCheck(t, a.HostID, featurelevels.TrustPQ())
-		assert.Equal(t, featurelevels.TrustPQ(), raise(t))
+		// Once the first host reports the TrustPQ level with its health check, the health check raises the floor and returns it
+		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, a.HostID, featurelevels.TrustPQ()))
 
 		// Hosts list their recorded level
 		hosts, err := s.p.ListHosts(t.Context())
@@ -73,9 +87,8 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		}
 
 		// The PQ level needs both hosts too
-		healthCheck(t, a.HostID, featurelevels.PQ())
-		assert.Equal(t, featurelevels.TrustPQ(), raise(t))
-		healthCheck(t, b.HostID, featurelevels.PQ())
+		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, a.HostID, featurelevels.PQ()))
+		assert.Equal(t, featurelevels.PQ(), healthCheck(t, b.HostID, featurelevels.PQ()))
 		assert.Equal(t, featurelevels.PQ(), raise(t))
 
 		details, err := s.p.GetHostDetails(t.Context(), a.HostID)
@@ -89,12 +102,36 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 
 		a, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", featurelevels.PQ()))
 		require.NoError(t, err)
-		healthCheck(t, a.HostID, 0)
+		assert.Equal(t, featurelevels.PQ(), healthCheck(t, a.HostID, 0))
 
 		hosts, err := s.p.ListHosts(t.Context())
 		require.NoError(t, err)
 		require.Len(t, hosts, 1)
 		assert.Equal(t, featurelevels.PQ(), hosts[0].FeatureLevel)
+	})
+
+	t.Run("a health check returns the floor only when asked", func(t *testing.T) {
+		err := s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+
+		a, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", featurelevels.PQ()))
+		require.NoError(t, err)
+		require.Equal(t, featurelevels.PQ(), a.FeatureFloor)
+
+		// Without ReturnFeatureFloor the floor isn't read
+		res, err := s.p.UpdateActorHost(t.Context(), a.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), res.FeatureFloor)
+
+		// A retry that finds a fresh health check skips the write but still returns the floor
+		res, err = s.p.UpdateActorHost(t.Context(), a.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, ReturnFeatureFloor: true})
+		require.NoError(t, err)
+		assert.Equal(t, featurelevels.PQ(), res.FeatureFloor)
+
+		// Updates that aren't health checks never return it
+		res, err = s.p.UpdateActorHost(t.Context(), a.HostID, components.UpdateActorHostReq{Draining: true, ReturnFeatureFloor: true})
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), res.FeatureFloor)
 	})
 
 	t.Run("records levels from newer releases", func(t *testing.T) {
@@ -177,7 +214,7 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		require.NoError(t, err)
 
 		// A runtime at the baseline level holds the floor even though every host is at the TrustPQ level
-		err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
+		_, err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
 			RuntimeID:    "rt-legacy",
 			Address:      "10.9.1.1:7000",
 			TTL:          10 * time.Second,
@@ -194,14 +231,14 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		require.Len(t, runtimes, 1)
 		assert.Equal(t, components.FeatureLevel(0), runtimes[0].FeatureLevel)
 
-		// Once the runtime's lease expires, it no longer counts
+		// Once the runtime's lease expires, it no longer counts when the floor is recomputed
 		err = s.p.AdvanceClock(15 * time.Second)
 		require.NoError(t, err)
-		healthCheck(t, a.HostID, 0)
+		assert.Equal(t, components.FeatureLevel(0), healthCheck(t, a.HostID, 0), "a health check without a level change doesn't recompute the floor")
 		assert.Equal(t, featurelevels.TrustPQ(), raise(t))
 
 		// A runtime that unregisters stops counting right away, and unregistering recomputes the floor
-		err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
+		_, err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
 			RuntimeID:    "rt-new",
 			Address:      "10.9.1.2:7000",
 			TTL:          time.Minute,
@@ -222,7 +259,7 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		_, err = s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", featurelevels.PQ()))
 		require.NoError(t, err)
 		assert.Equal(t, featurelevels.PQ(), raise(t))
-		err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
+		_, err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
 			RuntimeID:    "rt-1",
 			Address:      "10.9.1.1:7000",
 			TTL:          time.Minute,
@@ -232,26 +269,57 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		assert.Equal(t, featurelevels.PQ(), raise(t))
 	})
 
-	t.Run("recomputes once a crashed host expires", func(t *testing.T) {
+	t.Run("crashed members hold the floor until another member joins", func(t *testing.T) {
 		err := s.p.Seed(t.Context(), Spec{})
 		require.NoError(t, err)
 
-		// The crashed host at the baseline level stops sending health checks, while the other keeps going
+		// A host and a runtime at the baseline level crash: the host stops sending health checks and the runtime stops renewing its lease
 		_, err = s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", 0))
+		require.NoError(t, err)
+		_, err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-legacy", Address: "10.9.1.2:7000", TTL: 10 * time.Second})
 		require.NoError(t, err)
 		b, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.2:1000", featurelevels.PQ()))
 		require.NoError(t, err)
-		assert.Equal(t, components.FeatureLevel(0), raise(t))
+		assert.Equal(t, components.FeatureLevel(0), b.FeatureFloor)
 
 		// The health check deadline in tests is one minute
+		// Health checks that don't change a level don't recompute the floor, so it stays where it was after both crashed members expired
 		for range 7 {
 			err = s.p.AdvanceClock(10 * time.Second)
 			require.NoError(t, err)
-			healthCheck(t, b.HostID, 0)
+			assert.Equal(t, components.FeatureLevel(0), healthCheck(t, b.HostID, 0))
 		}
 
-		// The expired host no longer counts even before garbage collection removes its row
-		assert.Equal(t, featurelevels.PQ(), raise(t))
+		// The next member to join recomputes the floor, which no longer counts the expired members
+		c, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.3:1000", featurelevels.PQ()))
+		require.NoError(t, err)
+		assert.Equal(t, featurelevels.PQ(), c.FeatureFloor)
+		assert.Equal(t, featurelevels.PQ(), healthCheck(t, b.HostID, 0))
+	})
+
+	t.Run("a runtime registration recomputes the floor only when the runtime joins or reports a higher level", func(t *testing.T) {
+		err := s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+
+		// The first member of an empty cluster raises the floor to its own level when it joins
+		assert.Equal(t, featurelevels.TrustPQ(), renewRuntime(t, "rt-solo", featurelevels.TrustPQ(), time.Minute))
+		err = s.p.UnregisterRuntime(t.Context(), "rt-solo", "10.9.1.1:7000")
+		require.NoError(t, err)
+		err = s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+
+		// A host at the baseline level holds the floor when the runtime joins
+		_, err = s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", 0))
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-1", featurelevels.TrustPQ(), 10*time.Minute))
+
+		// Once the host crashes and expires, a plain renewal still returns the floor it read without recomputing it
+		err = s.p.AdvanceClock(2 * time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-1", featurelevels.TrustPQ(), 10*time.Minute))
+
+		// A renewal that reports a higher level recomputes it
+		assert.Equal(t, featurelevels.PQ(), renewRuntime(t, "rt-1", featurelevels.PQ(), 10*time.Minute))
 	})
 
 	t.Run("rows without a level count as the baseline level 0", func(t *testing.T) {
@@ -335,7 +403,7 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		res, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.3:1000", featurelevels.PQ()))
 		require.NoError(t, err)
 		healthCheck(t, res.HostID, 0)
-		err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
+		_, err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
 			RuntimeID:    "rt-legacy",
 			Address:      "10.9.1.1:7000",
 			TTL:          time.Minute,

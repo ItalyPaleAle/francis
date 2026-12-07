@@ -410,10 +410,12 @@ func buildHostActorTypes(hostID string, actorTypes []components.ActorHostType, c
 	return hats
 }
 
-func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req components.UpdateActorHostReq) error {
+func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req components.UpdateActorHostReq) (components.UpdateActorHostRes, error) {
+	var res components.UpdateActorHostRes
+
 	// Nothing to update
 	if !req.UpdateLastHealthCheck && req.ActorTypes == nil && !req.Draining {
-		return nil
+		return res, nil
 	}
 
 	p.writeMu.Lock()
@@ -440,7 +442,9 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 	)
 	// A retry does not need another write when the last committed health check is already fresh enough
 	// Keeping this behavior uniform lets callers use the same retry contract with every provider
+	// A retry that changes the level always writes, so the floor is recomputed even if the earlier attempt committed without getting that far
 	healthCheckFresh := req.Retry &&
+		req.FeatureLevel <= 0 &&
 		req.UpdateLastHealthCheck &&
 		req.ActorTypes == nil &&
 		!req.Draining &&
@@ -506,29 +510,50 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 	p.Mu.RUnlock()
 
 	if superseded {
-		return components.ErrHostSuperseded
+		return res, components.ErrHostSuperseded
 	} else if !healthy || leaseBlocksHealthCheck {
 		// Host doesn't exist, exists but is un-healthy, or is being evicted by a live exclusive-access lease
-		return components.ErrHostUnregistered
+		return res, components.ErrHostUnregistered
 	}
 
-	if healthCheckFresh {
-		// A recent committed health check makes another write unnecessary
-		return nil
-	}
-
-	return p.persistThenApply(ctx, &p.Mu, changes, func() {
-		if updatedHost != nil {
-			p.Hosts[hostID] = updatedHost
-		}
-		if req.ActorTypes != nil {
-			p.HostActorTypes[hostID] = newHats
-			for _, key := range evictedActors {
-				delete(p.ActiveActors, key)
+	// A recent committed health check makes another write unnecessary
+	if !healthCheckFresh {
+		err := p.persistThenApply(ctx, &p.Mu, changes, func() {
+			if updatedHost != nil {
+				p.Hosts[hostID] = updatedHost
 			}
-			clearEvictedLeases()
+			if req.ActorTypes != nil {
+				p.HostActorTypes[hostID] = newHats
+				for _, key := range evictedActors {
+					delete(p.ActiveActors, key)
+				}
+				clearEvictedLeases()
+			}
+		})
+		if err != nil {
+			return res, err
 		}
-	})
+	}
+	if !req.UpdateLastHealthCheck {
+		return res, nil
+	}
+
+	// A health check that changed the host's level is the only one that can raise the floor
+	// The health check already succeeded, so a failed recompute is only logged: the next registration, unregistration, or level change recomputes the floor again
+	if req.FeatureLevel > 0 {
+		_, err := p.raiseFeatureFloorLocked(ctx)
+		if err != nil {
+			p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after a host's feature level changed", slog.Any("error", err))
+		}
+	}
+
+	// Return the floor when the caller asked for it
+	if req.ReturnFeatureFloor {
+		p.Mu.RLock()
+		res.FeatureFloor = p.currentFeatureFloor()
+		p.Mu.RUnlock()
+	}
+	return res, nil
 }
 
 func (p *Provider) UnregisterHost(ctx context.Context, hostID string, opts components.UnregisterHostOpts) error {

@@ -11,8 +11,8 @@ import (
 	"github.com/italypaleale/francis/internal/tls/ca"
 )
 
-// errForceLegacyCrypto is returned when forceLegacyCrypto is enabled on a cluster whose feature floor is already 2 or higher
-var errForceLegacyCrypto = errors.New("forceLegacyCrypto is enabled, but the cluster feature floor is already 2 or higher (unset forceLegacyCrypto to use ML-DSA-87 credentials)")
+// errForceLegacyCrypto is returned when forceLegacyCrypto is enabled on a cluster whose feature floor is already above the baseline level 0
+var errForceLegacyCrypto = errors.New("forceLegacyCrypto is enabled, but the cluster feature floor is already 1 or higher (unset forceLegacyCrypto to use ML-DSA-87 credentials)")
 
 // presentedAlgorithm returns the certificate algorithm this host currently presents (or will present once registered)
 func (h *Host) presentedAlgorithm() ca.Algorithm {

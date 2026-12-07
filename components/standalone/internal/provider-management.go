@@ -477,26 +477,42 @@ func compareAlarmKey(key AlarmKey, cursor ref.AlarmRef) int {
 
 // RegisterRuntime records or renews the membership of a runtime replica, extending its lease to now+ttl
 // It returns components.ErrRuntimeIDInUse if another address holds a live lease for the same runtime ID
-func (p *Provider) RegisterRuntime(_ context.Context, req components.RegisterRuntimeReq) error {
+func (p *Provider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error) {
 	now := p.Clock.Now()
-
-	p.runtimesMu.Lock()
-	defer p.runtimesMu.Unlock()
+	level := req.FeatureLevel.Normalize()
 
 	// A live record at a different address belongs to another replica using the same ID
+	p.runtimesMu.Lock()
 	existing, ok := p.runtimes[req.RuntimeID]
-	if ok && existing.Address != req.Address && existing.ExpiresAt.After(now) {
-		return components.ErrRuntimeIDInUse
+	live := ok && existing.ExpiresAt.After(now)
+	if live && existing.Address != req.Address {
+		p.runtimesMu.Unlock()
+		return components.RegisterRuntimeRes{}, components.ErrRuntimeIDInUse
 	}
 
+	// A plain renewal of a live membership at a level no higher than before can't raise the floor
+	renewal := live && level <= existing.FeatureLevel
 	p.runtimes[req.RuntimeID] = components.RuntimeInfo{
 		RuntimeID:     req.RuntimeID,
 		Address:       req.Address,
 		LastHeartbeat: now,
 		ExpiresAt:     now.Add(req.TTL),
-		FeatureLevel:  req.FeatureLevel.Normalize(),
+		FeatureLevel:  level,
 	}
-	return nil
+	p.runtimesMu.Unlock()
+
+	// A replica that joins or reports a higher level may raise the floor, for example as the first member of an empty cluster
+	// The membership is already recorded, so a failed recompute is only logged
+	if !renewal {
+		_, err := p.RaiseFeatureFloor(ctx)
+		if err != nil {
+			p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after registering a runtime", slog.Any("error", err))
+		}
+	}
+
+	p.Mu.RLock()
+	defer p.Mu.RUnlock()
+	return components.RegisterRuntimeRes{FeatureFloor: p.currentFeatureFloor()}, nil
 }
 
 // UnregisterRuntime removes the membership record of a runtime replica, only while it is still held by the given address

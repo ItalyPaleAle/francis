@@ -48,7 +48,6 @@ func startCryptoRuntime(t *testing.T, prov components.ActorProvider, addr string
 		runtime.WithAlarmsPollInterval(time.Hour),
 		runtime.WithRuntimePSKs(testRuntimePSK),
 		runtime.WithHostBootstrapPSK(testHostPSK),
-		runtime.WithFeatureFloorPollInterval(100 * time.Millisecond),
 		runtime.WithLogger(testLogger()),
 	}, opts...)
 	rt, err := runtime.NewRuntime(prov, all...)

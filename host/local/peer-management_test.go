@@ -37,7 +37,7 @@ func TestLocalDrainStateMachine(t *testing.T) {
 	// The draining flag is persisted once, before the drain is acknowledged
 	provider.
 		On("UpdateActorHost", mock.MatchedBy(testutil.MatchContextInterface), "host-1", components.UpdateActorHostReq{Draining: true}).
-		Return(nil).
+		Return(components.UpdateActorHostRes{}, nil).
 		Once()
 
 	var canceled bool

@@ -47,11 +47,14 @@ type ActorProvider interface {
 
 	// UpdateActorHost updates the properties for an actor host
 	// If the host doesn't exist, returns ErrHostUnregistered.
-	UpdateActorHost(ctx context.Context, hostID string, req UpdateActorHostReq) error
+	// A health check that changes the host's feature level also recomputes the cluster feature floor
+	UpdateActorHost(ctx context.Context, hostID string, req UpdateActorHostReq) (UpdateActorHostRes, error)
 
 	// RaiseFeatureFloor recomputes and returns the cluster feature floor.
 	// The floor is raised to the minimum feature level across live hosts and runtimes
 	// It never decreases
+	// Providers also recompute it on their own when a member registers, unregisters, or reports a higher level
+	// A member that stops without unregistering, such as after a crash, holds the floor back until the next of those events
 	RaiseFeatureFloor(ctx context.Context) (FeatureLevel, error)
 
 	// UnregisterHost unregisters an actor host.
@@ -249,9 +252,18 @@ type UpdateActorHostReq struct {
 	Draining bool
 	// SessionID, when non-empty, makes the update conditional on the registration still being owned by this session (returning ErrHostSuperseded otherwise)
 	SessionID string
-	// FeatureLevel, when above the baseline level 0, updates the host's recorded feature level
-	// A zero level leaves the recorded level unchanged, so a health check that doesn't report a level keeps the one the host registered with
+	// FeatureLevel, when above the baseline level 0, updates the host's recorded feature level and recomputes the cluster feature floor
+	// A zero level leaves the recorded level unchanged, so callers set it only when the host's level changed, which is the only time the floor can rise from a health check
 	FeatureLevel FeatureLevel
+	// ReturnFeatureFloor, when true, makes a health check return the cluster feature floor in UpdateActorHostRes
+	// Callers that already follow the latest level they support can leave it unset, since the floor can't rise past their own level while they're live
+	ReturnFeatureFloor bool
+}
+
+// UpdateActorHostRes is the response object for the UpdateActorHost method
+type UpdateActorHostRes struct {
+	// FeatureFloor is the cluster feature floor after the health check, or 0 unless the request set UpdateLastHealthCheck and ReturnFeatureFloor
+	FeatureFloor FeatureLevel
 }
 
 // UnregisterHostOpts contains options for UnregisterHost.

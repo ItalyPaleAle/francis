@@ -43,10 +43,6 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
-		provider.
-			On("RaiseFeatureFloor", mock.Anything).
-			Return(components.FeatureLevel(0), nil).
-			Maybe()
 		const healthCheckInterval = 30 * time.Second
 		provider.
 			On("HealthCheckPolicy").
@@ -56,6 +52,7 @@ func TestRunHealthChecks(t *testing.T) {
 		// Create a minimal host for testing
 		host := &Host{
 			floor:                  featurelevel.NewFloor(),
+			recordedLevel:          featurelevels.TrustPQ(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -69,12 +66,12 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-123",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, FeatureLevel: featurelevels.TrustPQ()},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, ReturnFeatureFloor: true},
 			).
 			Run(func(mock.Arguments) {
 				healthChecks.Add(1)
 			}).
-			Return(nil).
+			Return(components.UpdateActorHostRes{}, nil).
 			Times(3)
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -126,10 +123,6 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
-		provider.
-			On("RaiseFeatureFloor", mock.Anything).
-			Return(components.FeatureLevel(0), nil).
-			Maybe()
 		const healthCheckInterval = 100 * time.Millisecond
 		provider.
 			On("HealthCheckPolicy").
@@ -139,6 +132,7 @@ func TestRunHealthChecks(t *testing.T) {
 		// Create a minimal host for testing
 		host := &Host{
 			floor:                  featurelevel.NewFloor(),
+			recordedLevel:          featurelevels.TrustPQ(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -157,37 +151,37 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-456",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, FeatureLevel: featurelevels.TrustPQ()},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, ReturnFeatureFloor: true},
 			).
 			Run(recordCall).
-			Return(tempError).
+			Return(components.UpdateActorHostRes{}, tempError).
 			Once()
 		provider.
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-456",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, FeatureLevel: featurelevels.TrustPQ()},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, ReturnFeatureFloor: true},
 			).
 			Run(recordCall).
-			Return(tempError).
+			Return(components.UpdateActorHostRes{}, tempError).
 			Once()
 		provider.
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-456",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, FeatureLevel: featurelevels.TrustPQ()},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, ReturnFeatureFloor: true},
 			).
 			Run(recordCall).
-			Return(nil).
+			Return(components.UpdateActorHostRes{}, nil).
 			Once()
 		provider.
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-456",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, FeatureLevel: featurelevels.TrustPQ()},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, ReturnFeatureFloor: true},
 			).
 			Run(recordCall).
-			Return(nil).
+			Return(components.UpdateActorHostRes{}, nil).
 			Once()
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -252,10 +246,6 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
-		provider.
-			On("RaiseFeatureFloor", mock.Anything).
-			Return(components.FeatureLevel(0), nil).
-			Maybe()
 		const healthCheckInterval = 5 * time.Second
 		provider.
 			On("HealthCheckPolicy").
@@ -265,6 +255,7 @@ func TestRunHealthChecks(t *testing.T) {
 		// Create a minimal host for testing
 		host := &Host{
 			floor:                  featurelevel.NewFloor(),
+			recordedLevel:          featurelevels.TrustPQ(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -279,9 +270,9 @@ func TestRunHealthChecks(t *testing.T) {
 				"UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-789",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, FeatureLevel: featurelevels.TrustPQ()},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, ReturnFeatureFloor: true},
 			).
-			Return(components.ErrHostUnregistered).
+			Return(components.UpdateActorHostRes{}, components.ErrHostUnregistered).
 			Once()
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -329,10 +320,6 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
-		provider.
-			On("RaiseFeatureFloor", mock.Anything).
-			Return(components.FeatureLevel(0), nil).
-			Maybe()
 		healthCheckInterval := 10 * time.Second
 		policy := components.NewHealthCheckPolicy(20 * time.Second)
 		provider.
@@ -343,6 +330,7 @@ func TestRunHealthChecks(t *testing.T) {
 		// Create a minimal host for testing
 		host := &Host{
 			floor:                  featurelevel.NewFloor(),
+			recordedLevel:          featurelevels.TrustPQ(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -357,17 +345,17 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-retry",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, FeatureLevel: featurelevels.TrustPQ()},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, ReturnFeatureFloor: true},
 			).
-			Return(persistentError).
+			Return(components.UpdateActorHostRes{}, persistentError).
 			Once()
 		provider.
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-retry",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, FeatureLevel: featurelevels.TrustPQ()},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, ReturnFeatureFloor: true},
 			).
-			Return(persistentError) // Return error always
+			Return(components.UpdateActorHostRes{}, persistentError) // Return error always
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -419,10 +407,6 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
-		provider.
-			On("RaiseFeatureFloor", mock.Anything).
-			Return(components.FeatureLevel(0), nil).
-			Maybe()
 		healthCheckInterval := 1 * time.Hour // Long interval so we control when health checks happen
 		provider.
 			On("HealthCheckPolicy").
@@ -432,6 +416,7 @@ func TestRunHealthChecks(t *testing.T) {
 		// Create a minimal host for testing
 		host := &Host{
 			floor:                  featurelevel.NewFloor(),
+			recordedLevel:          featurelevels.TrustPQ(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -467,6 +452,82 @@ func TestRunHealthChecks(t *testing.T) {
 		assert.Contains(t, logBuf.String(), "Stopped background health checks")
 
 		// No UpdateActorHost calls should have been made
+		provider.AssertExpectations(t)
+	})
+
+	t.Run("sends the level only when it changes and reads the floor until it reaches the latest level", func(t *testing.T) {
+		clock := clocktesting.NewFakeClock(time.Now())
+		provider := components_mocks.NewMockActorProvider(t)
+		const healthCheckInterval = 30 * time.Second
+		provider.
+			On("HealthCheckPolicy").
+			Return(components.NewHealthCheckPolicy(40 * time.Second)).
+			Maybe()
+
+		// The host registered at the baseline level, but it trusts the ML-DSA-87 roots, so it now reports the TrustPQ level
+		host := &Host{
+			floor:                  featurelevel.NewFloor(),
+			actorProvider:          provider,
+			log:                    slog.New(slog.DiscardHandler),
+			clock:                  clock,
+			hostID:                 "test-host-levels",
+			providerRequestTimeout: 15 * time.Second,
+		}
+
+		// The first health check reports the new level and gets back the floor it raised
+		// At that floor the host presents ML-DSA-87, so the next one reports the PQ level
+		// Once the floor is the latest level, the host neither reports an unchanged level nor reads the floor
+		healthChecks := &atomic.Int32{}
+		count := func(mock.Arguments) {
+			healthChecks.Add(1)
+		}
+		provider.
+			On("UpdateActorHost", mock.MatchedBy(testutil.MatchContextInterface), "test-host-levels",
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, FeatureLevel: featurelevels.TrustPQ(), ReturnFeatureFloor: true},
+			).
+			Run(count).
+			Return(components.UpdateActorHostRes{FeatureFloor: featurelevels.TrustPQ()}, nil).
+			Once()
+		provider.
+			On("UpdateActorHost", mock.MatchedBy(testutil.MatchContextInterface), "test-host-levels",
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, FeatureLevel: featurelevels.PQ(), ReturnFeatureFloor: true},
+			).
+			Run(count).
+			Return(components.UpdateActorHostRes{FeatureFloor: featurelevels.PQ()}, nil).
+			Once()
+		provider.
+			On("UpdateActorHost", mock.MatchedBy(testutil.MatchContextInterface), "test-host-levels",
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true},
+			).
+			Run(count).
+			Return(components.UpdateActorHostRes{}, nil).
+			Once()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- host.runHealthChecks(ctx)
+		}()
+		require.Eventually(t, clock.HasWaiters, time.Second, 10*time.Millisecond, "health check ticker did not start")
+
+		// Consume each tick before advancing again because the fake ticker only retains one pending event
+		floors := []components.FeatureLevel{featurelevels.TrustPQ(), featurelevels.PQ(), featurelevels.PQ()}
+		var want int32
+		for _, floor := range floors {
+			want++
+			clock.Step(healthCheckInterval)
+			require.Eventually(t, func() bool {
+				return healthChecks.Load() == want
+			}, time.Second, 10*time.Millisecond, "health check %d did not run", want)
+			assert.Eventually(t, func() bool {
+				return host.floor.Get() == floor
+			}, time.Second, 10*time.Millisecond, "the host did not follow the floor after health check %d", want)
+		}
+
+		cancel()
+		err := <-errCh
+		require.ErrorIs(t, err, context.Canceled)
 		provider.AssertExpectations(t)
 	})
 }

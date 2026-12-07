@@ -236,12 +236,12 @@ func (w *providerWrapper) RegisterHost(ctx context.Context, req components.Regis
 }
 
 // UpdateActorHost implements components.ActorProvider
-func (w *providerWrapper) UpdateActorHost(ctx context.Context, hostID string, req components.UpdateActorHostReq) (err error) {
+func (w *providerWrapper) UpdateActorHost(ctx context.Context, hostID string, req components.UpdateActorHostReq) (res components.UpdateActorHostRes, err error) {
 	spanCtx, span, start := w.beginOp(ctx, "UpdateActorHost")
-	err = w.base.UpdateActorHost(spanCtx, hostID, req)
+	res, err = w.base.UpdateActorHost(spanCtx, hostID, req)
 	w.finishOp(spanCtx, span, "UpdateActorHost", start, err)
 
-	return err
+	return res, err
 }
 
 // RaiseFeatureFloor implements components.ActorProvider
@@ -653,12 +653,12 @@ func (w *providerWrapper) GetLiveJobPayload(ctx context.Context, alarmRef ref.Al
 }
 
 // RegisterRuntime implements components.ManagementProvider
-func (w *providerWrapper) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (err error) {
+func (w *providerWrapper) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (res components.RegisterRuntimeRes, err error) {
 	spanCtx, span, start := w.beginOp(ctx, "RegisterRuntime")
-	err = w.base.RegisterRuntime(spanCtx, req)
+	res, err = w.base.RegisterRuntime(spanCtx, req)
 	w.finishOp(spanCtx, span, "RegisterRuntime", start, err)
 
-	return err
+	return res, err
 }
 
 // UnregisterRuntime implements components.ManagementProvider

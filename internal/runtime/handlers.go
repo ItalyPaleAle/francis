@@ -484,6 +484,7 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 	c.peerAlgorithm = peerAlg
 	c.tlsGroup = tlsState.CurveID
 	c.pinnedAlgorithms = payload.PinnedAlgorithms
+	c.setFeatureLevel(hostLevel)
 	rt.metrics.recordHostSession(ctx, tlsState.CurveID, peerAlg, version)
 
 	// Warn if the host still pins an Ed25519 root after the cluster has retired Ed25519
@@ -585,7 +586,7 @@ func (rt *Runtime) handleStartDrain(parentCtx context.Context, c *hostConn, req 
 
 	ctx, cancel := context.WithTimeout(parentCtx, rt.providerRequestTimeout)
 	defer cancel()
-	err := rt.provider.UpdateActorHost(ctx, c.hostID, components.UpdateActorHostReq{
+	_, err := rt.provider.UpdateActorHost(ctx, c.hostID, components.UpdateActorHostReq{
 		Draining:  true,
 		SessionID: c.sessionID,
 	})
@@ -645,11 +646,17 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 		UpdateLastHealthCheck: true,
 		Retry:                 payload.Retry,
 		SessionID:             c.sessionID,
+		// Once this runtime follows the latest level it supports, the floor can't rise past its own level while it's live, so there's nothing left to read
+		ReturnFeatureFloor: rt.floor.Get() < featurelevels.Latest(),
 	}
 
-	// Record the level the host reports, which releases before feature levels omit, capped by what its session presents
+	// Record the level the host reports, capped by what its session presents, but only when it changed, since that's the only time a health check can raise the floor
+	// Releases before feature levels omit the level
 	if payload.FeatureLevel > 0 {
-		updateReq.FeatureLevel = hostFeatureLevel(payload.FeatureLevel, c.protocolVersion)
+		level := hostFeatureLevel(payload.FeatureLevel, c.protocolVersion)
+		if level != c.featureLevel() {
+			updateReq.FeatureLevel = level
+		}
 	}
 
 	// A non-nil actor type list replaces the host's supported types
@@ -661,7 +668,7 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 
 	ctx, cancel := context.WithTimeout(parentCtx, rt.providerRequestTimeout)
 	defer cancel()
-	err = rt.provider.UpdateActorHost(ctx, c.hostID, updateReq)
+	res, err := rt.provider.UpdateActorHost(ctx, c.hostID, updateReq)
 	switch {
 	case errors.Is(err, components.ErrHostSuperseded):
 		c.close(sessionErrorSuperseded, "session superseded on another runtime")
@@ -673,7 +680,17 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to persist health check"))
 	}
 
-	// Tell the host the floor, so it turns on the features the floor reached
+	// Remember the level the provider now has, so the next health check only sends it if it changes again
+	if updateReq.FeatureLevel > 0 {
+		c.setFeatureLevel(updateReq.FeatureLevel)
+	}
+
+	// Hand the floor to the feature floor loop, which applies it outside of this handler
+	if updateReq.ReturnFeatureFloor {
+		rt.reportFeatureFloor(res.FeatureFloor)
+	}
+
+	// Tell the host the floor this runtime has applied, so it turns on the features the floor reached
 	return rt.reply(req, protocol.KindHealthCheckResponse, protocol.HealthCheckResponse{FeatureFloor: int(rt.floor.Get())})
 }
 

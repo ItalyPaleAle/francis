@@ -105,10 +105,10 @@ func TestWrapProviderRecordsErrors(t *testing.T) {
 	base := components_mocks.NewMockActorProvider(t)
 	base.EXPECT().
 		UpdateActorHost(mock.Anything, "host-1", mock.Anything).
-		Return(errors.New("database is locked (5) (SQLITE_BUSY)"))
+		Return(components.UpdateActorHostRes{}, errors.New("database is locked (5) (SQLITE_BUSY)"))
 
 	p := WrapProvider(base, nil, components.OperationLogConfig{})
-	err := p.UpdateActorHost(t.Context(), "host-1", components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+	_, err := p.UpdateActorHost(t.Context(), "host-1", components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 	require.Error(t, err)
 
 	span := spansByName(t, sr)["provider.UpdateActorHost"]

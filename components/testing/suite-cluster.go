@@ -129,14 +129,14 @@ func (s Suite) TestClusterAdmission(t *testing.T) {
 		require.ErrorIs(t, err, components.ErrClusterLocked)
 
 		// A retried health check must still fail under the lease so the existing host self-terminates
-		err = s.p.UpdateActorHost(t.Context(), res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true})
+		_, err = s.p.UpdateActorHost(t.Context(), res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true})
 		require.ErrorIs(t, err, components.ErrHostUnregistered)
 
 		// Releasing re-opens the cluster
 		err = s.p.ReleaseExclusiveLease(t.Context(), "admin-1")
 		require.NoError(t, err)
 
-		err = s.p.UpdateActorHost(t.Context(), res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+		_, err = s.p.UpdateActorHost(t.Context(), res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 		require.NoError(t, err)
 
 		_, err = s.p.RegisterHost(t.Context(), clusterRegisterReq("10.0.0.2:1000"))

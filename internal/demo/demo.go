@@ -374,7 +374,7 @@ func (c *cluster) runUnreachableHost(ctx context.Context) error {
 	for {
 		select {
 		case <-ticker.C:
-			err = c.provider.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+			_, err = c.provider.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 			if err != nil && ctx.Err() == nil {
 				c.log.WarnContext(ctx, "Failed to renew the unreachable host's registration", slog.Any("error", err))
 			}

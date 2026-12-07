@@ -20,6 +20,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone"
 	"github.com/italypaleale/francis/featurelevels"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	components_mocks "github.com/italypaleale/francis/internal/mocks/components"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/tls/ca"
@@ -244,8 +245,9 @@ func TestHandleHealthCheck(t *testing.T) {
 				UpdateLastHealthCheck: true,
 				Retry:                 true,
 				SessionID:             "s1",
+				ReturnFeatureFloor:    true,
 			}).
-			Return(nil).
+			Return(components.UpdateActorHostRes{}, nil).
 			Once()
 
 		retryRuntime, err := NewRuntime(provider, append([]RuntimeOption{WithBind("127.0.0.1:0")}, baseRuntimeOpts()...)...)
@@ -273,6 +275,72 @@ func TestHandleHealthCheck(t *testing.T) {
 			{ActorType: "T2", IdleTimeoutMs: 60000},
 		}, *stored)
 	})
+
+	t.Run("sends the host's level only when it changed and reads the floor until the runtime is at the latest level", func(t *testing.T) {
+		provider := components_mocks.NewMockActorProvider(t)
+		mockRuntime, err := NewRuntime(provider, append([]RuntimeOption{WithBind("127.0.0.1:0")}, baseRuntimeOpts()...)...)
+		require.NoError(t, err)
+		c := &hostConn{hostID: "h1", sessionID: "s1", protocolVersion: protocol.ProtocolVersionV2}
+		c.setFeatureLevel(featurelevels.TrustPQ())
+
+		// A host still at the level it registered with doesn't send it, and a runtime below the latest level asks for the floor
+		provider.EXPECT().
+			UpdateActorHost(mock.Anything, "h1", components.UpdateActorHostReq{UpdateLastHealthCheck: true, SessionID: "s1", ReturnFeatureFloor: true}).
+			Return(components.UpdateActorHostRes{FeatureFloor: featurelevels.TrustPQ()}, nil).
+			Once()
+		resp := dispatchReq(t, mockRuntime, c, protocol.KindHealthCheck, protocol.HealthCheckRequest{FeatureLevel: int(featurelevels.TrustPQ())})
+		assert.Equal(t, protocol.KindHealthCheckResponse, resp.Kind)
+
+		// A changed level is sent, and the session remembers it
+		provider.EXPECT().
+			UpdateActorHost(mock.Anything, "h1", components.UpdateActorHostReq{UpdateLastHealthCheck: true, SessionID: "s1", FeatureLevel: featurelevels.PQ(), ReturnFeatureFloor: true}).
+			Return(components.UpdateActorHostRes{FeatureFloor: featurelevels.TrustPQ()}, nil).
+			Once()
+		resp = dispatchReq(t, mockRuntime, c, protocol.KindHealthCheck, protocol.HealthCheckRequest{FeatureLevel: int(featurelevels.PQ())})
+		assert.Equal(t, protocol.KindHealthCheckResponse, resp.Kind)
+		assert.Equal(t, featurelevels.PQ(), c.featureLevel())
+
+		// Once the runtime follows the latest level, it stops asking for the floor and tells the host the one it follows
+		mockRuntime.floor.Observe(featurelevels.Latest())
+		provider.EXPECT().
+			UpdateActorHost(mock.Anything, "h1", components.UpdateActorHostReq{UpdateLastHealthCheck: true, SessionID: "s1"}).
+			Return(components.UpdateActorHostRes{}, nil).
+			Once()
+		resp = dispatchReq(t, mockRuntime, c, protocol.KindHealthCheck, protocol.HealthCheckRequest{FeatureLevel: int(featurelevels.PQ())})
+		require.Equal(t, protocol.KindHealthCheckResponse, resp.Kind)
+		var out protocol.HealthCheckResponse
+		err = resp.DecodePayload(&out)
+		require.NoError(t, err)
+		assert.Equal(t, int(featurelevels.Latest()), out.FeatureFloor)
+	})
+}
+
+func TestReportFeatureFloor(t *testing.T) {
+	rt, _ := newTestRuntime(t, WithForceLegacyCrypto(false))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- rt.runFeatureFloor(ctx)
+	}()
+
+	// The loop applies the highest floor reported, and a lower report afterwards changes nothing
+	rt.reportFeatureFloor(featurelevels.TrustPQ())
+	rt.reportFeatureFloor(0)
+	assert.Eventually(t, func() bool {
+		return rt.floor.Get() == featurelevels.TrustPQ()
+	}, time.Second, 10*time.Millisecond)
+
+	// A floor above what this release supports stops the runtime
+	rt.reportFeatureFloor(featurelevels.Latest() + 1)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, featurelevel.ErrAboveReachable)
+	case <-time.After(time.Second):
+		t.Fatal("the feature floor loop did not stop")
+	}
+	assert.Equal(t, featurelevels.TrustPQ(), rt.floor.Get())
 }
 
 func TestHandleLookupActor(t *testing.T) {

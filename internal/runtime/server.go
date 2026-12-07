@@ -16,7 +16,6 @@ import (
 	"github.com/italypaleale/go-kit/eventqueue"
 	"github.com/italypaleale/go-kit/servicerunner"
 	"github.com/italypaleale/go-kit/ttlcache"
-	"github.com/italypaleale/go-kit/utils"
 	"github.com/quic-go/webtransport-go"
 	"k8s.io/utils/clock"
 
@@ -49,8 +48,10 @@ type Runtime struct {
 	forceLegacyCrypto bool
 	// floorFatal receives an error if the cluster floor advances beyond what this runtime supports
 	floorFatal chan error
-	// featureFloorPollInterval is how often the runtime recomputes the cluster feature floor
-	featureFloorPollInterval time.Duration
+	// reportedFloor is the highest cluster feature floor reported by health checks and membership renewals, which runFeatureFloor applies
+	reportedFloor atomic.Int64
+	// floorReported wakes runFeatureFloor when reportedFloor rises
+	floorReported chan struct{}
 	// membershipNow triggers an immediate membership renewal when the runtime's feature level changes
 	membershipNow chan struct{}
 	// certHolder holds the runtime's server certificate and trusted root pool
@@ -193,38 +194,38 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 	serverTLSConfig.GetConfigForClient = cryptopolicy.ServerConfigForClient(serverTLSConfig, floor)
 
 	rt := &Runtime{
-		provider:                 provider,
-		hosts:                    NewHostManager(),
-		bind:                     options.bind,
-		serverTLSConfig:          serverTLSConfig,
-		roots:                    roots,
-		floor:                    floor,
-		forceLegacyCrypto:        options.forceLegacyCrypto,
-		floorFatal:               make(chan error, 1),
-		featureFloorPollInterval: utils.PositiveOr(options.featureFloorPollInterval, featureFloorPollInterval),
-		membershipNow:            make(chan struct{}, 1),
-		certHolder:               certHolder,
-		runtimeID:                runtimeID,
-		workloadCertTTL:          options.workloadCertTTL,
-		bootstrapMethod:          bootstrapMethod,
-		bootstrapPSK:             bootstrapPSK,
-		bootstrapJWTConfig:       options.hostBootstrapJWT,
-		hostHealthCheckDeadline:  options.hostHealthCheckDeadline,
-		alarmsPollInterval:       options.alarmsPollInterval,
-		providerRequestTimeout:   options.providerRequestTimeout,
-		alarmExecutionTimeout:    options.alarmExecutionTimeout,
-		shutdownGracePeriod:      options.shutdownGracePeriod,
-		registrationTimeout:      options.registrationTimeout,
-		unauthLimiter:            newUnauthHandshakeLimiter(defaultMaxUnauthHandshakes, defaultMaxUnauthHandshakesPerIP),
-		activeAlarms:             make(map[string]struct{}),
-		retryingAlarms:           make(map[string]struct{}),
-		leasedAlarms:             make(map[string]*ref.AlarmLease),
-		activeAlarmActors:        make(map[string]*actorAlarmExecutions),
-		metrics:                  metrics,
-		advertiseAddress:         advertiseAddress,
-		peers:                    newRuntimePeerClient(certHolder, floor, options.logger),
-		log:                      options.logger,
-		clock:                    options.clock,
+		provider:                provider,
+		hosts:                   NewHostManager(),
+		bind:                    options.bind,
+		serverTLSConfig:         serverTLSConfig,
+		roots:                   roots,
+		floor:                   floor,
+		forceLegacyCrypto:       options.forceLegacyCrypto,
+		floorFatal:              make(chan error, 1),
+		floorReported:           make(chan struct{}, 1),
+		membershipNow:           make(chan struct{}, 1),
+		certHolder:              certHolder,
+		runtimeID:               runtimeID,
+		workloadCertTTL:         options.workloadCertTTL,
+		bootstrapMethod:         bootstrapMethod,
+		bootstrapPSK:            bootstrapPSK,
+		bootstrapJWTConfig:      options.hostBootstrapJWT,
+		hostHealthCheckDeadline: options.hostHealthCheckDeadline,
+		alarmsPollInterval:      options.alarmsPollInterval,
+		providerRequestTimeout:  options.providerRequestTimeout,
+		alarmExecutionTimeout:   options.alarmExecutionTimeout,
+		shutdownGracePeriod:     options.shutdownGracePeriod,
+		registrationTimeout:     options.registrationTimeout,
+		unauthLimiter:           newUnauthHandshakeLimiter(defaultMaxUnauthHandshakes, defaultMaxUnauthHandshakesPerIP),
+		activeAlarms:            make(map[string]struct{}),
+		retryingAlarms:          make(map[string]struct{}),
+		leasedAlarms:            make(map[string]*ref.AlarmLease),
+		activeAlarmActors:       make(map[string]*actorAlarmExecutions),
+		metrics:                 metrics,
+		advertiseAddress:        advertiseAddress,
+		peers:                   newRuntimePeerClient(certHolder, floor, options.logger),
+		log:                     options.logger,
+		clock:                   options.clock,
 	}
 	rt.serverCertNotAfter.Store(serverCertNotAfter.UnixMilli())
 
@@ -309,7 +310,7 @@ func (rt *Runtime) Run(parentCtx context.Context) error {
 		// Renew the runtime's own server and peer certificate before it expires
 		rt.runServerCertRenewal,
 
-		// Recompute the cluster feature floor periodically and follow it
+		// Apply the cluster feature floor that health checks and membership renewals report
 		rt.runFeatureFloor,
 
 		// Keep this replica's membership registered, which counts toward the cluster feature floor and lets other replicas route management requests to it

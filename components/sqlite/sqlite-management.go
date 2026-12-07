@@ -802,42 +802,76 @@ func (s *SQLiteProvider) ListWorkflowEvents(ctx context.Context, req components.
 	return res, nil
 }
 
-// RegisterRuntime records or renews a runtime replica's membership lease
-func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) error {
+// RegisterRuntime records or renews a runtime replica's membership lease and returns the cluster feature floor
+func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error) {
 	now := s.clock.Now()
+	level := int(req.FeatureLevel.Normalize())
 
-	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
+	type registration struct {
+		renewal bool
+		floor   components.FeatureLevel
+	}
+	reg, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (r registration, rErr error) {
+		queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+		defer cancel()
 
-	// A single conditional upsert is race-free: SQLite serializes writers, and an existing row is only taken over when it has the same address (a renewal) or its lease expired
-	// A row held by another address with a live lease leaves the statement with no affected rows
-	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-	res, err := s.db.ExecContext(queryCtx,
-		`INSERT INTO `+s.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, runtime_feature_level)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (runtime_id) DO UPDATE SET
-			runtime_address = excluded.runtime_address,
-			runtime_last_heartbeat = excluded.runtime_last_heartbeat,
-			runtime_expires_at = excluded.runtime_expires_at,
-			runtime_feature_level = excluded.runtime_feature_level
-		WHERE
-			runtime_address = excluded.runtime_address
-			OR runtime_expires_at < ?`,
-		req.RuntimeID, req.Address, now.UnixMilli(), now.Add(req.TTL).UnixMilli(), int(req.FeatureLevel.Normalize()), now.UnixMilli(),
-	)
+		// A plain renewal of a live membership at the same address and a level no higher than before can't raise the floor
+		// SQLite's RETURNING only sees the new row, so the previous one is read first
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		rErr = tx.QueryRowContext(queryCtx,
+			`SELECT runtime_address = ? AND runtime_expires_at >= ? AND coalesce(runtime_feature_level, 0) >= ?
+			FROM `+s.tablePrefix+`runtimes
+			WHERE runtime_id = ?`,
+			req.Address, now.UnixMilli(), level, req.RuntimeID,
+		).Scan(&r.renewal)
+		if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
+			return r, fmt.Errorf("error reading the existing membership: %w", rErr)
+		}
+
+		// A single conditional upsert is race-free: SQLite serializes writers, and an existing row is only taken over when it has the same address (a renewal) or its lease expired
+		// A row held by another address with a live lease leaves the statement with no returned row
+		var floor int
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		rErr = tx.QueryRowContext(queryCtx,
+			`INSERT INTO `+s.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, runtime_feature_level)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (runtime_id) DO UPDATE SET
+				runtime_address = excluded.runtime_address,
+				runtime_last_heartbeat = excluded.runtime_last_heartbeat,
+				runtime_expires_at = excluded.runtime_expires_at,
+				runtime_feature_level = excluded.runtime_feature_level
+			WHERE
+				runtime_address = excluded.runtime_address
+				OR runtime_expires_at < ?
+			RETURNING coalesce((SELECT feature_floor FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0)`,
+			req.RuntimeID, req.Address, now.UnixMilli(), now.Add(req.TTL).UnixMilli(), level, now.UnixMilli(),
+		).Scan(&floor)
+		if errors.Is(rErr, sql.ErrNoRows) {
+			return r, components.ErrRuntimeIDInUse
+		} else if rErr != nil {
+			return r, fmt.Errorf("error registering runtime: %w", mapFeatureLevelError(rErr))
+		}
+		r.floor = components.FeatureLevel(floor)
+
+		return r, nil
+	})
 	if err != nil {
-		return fmt.Errorf("error registering runtime: %w", mapFeatureLevelError(err))
+		return components.RegisterRuntimeRes{}, err
+	}
+	res := components.RegisterRuntimeRes{FeatureFloor: reg.floor}
+	if reg.renewal {
+		return res, nil
 	}
 
-	affected, err := res.RowsAffected()
+	// A replica that joins or reports a higher level may raise the floor, for example as the first member of an empty cluster
+	// The membership is already recorded, so a failed recompute is only logged and the floor read with the write is returned
+	floor, err := s.RaiseFeatureFloor(ctx)
 	if err != nil {
-		return fmt.Errorf("error counting affected rows: %w", err)
+		s.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after registering a runtime", slog.Any("error", err))
+		return res, nil
 	}
-	if affected == 0 {
-		return components.ErrRuntimeIDInUse
-	}
-
-	return nil
+	res.FeatureFloor = floor
+	return res, nil
 }
 
 // UnregisterRuntime removes the membership record of a runtime replica if it is still held by the given address

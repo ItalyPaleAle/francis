@@ -1289,7 +1289,7 @@ func TestPersistHook_UpdateActorHost(t *testing.T) {
 		},
 	}
 
-	err = p.UpdateActorHost(t.Context(), res.HostID, updateReq)
+	_, err = p.UpdateActorHost(t.Context(), res.HostID, updateReq)
 	require.NoError(t, err)
 
 	// Verify PersistChanges was called

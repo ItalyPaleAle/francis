@@ -312,7 +312,10 @@ Changes that require support from every node in the cluster, such as a new certi
 - The cluster tracks the lowest level among live members as its _feature floor_. The floor only increases.
 - Once the floor reaches level `N`, features for that level are enabled cluster-wide and nodes below level `N` can no longer join.
 
-The floor advances automatically once all live members report a higher level. Any node that is offline during an upgrade must be upgraded before rejoining. The [dashboard](/docs/dashboard) and [management API](/docs/management-api) report each member's level and the current floor, and runtimes export the floor as the `francis.runtime.feature.floor` [metric](/docs/observability).
+The floor advances automatically once all live members report a higher level.  
+Any node that is offline during an upgrade must be upgraded before rejoining.
+
+The [dashboard](/docs/dashboard) and [management API](/docs/management-api) report each member's level and the current floor, and runtimes export the floor as the `francis.runtime.feature.floor` [metric](/docs/observability).
 
 | Level | Feature |
 | --- | --- |

@@ -911,9 +911,9 @@ func TestPostgresManagement(t *testing.T) {
 
 	t.Run("expired runtimes are garbage collected", func(t *testing.T) {
 		// Register one runtime with a short lease and one with a long lease, then collect garbage once only the short lease has expired
-		err := p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-gc-short", Address: "10.0.0.1:1", TTL: 10 * time.Second})
+		_, err := p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-gc-short", Address: "10.0.0.1:1", TTL: 10 * time.Second})
 		require.NoError(t, err)
-		err = p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-gc-long", Address: "10.0.0.2:1", TTL: time.Hour})
+		_, err = p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-gc-long", Address: "10.0.0.2:1", TTL: time.Hour})
 		require.NoError(t, err)
 		err = p.AdvanceClock(time.Minute)
 		require.NoError(t, err)

@@ -63,8 +63,6 @@ type runtimeOptions struct {
 
 	// forceLegacyCrypto keeps the runtime on Ed25519 credentials at the baseline feature level 0, so the cluster can't switch to ML-DSA-87 while it's live
 	forceLegacyCrypto bool
-	// featureFloorPollInterval is how often the runtime recomputes the cluster feature floor
-	featureFloorPollInterval time.Duration
 
 	// Allows setting a clock for testing
 	clock clock.WithTicker
@@ -86,11 +84,6 @@ func WithRuntimePSKs(psks ...[]byte) RuntimeOption {
 // This option will be deprecated in a future release
 func WithForceLegacyCrypto(force bool) RuntimeOption {
 	return func(o *runtimeOptions) { o.forceLegacyCrypto = force }
-}
-
-// WithFeatureFloorPollInterval sets how often the runtime recomputes the cluster feature floor (defaults to 10s)
-func WithFeatureFloorPollInterval(d time.Duration) RuntimeOption {
-	return func(o *runtimeOptions) { o.featureFloorPollInterval = d }
 }
 
 // WithRuntimeID sets the identity placed in the runtime server certificate

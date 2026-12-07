@@ -250,6 +250,23 @@ func (p *PostgresProvider) checkFeatureLevel(ctx context.Context, tx pgx.Tx, lev
 	return components.FeatureLevel(floor), nil
 }
 
+// readFeatureFloor reads the cluster feature floor without recomputing it, defaulting to the baseline level 0 if no row exists
+func (p *PostgresProvider) readFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	var floor int
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := p.db.QueryRow(queryCtx,
+		`SELECT coalesce((SELECT feature_floor FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0)`,
+	).Scan(&floor)
+	if err != nil {
+		return 0, fmt.Errorf("error reading the cluster feature floor: %w", err)
+	}
+
+	return components.FeatureLevel(floor), nil
+}
+
 // RaiseFeatureFloor recomputes and returns the cluster feature floor
 func (p *PostgresProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)

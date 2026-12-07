@@ -35,17 +35,9 @@ func (h *Host) followFeatureFloor(floor components.FeatureLevel) error {
 	return nil
 }
 
-// refreshFeatureFloor recomputes the cluster feature floor and stops the host if the floor exceeds what this host supports
-func (h *Host) refreshFeatureFloor(ctx context.Context) {
-	rCtx, cancel := context.WithTimeout(ctx, h.providerRequestTimeout)
-	floor, err := h.actorProvider.RaiseFeatureFloor(rCtx)
-	cancel()
-	if err != nil {
-		h.log.WarnContext(ctx, "Failed to recompute the cluster feature floor", slog.Any("error", err))
-		return
-	}
-
-	err = h.followFeatureFloor(floor)
+// observeHealthCheckFloor follows the cluster feature floor returned by a health check and stops the host if the floor exceeds what this host supports
+func (h *Host) observeHealthCheckFloor(floor components.FeatureLevel) {
+	err := h.followFeatureFloor(floor)
 	if err != nil {
 		select {
 		case h.floorFatal <- err:

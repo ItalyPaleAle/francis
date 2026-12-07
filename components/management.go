@@ -71,9 +71,10 @@ type ManagementProvider interface {
 	// GetLiveJobPayload returns the raw payload of a live (pending or active) job identified by its actor ref and idempotency name, or ErrNoJob when absent
 	GetLiveJobPayload(ctx context.Context, ref ref.AlarmRef) ([]byte, error)
 
-	// RegisterRuntime records or renews the membership of a runtime replica, extending its lease to now+ttl
+	// RegisterRuntime records or renews the membership of a runtime replica, extending its lease to now+ttl, and returns the cluster feature floor
+	// It recomputes the floor when the replica joins or its feature level increases, but not on a plain renewal
 	// It returns ErrRuntimeIDInUse if another address currently holds a live lease for the same runtime ID
-	RegisterRuntime(ctx context.Context, req RegisterRuntimeReq) error
+	RegisterRuntime(ctx context.Context, req RegisterRuntimeReq) (RegisterRuntimeRes, error)
 
 	// UnregisterRuntime removes the membership record of a runtime replica, if it is still held by the given address
 	// It is idempotent: removing a record that does not exist is not an error
@@ -365,6 +366,12 @@ type RegisterRuntimeReq struct {
 	TTL time.Duration
 	// FeatureLevel is the runtime's feature level (0 is the baseline, and negative values count as 0)
 	FeatureLevel FeatureLevel
+}
+
+// RegisterRuntimeRes is the response object for the RegisterRuntime method
+type RegisterRuntimeRes struct {
+	// FeatureFloor is the cluster feature floor after the registration
+	FeatureFloor FeatureLevel
 }
 
 // RuntimeInfo describes a runtime replica with a live membership lease

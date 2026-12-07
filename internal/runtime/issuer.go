@@ -22,8 +22,8 @@ import (
 // runtimeServerCertTTL is the lifetime of the runtime's own server and peer-client certificate, renewed automatically at its midpoint
 const runtimeServerCertTTL = 24 * time.Hour
 
-// errForceLegacyCrypto is returned when forceLegacyCrypto is enabled on a cluster whose feature floor is already 2 or higher
-var errForceLegacyCrypto = errors.New("forceLegacyCrypto is enabled, but the cluster feature floor is already 2 or higher (unset forceLegacyCrypto to use ML-DSA-87 credentials)")
+// errForceLegacyCrypto is returned when forceLegacyCrypto is enabled on a cluster whose feature floor is already above the baseline level 0
+var errForceLegacyCrypto = errors.New("forceLegacyCrypto is enabled, but the cluster feature floor is already 1 or higher (unset forceLegacyCrypto to use ML-DSA-87 credentials)")
 
 // resolveBootstrap validates that exactly one host bootstrap method is configured and builds the PSK validator when that method is selected
 // The JWT validator is built later in Run so its refresh goroutine is bound to the run context

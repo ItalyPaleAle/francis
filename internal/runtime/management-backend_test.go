@@ -88,7 +88,7 @@ func TestManagementRouteExplainsAnUnreachableAdvertiseAddress(t *testing.T) {
 	b := &managementBackend{rt: rt}
 
 	// Another replica registered its unspecified bind address, which this replica can't dial
-	err := prov.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "other", Address: ":8443", TTL: time.Minute})
+	_, err := prov.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "other", Address: ":8443", TTL: time.Minute})
 	require.NoError(t, err)
 	res, err := prov.RegisterHost(t.Context(), components.RegisterHostReq{
 		Address:    "127.0.0.1:9999",

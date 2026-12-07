@@ -25,6 +25,7 @@ import (
 	"github.com/italypaleale/francis/components/postgres"
 	"github.com/italypaleale/francis/components/sqlite"
 	"github.com/italypaleale/francis/components/standalone"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
 	"github.com/italypaleale/francis/internal/cryptopolicy"
@@ -113,6 +114,9 @@ type Host struct {
 	forceLegacyCrypto bool
 	// floorFatal receives an error if the cluster floor advances beyond what this host supports
 	floorFatal chan error
+	// recordedLevel is the feature level last recorded with the provider, set at registration and then only changed by the health check loop
+	// Health checks only send the level when it differs, since a changed level is the only time a health check can raise the floor
+	recordedLevel components.FeatureLevel
 	// holder stores this host's self-issued workload certificate and the trust bundle, read live by the peer TLS configs
 	holder *certholder.Holder
 	// selfCertMu serializes certificate issuance between periodic renewal and feature floor updates
@@ -384,10 +388,11 @@ func (h *Host) Run(parentCtx context.Context) error {
 
 	// Register the host
 	registerCtx, registerCancel := context.WithTimeout(parentCtx, h.providerRequestTimeout)
+	h.recordedLevel = h.featureLevel()
 	res, err := h.actorProvider.RegisterHost(registerCtx, components.RegisterHostReq{
 		Address:      h.address,
 		ActorTypes:   h.core.RegisteredActorTypes(),
-		FeatureLevel: h.featureLevel(),
+		FeatureLevel: h.recordedLevel,
 	})
 	registerCancel()
 	if errors.Is(err, components.ErrFeatureLevelBelowFloor) && h.forceLegacyCrypto {
@@ -584,7 +589,7 @@ func (h *Host) persistDraining() {
 	// Use a background context, as the host's own context is likely canceled at this point
 	ctx, cancel := context.WithTimeout(context.Background(), h.providerRequestTimeout)
 	defer cancel()
-	err := h.actorProvider.UpdateActorHost(ctx, hostID, components.UpdateActorHostReq{Draining: true})
+	_, err := h.actorProvider.UpdateActorHost(ctx, hostID, components.UpdateActorHostReq{Draining: true})
 	switch {
 	case errors.Is(err, components.ErrHostUnregistered):
 		// The registration is already gone, so there is nothing to mark
@@ -700,16 +705,24 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 	for {
 		select {
 		case <-t.C():
+			// Send the level only when it changed, since that's the only time a health check can raise the floor
+			// Once the host follows the latest level it supports, the floor can't rise past its own level while it's registered, so there's no need to read it
+			req := components.UpdateActorHostReq{
+				UpdateLastHealthCheck: true,
+				ReturnFeatureFloor:    h.floor.Get() < featurelevels.Latest(),
+			}
+			level := h.featureLevel()
+			if level != h.recordedLevel {
+				req.FeatureLevel = level
+			}
+
 			h.log.DebugContext(parentCtx, "Sending health check to the provider")
-			_, err = backoff.Retry(parentCtx, func() (r struct{}, rErr error) {
+			var res components.UpdateActorHostRes
+			res, err = backoff.Retry(parentCtx, func() (components.UpdateActorHostRes, error) {
 				ctx, cancel := context.WithTimeout(parentCtx, policy.AttemptTimeout())
 				defer cancel()
-				hostID := h.HostID()
-				rErr = h.actorProvider.UpdateActorHost(ctx, hostID, components.UpdateActorHostReq{
-					UpdateLastHealthCheck: true,
-					Retry:                 policy.Attempts() > 0,
-					FeatureLevel:          h.featureLevel(),
-				})
+				req.Retry = policy.Attempts() > 0
+				r, rErr := h.actorProvider.UpdateActorHost(ctx, h.HostID(), req)
 				switch {
 				case errors.Is(rErr, components.ErrHostUnregistered):
 					// Registration has expired, so no point in retrying anymore
@@ -726,9 +739,14 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 				h.log.ErrorContext(parentCtx, "Health check failed", slog.Any("error", err))
 				return fmt.Errorf("failed to perform health check: %w", err)
 			}
+			if req.FeatureLevel > 0 {
+				h.recordedLevel = req.FeatureLevel
+			}
 
-			// Recompute the cluster feature floor after each health check so expired hosts stop holding the floor back
-			h.refreshFeatureFloor(parentCtx)
+			// Follow the floor the health check returned, or stop the host if it exceeds what this host supports
+			if req.ReturnFeatureFloor {
+				h.observeHealthCheckFloor(res.FeatureFloor)
+			}
 		case <-parentCtx.Done():
 			// Stop when the context is canceled
 			return parentCtx.Err()

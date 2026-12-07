@@ -975,20 +975,29 @@ func (_c *MockManagementProvider_QueryJobs_Call) RunAndReturn(run func(ctx conte
 }
 
 // RegisterRuntime provides a mock function for the type MockManagementProvider
-func (_mock *MockManagementProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) error {
+func (_mock *MockManagementProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error) {
 	ret := _mock.Called(ctx, req)
 
 	if len(ret) == 0 {
 		panic("no return value specified for RegisterRuntime")
 	}
 
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, components.RegisterRuntimeReq) error); ok {
+	var r0 components.RegisterRuntimeRes
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error)); ok {
+		return returnFunc(ctx, req)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, components.RegisterRuntimeReq) components.RegisterRuntimeRes); ok {
 		r0 = returnFunc(ctx, req)
 	} else {
-		r0 = ret.Error(0)
+		r0 = ret.Get(0).(components.RegisterRuntimeRes)
 	}
-	return r0
+	if returnFunc, ok := ret.Get(1).(func(context.Context, components.RegisterRuntimeReq) error); ok {
+		r1 = returnFunc(ctx, req)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
 }
 
 // MockManagementProvider_RegisterRuntime_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RegisterRuntime'
@@ -1021,12 +1030,12 @@ func (_c *MockManagementProvider_RegisterRuntime_Call) Run(run func(ctx context.
 	return _c
 }
 
-func (_c *MockManagementProvider_RegisterRuntime_Call) Return(err error) *MockManagementProvider_RegisterRuntime_Call {
-	_c.Call.Return(err)
+func (_c *MockManagementProvider_RegisterRuntime_Call) Return(registerRuntimeRes components.RegisterRuntimeRes, err error) *MockManagementProvider_RegisterRuntime_Call {
+	_c.Call.Return(registerRuntimeRes, err)
 	return _c
 }
 
-func (_c *MockManagementProvider_RegisterRuntime_Call) RunAndReturn(run func(ctx context.Context, req components.RegisterRuntimeReq) error) *MockManagementProvider_RegisterRuntime_Call {
+func (_c *MockManagementProvider_RegisterRuntime_Call) RunAndReturn(run func(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error)) *MockManagementProvider_RegisterRuntime_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -133,16 +133,20 @@ func (rt *Runtime) advertisedAddress(ctx context.Context) string {
 	return rt.membershipAddress(ctx)
 }
 
-// registerMembership records or renews this replica's membership lease, with the feature level it currently reports
-func (rt *Runtime) registerMembership(ctx context.Context, address string) error {
+// registerMembership records or renews this replica's membership lease, with the feature level it currently reports, and returns the cluster feature floor
+func (rt *Runtime) registerMembership(ctx context.Context, address string) (components.FeatureLevel, error) {
 	rCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
 	defer cancel()
-	return rt.provider.RegisterRuntime(rCtx, components.RegisterRuntimeReq{
+	res, err := rt.provider.RegisterRuntime(rCtx, components.RegisterRuntimeReq{
 		RuntimeID:    rt.runtimeID,
 		Address:      address,
 		TTL:          runtimeMembershipTTL,
 		FeatureLevel: rt.featureLevel(),
 	})
+	if err != nil {
+		return 0, err
+	}
+	return res.FeatureFloor, nil
 }
 
 // runMembership keeps this replica's membership lease registered until the context is canceled, then removes it
@@ -158,7 +162,11 @@ func (rt *Runtime) runMembership(ctx context.Context) error {
 	warnUnreachable := address != "" && isUnspecifiedAddress(address)
 
 	register := func() {
-		err := rt.registerMembership(ctx, address)
+		floor, err := rt.registerMembership(ctx, address)
+		if err == nil {
+			// Renewals always return the floor, which is how this runtime notices a floor raised past what it supports after its membership lapsed
+			rt.reportFeatureFloor(floor)
+		}
 		switch {
 		case errors.Is(err, components.ErrRuntimeIDInUse):
 			rt.log.ErrorContext(ctx,
