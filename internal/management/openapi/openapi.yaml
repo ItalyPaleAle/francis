@@ -371,6 +371,33 @@ components:
       - live
       - partial
       type: object
+    ClusterFeatureLevels:
+      description: The cluster feature floor and the number of hosts at each feature
+        level. Each member reports the highest feature level it currently supports,
+        and features for a level are enabled cluster-wide once the floor reaches that
+        level.
+      properties:
+        floor:
+          description: The cluster feature floor (the minimum feature level across
+            live members)
+          minimum: 0
+          type: integer
+        hostLevels:
+          additionalProperties:
+            type: integer
+          description: Number of hosts at each feature level, keyed by level (levels
+            0 through `latest` are always present)
+          type: object
+        latest:
+          description: The highest feature level supported by the replica serving
+            this request
+          minimum: 0
+          type: integer
+      required:
+      - floor
+      - hostLevels
+      - latest
+      type: object
     ClusterHosts:
       properties:
         connected:
@@ -397,6 +424,8 @@ components:
           description: The holder of the cluster exclusive-access lease, `null` when
             none is held; while held, actions are refused
           nullable: true
+        featureLevels:
+          $ref: '#/components/schemas/ClusterFeatureLevels'
         hosts:
           $ref: '#/components/schemas/ClusterHosts'
         jobs:
@@ -435,6 +464,7 @@ components:
       required:
       - activations
       - exclusiveLease
+      - featureLevels
       - hosts
       - jobs
       - observedAt
@@ -684,6 +714,10 @@ components:
           type: string
         draining:
           type: boolean
+        featureLevel:
+          description: The host's feature level
+          minimum: 0
+          type: integer
         hostId:
           type: string
         lastHealthCheck:
@@ -708,6 +742,7 @@ components:
       - actorTypeCount
       - address
       - draining
+      - featureLevel
       - hostId
       - lastHealthCheck
       - placementCount
@@ -766,6 +801,10 @@ components:
           type: string
         draining:
           type: boolean
+        featureLevel:
+          description: The host's feature level
+          minimum: 0
+          type: integer
         hostId:
           type: string
         lastHealthCheck:
@@ -802,6 +841,7 @@ components:
       - actorTypes
       - address
       - draining
+      - featureLevel
       - hostId
       - lastHealthCheck
       - observedAt
@@ -1200,6 +1240,8 @@ components:
     Runtime:
       properties:
         address:
+          description: Peer address other replicas dial to reach this replica (empty
+            when the management API is disabled on that replica)
           type: string
         connectedHosts:
           description: The number of host sessions the replica holds, `null` when
@@ -1213,6 +1255,10 @@ components:
           description: When the replica's membership expires unless renewed
           format: date-time
           type: string
+        featureLevel:
+          description: The replica's feature level
+          minimum: 0
+          type: integer
         lastHeartbeat:
           format: date-time
           type: string
@@ -1225,6 +1271,7 @@ components:
       - address
       - connectedHosts
       - expiresAt
+      - featureLevel
       - lastHeartbeat
       - runtimeId
       - self
@@ -2231,7 +2278,7 @@ paths:
       description: |-
         Requires scope `cluster:read`.
 
-        Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, placements, live activations, jobs by status, and workflow instances by status.
+        Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, placements, live activations, jobs by status, and workflow instances by status.
         Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
         The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
         The counts are gathered from separate reads and are not transactionally consistent with each other.

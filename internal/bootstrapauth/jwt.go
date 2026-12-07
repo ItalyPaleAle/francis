@@ -2,7 +2,7 @@ package bootstrapauth
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,8 +36,8 @@ const (
 	maxJWKSRedirects = 3
 )
 
-// jwtChannelBindDomain domain-separates the Ed25519 proof-of-possession signature that binds a JWT bootstrap registration to its TLS session
-var jwtChannelBindDomain = []byte("francis-bootstrap-jwt-v1")
+// jwtChannelBindDomainV2 is the domain separator and ML-DSA context string for v2 JWT bootstrap channel-binding proofs
+const jwtChannelBindDomainV2 = "francis-bootstrap-jwt-v2"
 
 // JWTConfig configures validation of host bootstrap tokens
 // Exactly one of JWKSURL or StaticJWKS must be set, which is how the pluggable key source is selected
@@ -153,26 +153,40 @@ func (v *JWTValidator) Validate(token string) (subject, joinToken string, expire
 	return subject, jti, exp, nil
 }
 
-// SignJWTChannelBinding signs the TLS channel-binding value and bootstrap token with the host's workload private key
-// This binds the registration request and workload public key to one specific TLS session
-func SignJWTChannelBinding(priv ed25519.PrivateKey, cb []byte, token string) []byte {
-	return ed25519.Sign(priv, jwtChannelBindTranscript(cb, token))
+// SignJWTChannelBinding signs the TLS channel-binding value, bootstrap token, and SPKI-encoded workload public key with the host's ML-DSA-87 key
+// This proves possession of the private key and binds the registration request to the TLS session
+func SignJWTChannelBinding(priv *mldsa.PrivateKey, spki []byte, cb []byte, token string) ([]byte, error) {
+	if priv == nil || priv.PublicKey().Parameters() != mldsa.MLDSA87() {
+		return nil, errors.New("the JWT bootstrap proof requires an ML-DSA-87 key")
+	}
+
+	return priv.Sign(nil, JWTChannelBindTranscript(jwtChannelBindDomainV2, cb, token, spki), &mldsa.Options{Context: jwtChannelBindDomainV2})
 }
 
-// VerifyJWTChannelBinding verifies that proof was signed by pub over the given TLS channel-binding value and bootstrap token
-func VerifyJWTChannelBinding(pub []byte, cb []byte, token string, proof []byte) bool {
-	if len(pub) != ed25519.PublicKeySize || len(proof) != ed25519.SignatureSize || len(cb) == 0 {
+// VerifyJWTChannelBinding verifies that proof was signed by pub over the TLS channel binding, bootstrap token, and SPKI-encoded public key
+func VerifyJWTChannelBinding(pub *mldsa.PublicKey, spki []byte, cb []byte, token string, proof []byte) bool {
+	if pub == nil || pub.Parameters() != mldsa.MLDSA87() || len(proof) != mldsa.MLDSA87SignatureSize || len(cb) == 0 || len(spki) == 0 {
 		return false
 	}
 
-	return ed25519.Verify(ed25519.PublicKey(pub), jwtChannelBindTranscript(cb, token), proof)
+	err := mldsa.Verify(pub, JWTChannelBindTranscript(jwtChannelBindDomainV2, cb, token, spki), proof, &mldsa.Options{Context: jwtChannelBindDomainV2})
+	return err == nil
 }
 
-func jwtChannelBindTranscript(cb []byte, token string) []byte {
-	out := make([]byte, 0, 12+len(jwtChannelBindDomain)+len(cb)+len(token))
-	out = appendField(out, jwtChannelBindDomain)
+// JWTChannelBindTranscript builds the length-prefixed transcript signed by a JWT bootstrap proof
+func JWTChannelBindTranscript(domain string, cb []byte, token string, extra ...[]byte) []byte {
+	size := 4 + len(domain) + 4 + len(cb) + 4 + len(token)
+	for _, e := range extra {
+		size += 4 + len(e)
+	}
+
+	out := make([]byte, 0, size)
+	out = appendField(out, []byte(domain))
 	out = appendField(out, cb)
 	out = appendField(out, []byte(token))
+	for _, e := range extra {
+		out = appendField(out, e)
+	}
 	return out
 }
 

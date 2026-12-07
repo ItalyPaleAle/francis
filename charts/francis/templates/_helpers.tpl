@@ -153,6 +153,10 @@ runtimePSKs:
 {{- range .Values.runtimePSKs }}
   - {{ . | quote }}
 {{- end }}
+{{- if .Values.forceLegacyCrypto }}
+
+forceLegacyCrypto: true
+{{- end }}
 
 bootstrap:
   method: {{ lower .Values.bootstrap.method | quote }}

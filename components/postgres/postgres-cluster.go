@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/clusterstate"
@@ -226,4 +227,55 @@ func (p *PostgresProvider) ReleaseExclusiveLease(ctx context.Context, owner stri
 		return fmt.Errorf("error releasing exclusive lease: %w", err)
 	}
 	return nil
+}
+
+// featureLevelBelowFloorMessage is the exception message raised by the feature level functions and triggers
+const featureLevelBelowFloorMessage = "FEATURE_LEVEL_BELOW_FLOOR"
+
+// checkFeatureLevel checks a member's feature level against the cluster floor inside a registration transaction and returns the floor
+func (p *PostgresProvider) checkFeatureLevel(ctx context.Context, tx pgx.Tx, level components.FeatureLevel) (components.FeatureLevel, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	var floor int
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := tx.QueryRow(queryCtx,
+		`SELECT `+p.tablePrefix+`check_feature_level_v1($1, $2::interval)`,
+		int(level.Normalize()),
+		p.cfg.HostHealthCheckDeadline,
+	).Scan(&floor)
+	if err != nil {
+		return 0, mapFeatureLevelError(err)
+	}
+	return components.FeatureLevel(floor), nil
+}
+
+// RaiseFeatureFloor recomputes and returns the cluster feature floor
+func (p *PostgresProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	var floor int
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := p.db.QueryRow(queryCtx,
+		`SELECT `+p.tablePrefix+`raise_feature_floor_v1($1::interval)`,
+		p.cfg.HostHealthCheckDeadline,
+	).Scan(&floor)
+	if err != nil {
+		return 0, fmt.Errorf("error raising the cluster feature floor: %w", err)
+	}
+	return components.FeatureLevel(floor), nil
+}
+
+// mapFeatureLevelError maps a FEATURE_LEVEL_BELOW_FLOOR database exception to components.ErrFeatureLevelBelowFloor
+func mapFeatureLevelError(err error) error {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok || pgErr.Code != "P0001" || pgErr.Message != featureLevelBelowFloorMessage {
+		return err
+	}
+
+	if pgErr.Detail != "" {
+		return fmt.Errorf("%w: %s", components.ErrFeatureLevelBelowFloor, pgErr.Detail)
+	}
+	return components.ErrFeatureLevelBelowFloor
 }

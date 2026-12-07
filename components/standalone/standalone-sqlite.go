@@ -180,6 +180,12 @@ func (s *StandaloneSQLiteBacked) Init(ctx context.Context) error {
 		return fmt.Errorf("failed to load data from database: %w", err)
 	}
 
+	// Load the persisted cluster feature floor
+	err = s.loadFeatureFloor(ctx)
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 

@@ -3,6 +3,7 @@ import {
     formatBounded,
     formatCapacity,
     formatDuration,
+    formatHostsBelowLevel,
     formatJobRetention,
     formatRelative,
     formatRetention,
@@ -60,6 +61,17 @@ describe('formatDuration', () => {
         expect(formatDuration(30_000)).toBe('30s')
         expect(formatDuration(5_400_000)).toBe('1h 30m')
         expect(formatDuration(90_061_000)).toBe('1d 1h')
+    })
+})
+
+describe('formatHostsBelowLevel', () => {
+    it('lists the hosts below a level in order, skipping empty levels', () => {
+        expect(formatHostsBelowLevel({ '2': 5, '1': 1, '0': 2 }, 2)).toBe('2 hosts at level 0, 1 at level 1')
+        expect(formatHostsBelowLevel({ '0': 0, '1': 1, '2': 4 }, 2)).toBe('1 host at level 1')
+    })
+
+    it('is empty when every host is at the level', () => {
+        expect(formatHostsBelowLevel({ '0': 0, '1': 0, '2': 4 }, 2)).toBe('')
     })
 })
 

@@ -14,7 +14,8 @@ func init() {
 	registerSubcommand("print-ca", runPrintCA)
 }
 
-// runPrintCA derives the cluster CA from the configured runtime PSKs and writes the PEM-encoded certificates to stdout
+// runPrintCA derives the cluster CA roots from the configured runtime PSKs and writes them as PEM to stdout
+// ML-DSA-87 roots are printed first, each preceded by a comment line with its algorithm
 func runPrintCA(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("print-ca", flag.ExitOnError)
 
@@ -47,8 +48,9 @@ func runPrintCA(_ context.Context, args []string) int {
 		return 1
 	}
 
-	for _, pem := range bundle {
-		_, _ = os.Stdout.Write(pem)
+	for _, root := range bundle {
+		fmt.Fprintf(os.Stdout, "# %s\n", root.Algorithm)
+		_, _ = os.Stdout.Write(root.PEM)
 	}
 
 	return 0

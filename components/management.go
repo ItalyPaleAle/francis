@@ -106,6 +106,8 @@ type ExclusiveLeaseInfo struct {
 	Owner string
 	// ExpiresAt is when the lease expires unless renewed
 	ExpiresAt time.Time
+	// FeatureLevel is the runtime's recorded feature level
+	FeatureLevel FeatureLevel
 }
 
 // IsHeld reports whether a live lease is held
@@ -145,6 +147,8 @@ type HostDetails struct {
 	RuntimeID string
 	// Draining is true when the host was marked draining
 	Draining bool
+	// FeatureLevel is the host's recorded feature level
+	FeatureLevel FeatureLevel
 	// ActorTypes are the actor types the host serves, ordered by actor type
 	ActorTypes []HostActorTypeDetails
 }
@@ -359,6 +363,8 @@ type RegisterRuntimeReq struct {
 	Address string
 	// TTL is how long the membership lease lasts unless renewed
 	TTL time.Duration
+	// FeatureLevel is the runtime's feature level (0 is the baseline, and negative values count as 0)
+	FeatureLevel FeatureLevel
 }
 
 // RuntimeInfo describes a runtime replica with a live membership lease
@@ -369,4 +375,6 @@ type RuntimeInfo struct {
 	LastHeartbeat time.Time
 	// ExpiresAt is when the lease expires unless renewed
 	ExpiresAt time.Time
+	// FeatureLevel is the runtime's recorded feature level
+	FeatureLevel FeatureLevel
 }

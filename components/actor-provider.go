@@ -49,6 +49,11 @@ type ActorProvider interface {
 	// If the host doesn't exist, returns ErrHostUnregistered.
 	UpdateActorHost(ctx context.Context, hostID string, req UpdateActorHostReq) error
 
+	// RaiseFeatureFloor recomputes and returns the cluster feature floor.
+	// The floor is raised to the minimum feature level across live hosts and runtimes
+	// It never decreases
+	RaiseFeatureFloor(ctx context.Context) (FeatureLevel, error)
+
 	// UnregisterHost unregisters an actor host.
 	// If the host doesn't exist, returns ErrHostUnregistered.
 	// When opts.SessionID is set and the registration is now owned by a different session, the host is left in place and ErrHostSuperseded is returned.
@@ -212,6 +217,9 @@ type RegisterHostReq struct {
 	// RuntimeID is the ID of the runtime replica that owns the host's session, stored next to SessionID and replaced with it on every reattach
 	// Empty for hosts that are not connected through a runtime, such as in-process hosts
 	RuntimeID string
+	// FeatureLevel is the host's feature level
+	// Registration fails with ErrFeatureLevelBelowFloor if the level is below the cluster floor
+	FeatureLevel FeatureLevel
 }
 
 // RegisterHostRes is the response object for the RegisterHost method.
@@ -221,6 +229,8 @@ type RegisterHostRes struct {
 	// Reattached is true if the registration reattached to an existing host (matching req.ExistingHostID)
 	// If false, a new host registration was created
 	Reattached bool
+	// FeatureFloor is the current cluster feature floor
+	FeatureFloor FeatureLevel
 }
 
 // UpdateActorHostReq is the request object for the UpdateActorHost method.
@@ -239,6 +249,9 @@ type UpdateActorHostReq struct {
 	Draining bool
 	// SessionID, when non-empty, makes the update conditional on the registration still being owned by this session (returning ErrHostSuperseded otherwise)
 	SessionID string
+	// FeatureLevel, when above the baseline level 0, updates the host's recorded feature level
+	// A zero level leaves the recorded level unchanged, so a health check that doesn't report a level keeps the one the host registered with
+	FeatureLevel FeatureLevel
 }
 
 // UnregisterHostOpts contains options for UnregisterHost.
@@ -302,6 +315,8 @@ type HostInfo struct {
 	Address string
 	// Time of the host's last health check
 	LastHealthCheck time.Time
+	// FeatureLevel is the host's recorded feature level
+	FeatureLevel FeatureLevel
 }
 
 // LookupActorOpts contains options for LookupActor.

@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,6 +16,8 @@ import (
 	"github.com/quic-go/webtransport-go"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/netutils"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
@@ -122,23 +123,42 @@ func isUnspecifiedAddress(address string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
+// advertisedAddress returns the address this replica records with its membership
+// A replica without the management API doesn't serve the peer endpoint, so it records no address and other replicas know they can't reach its hosts through it
+func (rt *Runtime) advertisedAddress(ctx context.Context) string {
+	if rt.management == nil {
+		return ""
+	}
+
+	return rt.membershipAddress(ctx)
+}
+
+// registerMembership records or renews this replica's membership lease, with the feature level it currently reports
+func (rt *Runtime) registerMembership(ctx context.Context, address string) error {
+	rCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
+	defer cancel()
+	return rt.provider.RegisterRuntime(rCtx, components.RegisterRuntimeReq{
+		RuntimeID:    rt.runtimeID,
+		Address:      address,
+		TTL:          runtimeMembershipTTL,
+		FeatureLevel: rt.featureLevel(),
+	})
+}
+
 // runMembership keeps this replica's membership lease registered until the context is canceled, then removes it
+// The membership counts toward the cluster feature floor, and with the management API enabled it also lets other replicas route management requests to this one
 // A runtime ID held by another live replica is logged and retried rather than stopping the runtime, since the other replica may be a previous process that has not expired yet
 func (rt *Runtime) runMembership(ctx context.Context) error {
-	address := rt.membershipAddress(ctx)
-	rt.log.InfoContext(ctx, "Advertising runtime address to other replicas", slog.String("address", address))
+	address := rt.advertisedAddress(ctx)
+	if address != "" {
+		rt.log.InfoContext(ctx, "Advertising runtime address to other replicas", slog.String("address", address))
+	}
 
 	// An unspecified address only matters once another replica needs to reach this one, so it is reported once another replica is seen
-	warnUnreachable := isUnspecifiedAddress(address)
+	warnUnreachable := address != "" && isUnspecifiedAddress(address)
 
 	register := func() {
-		rCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
-		defer cancel()
-		err := rt.provider.RegisterRuntime(rCtx, components.RegisterRuntimeReq{
-			RuntimeID: rt.runtimeID,
-			Address:   address,
-			TTL:       runtimeMembershipTTL,
-		})
+		err := rt.registerMembership(ctx, address)
 		switch {
 		case errors.Is(err, components.ErrRuntimeIDInUse):
 			rt.log.ErrorContext(ctx,
@@ -150,7 +170,9 @@ func (rt *Runtime) runMembership(ctx context.Context) error {
 			rt.log.WarnContext(ctx, "Failed to renew runtime membership", slog.Any("error", err))
 		case err == nil && warnUnreachable:
 			// Other replicas forward management requests to this address, which they can't dial
-			runtimes, lErr := rt.provider.ListRuntimes(rCtx)
+			lCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
+			runtimes, lErr := rt.provider.ListRuntimes(lCtx)
+			cancel()
 			if lErr == nil && len(runtimes) > 1 {
 				rt.log.WarnContext(ctx, "Other runtime replicas can't reach this one at the address it advertises, so management requests for its hosts fail on them; set the advertise address to an address they can dial", slog.String("address", address))
 				warnUnreachable = false
@@ -165,6 +187,8 @@ func (rt *Runtime) runMembership(ctx context.Context) error {
 	for {
 		select {
 		case <-ticker.C():
+			register()
+		case <-rt.membershipNow:
 			register()
 		case <-ctx.Done():
 			// Remove the membership with a fresh context, so other replicas stop routing to this one without waiting for the lease to expire
@@ -181,16 +205,26 @@ func (rt *Runtime) runMembership(ctx context.Context) error {
 
 // newRuntimePeerClient returns the client used to send management requests to other runtime replicas
 // It presents this replica's live runtime certificate from certHolder and accepts only peers with a runtime identity from the cluster CA
-func newRuntimePeerClient(certHolder *certholder.Holder, log *slog.Logger) *peer.Client {
+// The key exchange groups and the accepted credentials follow the cluster feature floor
+func newRuntimePeerClient(certHolder *certholder.Holder, floor *featurelevel.Floor, log *slog.Logger) *peer.Client {
+	verifyPeer := ca.VerifyConnectionSPIFFE(certHolder.Roots, ca.RuntimePrefix, nil)
 	return peer.NewClient(peer.ClientConfig{
 		TLSConfig: &tls.Config{
 			MinVersion:           tls.VersionTLS13,
 			NextProtos:           []string{http3.NextProtoH3},
 			GetClientCertificate: certHolder.GetClientCertificate,
-			// #nosec G402 -- VerifyPeerCertificate performs all verification against the cluster CA
+			// #nosec G402 -- VerifyConnection performs all verification against the cluster CA
 			InsecureSkipVerify: true,
-			// #nosec G123 -- Session resumption reuses a session whose cert was already verified
-			VerifyPeerCertificate: ca.VerifyPeerSPIFFE(certHolder.Roots, ca.RuntimePrefix, nil),
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				err := cryptopolicy.CheckConnection(floor.Get(), cs)
+				if err != nil {
+					return err
+				}
+				return verifyPeer(cs)
+			},
+		},
+		TLSPolicy: func(cfg *tls.Config) *tls.Config {
+			return cryptopolicy.ApplyClient(cfg, floor.Get())
 		},
 		ConnectPath: protocol.RuntimePeerPath,
 		PeerID:      ca.RuntimeIDFromCert,
@@ -201,8 +235,8 @@ func newRuntimePeerClient(certHolder *certholder.Holder, log *slog.Logger) *peer
 // handleRuntimePeerConnect upgrades a WebTransport session from another runtime replica
 // Host workload certificates chain to the same CA, so the runtime SPIFFE namespace is required
 func (rt *Runtime) handleRuntimePeerConnect(ctx context.Context, wtServer *webtransport.Server, handlers *sync.WaitGroup) http.HandlerFunc {
-	pool := ca.NewCertPool(rt.cas)
-	verify := ca.VerifyPeerSPIFFE(func() *x509.CertPool { return pool }, ca.RuntimePrefix, nil)
+	// The trust anchors and the crypto policy follow the cluster feature floor
+	verify := ca.VerifyConnectionSPIFFE(rt.certHolder.Roots, ca.RuntimePrefix, nil)
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Authenticate the peer before upgrading
@@ -210,11 +244,10 @@ func (rt *Runtime) handleRuntimePeerConnect(ctx context.Context, wtServer *webtr
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		raw := make([][]byte, len(r.TLS.PeerCertificates))
-		for i, c := range r.TLS.PeerCertificates {
-			raw[i] = c.Raw
+		err := cryptopolicy.CheckConnection(rt.floor.Get(), *r.TLS)
+		if err == nil {
+			err = verify(*r.TLS)
 		}
-		err := verify(raw, nil)
 		if err != nil {
 			rt.log.WarnContext(r.Context(), "Rejected runtime peer connection", slog.Any("error", err))
 			w.WriteHeader(http.StatusForbidden)

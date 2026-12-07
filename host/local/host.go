@@ -2,8 +2,6 @@ package local
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -29,6 +27,8 @@ import (
 	"github.com/italypaleale/francis/components/standalone"
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/internal/actorcore"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/hosttls"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/peer"
@@ -105,10 +105,18 @@ type Host struct {
 	// management serves the management API, nil when it is disabled
 	management *management.Server
 
-	// cas is the cluster CA bundle derived from the runtime PSKs, index 0 being the primary used to self-issue this host's certificate
-	cas []*ca.CA
+	// roots holds the ML-DSA-87 and Ed25519 CA bundles derived from the runtime PSKs (index 0 is the primary issuer)
+	roots *cryptopolicy.Roots
+	// floor tracks the observed cluster feature floor
+	floor *featurelevel.Floor
+	// forceLegacyCrypto keeps the host on Ed25519 credentials at the baseline feature level 0
+	forceLegacyCrypto bool
+	// floorFatal receives an error if the cluster floor advances beyond what this host supports
+	floorFatal chan error
 	// holder stores this host's self-issued workload certificate and the trust bundle, read live by the peer TLS configs
-	holder           *certholder.Holder
+	holder *certholder.Holder
+	// selfCertMu serializes certificate issuance between periodic renewal and feature floor updates
+	selfCertMu       sync.Mutex
 	selfCertNotAfter time.Time
 
 	alarmProcessor *eventqueue.Processor[string, *ref.AlarmLease]
@@ -214,19 +222,23 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 	if len(options.RuntimePSKs) == 0 {
 		return nil, errors.New("option RuntimePSKs is required")
 	}
-	cas, err := ca.CABundle(options.RuntimePSKs)
+	roots, err := cryptopolicy.DeriveRoots(options.RuntimePSKs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to derive cluster CA: %w", err)
 	}
 
 	// The holder starts with the trust bundle, and this host's certificate is self-issued once its ID is known at registration
-	holder := certholder.New(nil, ca.NewCertPool(cas))
+	floor := featurelevel.NewFloor()
+	holder := certholder.New(nil, roots.Pool(floor.Get()))
 
 	// Create the host
 	h = &Host{
 		address:                options.Address,
 		actorProvider:          actorProvider,
-		cas:                    cas,
+		roots:                  roots,
+		floor:                  floor,
+		forceLegacyCrypto:      options.ForceLegacyCrypto,
+		floorFatal:             make(chan error, 1),
 		holder:                 holder,
 		activeAlarms:           map[string]struct{}{},
 		retryingAlarms:         map[string]struct{}{},
@@ -258,7 +270,10 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 
 	// The peer client invokes actors owned by other hosts over WebTransport, presenting this host's workload certificate for mutual authentication
 	h.peerClient = peer.NewClient(peer.ClientConfig{
-		TLSConfig:   hosttls.PeerClientTLSConfig(holder),
+		TLSConfig: hosttls.PeerClientTLSConfig(holder, floor),
+		TLSPolicy: func(cfg *tls.Config) *tls.Config {
+			return hosttls.ApplyClientPolicy(cfg, floor)
+		},
 		DialTimeout: options.ProviderRequestTimeout,
 		Log:         options.Logger,
 	})
@@ -268,7 +283,7 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 	// Draining is wired so callers receive a retry-later response rather than a hard reset during graceful shutdown
 	h.peerServer = peer.NewServer(peer.ServerConfig{
 		Bind:                      h.bind,
-		TLSConfig:                 hosttls.PeerServerTLSConfig(holder),
+		TLSConfig:                 hosttls.PeerServerTLSConfig(holder, floor),
 		Handler:                   h.peerInvokeObject,
 		StreamHandler:             h.peerInvokeStream,
 		Log:                       options.Logger,
@@ -279,6 +294,10 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 		MaxInFlightRequests:       options.MaxInFlightRequests,
 		MaxRequestBodySize:        options.MaxRequestBodySize,
 	})
+
+	// Follow the cluster feature floor as it rises: log the raise, then let each feature react to it
+	floor.Subscribe(h.onFeatureFloorRaised)
+	floor.Subscribe(h.applyCryptoFloor)
 
 	// Create the management API server when it is enabled
 	if options.Management != nil {
@@ -348,14 +367,32 @@ func (h *Host) Run(parentCtx context.Context) error {
 		return fmt.Errorf("failed to init provider: %w", err)
 	}
 
+	// Read the current cluster feature floor before registering so the host reports the appropriate feature level
+	if h.forceLegacyCrypto {
+		h.logSource.WarnContext(ctx, "forceLegacyCrypto is enabled: holding the cluster on Ed25519 credentials while this host is running - this option will be deprecated in a future release")
+	}
+	floorCtx, floorCancel := context.WithTimeout(parentCtx, h.providerRequestTimeout)
+	floor, err := h.actorProvider.RaiseFeatureFloor(floorCtx)
+	floorCancel()
+	if err != nil {
+		return fmt.Errorf("failed to read the cluster feature floor: %w", err)
+	}
+	err = h.followFeatureFloor(floor)
+	if err != nil {
+		return fmt.Errorf("failed to join the cluster: %w", err)
+	}
+
 	// Register the host
 	registerCtx, registerCancel := context.WithTimeout(parentCtx, h.providerRequestTimeout)
 	res, err := h.actorProvider.RegisterHost(registerCtx, components.RegisterHostReq{
-		Address:    h.address,
-		ActorTypes: h.core.RegisteredActorTypes(),
+		Address:      h.address,
+		ActorTypes:   h.core.RegisteredActorTypes(),
+		FeatureLevel: h.featureLevel(),
 	})
 	registerCancel()
-	if err != nil {
+	if errors.Is(err, components.ErrFeatureLevelBelowFloor) && h.forceLegacyCrypto {
+		return fmt.Errorf("failed to register actor host: %w: %w", errForceLegacyCrypto, err)
+	} else if err != nil {
 		return fmt.Errorf("failed to register actor host: %w", err)
 	}
 
@@ -370,6 +407,12 @@ func (h *Host) Run(parentCtx context.Context) error {
 		return fmt.Errorf("failed to issue workload certificate: %w", err)
 	}
 	h.selfCertNotAfter = certNotAfter
+
+	// Follow the floor the registration reported, which may have just been raised
+	err = h.followFeatureFloor(res.FeatureFloor)
+	if err != nil {
+		return fmt.Errorf("failed to join the cluster: %w", err)
+	}
 
 	h.log.InfoContext(ctx, "Registered actor host", slog.String("address", h.address))
 
@@ -449,6 +492,9 @@ func (h *Host) Run(parentCtx context.Context) error {
 		// Stop the host if health checks, which run on their own context, fail
 		watchHealthChecks,
 
+		// Stop the host if it can no longer follow the cluster feature floor
+		h.watchFloorFatal,
+
 		// Run the alarm fetcher in background
 		h.runAlarmFetcher,
 
@@ -481,19 +527,23 @@ func (h *Host) Run(parentCtx context.Context) error {
 	return err
 }
 
-// issueSelfCert generates a key pair and signs this host's workload certificate from the primary CA, installing it in the holder
+// issueSelfCert generates a fresh key pair and signs this host's workload certificate from the primary CA of the algorithm the current floor calls for, installing it in the holder
 func (h *Host) issueSelfCert() (time.Time, error) {
+	h.selfCertMu.Lock()
+	defer h.selfCertMu.Unlock()
+
 	hostID := h.HostID()
 	if hostID == "" || h.registrationLost.Load() {
 		return time.Time{}, nil
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	alg := cryptopolicy.PresentedAlgorithm(h.floor.Get(), h.forceLegacyCrypto)
+	priv, err := ca.GenerateKey(alg)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("failed to generate workload key: %w", err)
 	}
 
-	der, err := h.cas[0].IssueWorkloadCert(ca.HostURI(hostID), pub, localCertTTL)
+	der, err := h.roots.Primary(alg).IssueWorkloadCert(ca.HostURI(hostID), priv.Public(), localCertTTL)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -538,7 +588,7 @@ func (h *Host) persistDraining() {
 	switch {
 	case errors.Is(err, components.ErrHostUnregistered):
 		// The registration is already gone, so there is nothing to mark
-		h.log.Debug("Host registration is gone; not marking it draining")
+		h.log.Debug("Host registration is gone - not marking it draining")
 	case err != nil:
 		h.log.Warn("Error marking the host draining", slog.Any("error", err))
 	}
@@ -658,6 +708,7 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 				rErr = h.actorProvider.UpdateActorHost(ctx, hostID, components.UpdateActorHostReq{
 					UpdateLastHealthCheck: true,
 					Retry:                 policy.Attempts() > 0,
+					FeatureLevel:          h.featureLevel(),
 				})
 				switch {
 				case errors.Is(rErr, components.ErrHostUnregistered):
@@ -675,6 +726,9 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 				h.log.ErrorContext(parentCtx, "Health check failed", slog.Any("error", err))
 				return fmt.Errorf("failed to perform health check: %w", err)
 			}
+
+			// Recompute the cluster feature floor after each health check so expired hosts stop holding the floor back
+			h.refreshFeatureFloor(parentCtx)
 		case <-parentCtx.Done():
 			// Stop when the context is canceled
 			return parentCtx.Err()

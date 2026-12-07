@@ -43,6 +43,11 @@ type config struct {
 	ShutdownGracePeriod string `yaml:"shutdownGracePeriod"`
 	MaxHosts            int    `yaml:"maxHosts"`
 
+	// ForceLegacyCrypto keeps this runtime at the baseline feature level 0 on Ed25519 credentials
+	// The runtime refuses to start if this is set after the cluster has switched to feature level 1 (ML-DSA-87)
+	// This option will be removed in a future release
+	ForceLegacyCrypto bool `yaml:"forceLegacyCrypto"`
+
 	Log logConfig `yaml:"log"`
 
 	// loadedConfigPath records where the config was loaded from, for kitconfig.Base

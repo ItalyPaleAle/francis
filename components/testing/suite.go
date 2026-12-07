@@ -70,6 +70,7 @@ func (s Suite) RunTests(t *testing.T) {
 	t.Run("backup and restore", s.TestBackupRestore)
 
 	t.Run("cluster admission", s.TestClusterAdmission)
+	t.Run("feature floor", s.TestFeatureFloor)
 }
 
 func (s Suite) RunConcurrencyTests(t *testing.T) {

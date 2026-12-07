@@ -14,6 +14,7 @@ import (
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/sqlite"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/internal/ref"
 )
 
@@ -243,4 +244,38 @@ func TestHostLocalKeepsHealthChecksWhileActorsHalt(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("host did not stop")
 	}
+}
+
+// TestLocalHostJoinsClusterAtLatestFloor checks that a local host can join a cluster whose feature floor already reached the latest level
+// The host has no certificate before it registers, so it must report the level of the credentials it presents right after registering
+func TestLocalHostJoinsClusterAtLatestFloor(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "floor.db")
+
+	// Raise the floor to the latest level with a member that reports it, then let that member go away
+	prov, err := sqlite.NewSQLiteProvider(slog.New(slog.DiscardHandler), sqlite.SQLiteProviderOptions{ConnectionString: dbPath}, components.NewProviderConfig())
+	require.NoError(t, err)
+	err = prov.Init(t.Context())
+	require.NoError(t, err)
+	res, err := prov.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.9.9.9:1", FeatureLevel: featurelevels.Latest()})
+	require.NoError(t, err)
+	assert.Equal(t, featurelevels.Latest(), res.FeatureFloor)
+	err = prov.UnregisterHost(t.Context(), res.HostID, components.UnregisterHostOpts{})
+	require.NoError(t, err)
+	err = prov.Close()
+	require.NoError(t, err)
+
+	host, err := NewHost(
+		WithAddress(localFreeUDPAddr(t)),
+		WithSQLiteProvider(sqlite.SQLiteProviderOptions{ConnectionString: dbPath}),
+		WithRuntimePSKs(localTestRuntimePSK),
+		WithLogger(slog.New(slog.DiscardHandler)))
+	require.NoError(t, err)
+	err = host.RegisterActor("T", func(actorID string, service *actor.Service) actor.Actor {
+		return smokeActor{}
+	})
+	require.NoError(t, err)
+
+	runLocalHost(t, host)
+	assert.Equal(t, featurelevels.Latest(), host.featureLevel())
+	assert.Equal(t, featurelevels.Latest(), host.floor.Get())
 }

@@ -2,8 +2,11 @@ package runtime
 
 import (
 	"context"
+	"crypto"
+	"crypto/tls"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 	"uuid"
 
@@ -13,10 +16,13 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
 	"github.com/italypaleale/francis/internal/channelbind"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tracing"
 	"github.com/italypaleale/francis/internal/wireconv"
 	"github.com/italypaleale/francis/internal/wt"
@@ -71,11 +77,18 @@ func (rt *Runtime) handleRegistration(ctx context.Context, c *hostConn) bool {
 		return false
 	}
 
+	// Check the protocol version the host requested on the first frame, before any bootstrap processing or provider write
+	version, perr := rt.acceptProtocolVersion(req.ProtocolVersion)
+	if perr != nil {
+		writeRegistrationError(ctx, stream, req.ErrorReply(perr))
+		return false
+	}
+
 	// A host either opens with a PSK challenge, or registers directly for JWT bootstrap or an mTLS reconnect
 	var pskServerProof []byte
 	switch req.Kind {
 	case protocol.KindRegisterHostAuth:
-		regReq, serverProof, ok := rt.handleAuthBegin(ctx, stream, c, cb, req)
+		regReq, serverProof, ok := rt.handleAuthBegin(ctx, stream, c, cb, req, version)
 		if !ok {
 			return false
 		}
@@ -90,7 +103,7 @@ func (rt *Runtime) handleRegistration(ctx context.Context, c *hostConn) bool {
 		return false
 	}
 
-	resp := rt.handleRegister(ctx, c, req, cb, pskServerProof)
+	resp := rt.handleRegister(ctx, c, req, version, cb, pskServerProof)
 	if resp.Kind == protocol.KindError {
 		writeRegistrationError(ctx, stream, resp)
 		return false
@@ -98,6 +111,19 @@ func (rt *Runtime) handleRegistration(ctx context.Context, c *hostConn) bool {
 
 	_ = protocol.WriteMessage(stream, resp)
 	return true
+}
+
+// acceptProtocolVersion validates the requested protocol version against the supported versions and current feature floor
+func (rt *Runtime) acceptProtocolVersion(requested uint16) (uint16, *protocol.Error) {
+	version, err := protocol.NegotiateVersion(requested)
+	if err != nil {
+		return 0, protocol.NewError(protocol.ErrCodeProtocolVersion, err.Error())
+	}
+
+	if version < protocol.ProtocolVersionV2 && rt.floor.Get() >= featurelevels.PQ() {
+		return 0, protocol.NewError(protocol.ErrCodeProtocolVersion, "this cluster has retired Ed25519 credentials and requires protocol version 2 (upgrade Francis and pin the ML-DSA-87 root)")
+	}
+	return version, nil
 }
 
 // writeRegistrationError sends a structured registration rejection and waits briefly for the host to close its side of the stream before the caller closes the session
@@ -123,7 +149,7 @@ func writeRegistrationError(ctx context.Context, stream *webtransport.Stream, re
 
 // handleAuthBegin runs the runtime side of the PSK challenge-response and returns the follow-up registration envelope and server proof on success
 // The host proves knowledge of the PSK first, so an unauthenticated caller never obtains an offline brute-force target from the challenge
-func (rt *Runtime) handleAuthBegin(ctx context.Context, stream *webtransport.Stream, _ *hostConn, cb []byte, req *protocol.Envelope) (*protocol.Envelope, []byte, bool) {
+func (rt *Runtime) handleAuthBegin(ctx context.Context, stream *webtransport.Stream, _ *hostConn, cb []byte, req *protocol.Envelope, version uint16) (*protocol.Envelope, []byte, bool) {
 	// A PSK challenge is only valid when the cluster is configured for PSK bootstrap
 	if rt.bootstrapMethod != bootstrapauth.MethodPSK {
 		writeRegistrationError(ctx, stream, req.ErrorReply(protocol.NewError(protocol.ErrCodeUnauthorized, "PSK bootstrap is not enabled")))
@@ -168,6 +194,12 @@ func (rt *Runtime) handleAuthBegin(ctx context.Context, stream *webtransport.Str
 	}
 	if regReq.Kind != protocol.KindRegisterHost {
 		writeRegistrationError(ctx, stream, regReq.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "expected host registration after the challenge")))
+		return nil, nil, false
+	}
+
+	// The registration must run at the version the challenge was requested at
+	if regReq.ProtocolVersion != version {
+		writeRegistrationError(ctx, stream, regReq.ErrorReply(protocol.NewError(protocol.ErrCodeProtocolVersion, "the registration must use the protocol version of the PSK challenge")))
 		return nil, nil, false
 	}
 
@@ -273,17 +305,16 @@ func (rt *Runtime) route(ctx context.Context, c *hostConn, req *protocol.Envelop
 
 // handleRegister authenticates, registers or reattaches a host with the provider, tracks its session, and issues a workload certificate when needed
 // cb is the TLS session's channel-binding material, and pskServerProof is non-empty when a PSK challenge-response already authenticated the session on this stream
-func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protocol.Envelope, cb []byte, pskServerProof []byte) *protocol.Envelope {
+func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protocol.Envelope, version uint16, cb []byte, pskServerProof []byte) *protocol.Envelope {
 	var payload protocol.RegisterHostRequest
 	err := req.DecodePayload(&payload)
 	if err != nil {
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "failed to decode registration request"))
 	}
 
-	// Negotiate the session protocol version from the version the host advertised in the envelope
-	negotiatedVersion, err := protocol.NegotiateVersion(req.ProtocolVersion)
-	if err != nil {
-		return req.ErrorReply(protocol.NewError(protocol.ErrCodeProtocolVersion, err.Error()))
+	// The version was accepted on the first frame of the stream, and every frame must carry it
+	if req.ProtocolVersion != version {
+		return req.ErrorReply(protocol.NewError(protocol.ErrCodeProtocolVersion, "the registration must use the protocol version of the first frame"))
 	}
 
 	err = peer.ValidateRegistrationAddress(payload.Address, len(payload.ActorTypes) > 0)
@@ -303,7 +334,7 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 	if !preAuthed {
 		switch payload.Auth.Method {
 		case bootstrapauth.MethodJWT:
-			if !bootstrapauth.VerifyJWTChannelBinding(payload.WorkloadPubKey, cb, payload.Auth.Token, payload.Auth.Proof) {
+			if !verifyJWTProof(version, payload.WorkloadPubKey, cb, payload.Auth.Token, payload.Auth.Proof) {
 				rt.log.WarnContext(ctx, "JWT channel-binding proof failed")
 				return req.ErrorReply(protocol.NewError(protocol.ErrCodeUnauthorized, "JWT authentication failed"))
 			}
@@ -337,8 +368,25 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 		existingID = reattachID
 	}
 
-	// Reject missing workload public keys before touching the provider when we already know a certificate must be issued
-	if issueCert && len(payload.WorkloadPubKey) == 0 {
+	// Require the client certificate algorithm to match the protocol version on mTLS reconnects (Ed25519 for v1, ML-DSA-87 for v2)
+	var tlsState tls.ConnectionState
+	if c.session != nil {
+		tlsState = c.session.SessionState().ConnectionState.TLS
+	}
+	peerAlg, _ := cryptopolicy.PeerAlgorithm(tlsState)
+	if reattachID != "" && (peerAlg == ca.AlgorithmMLDSA87) != (version >= protocol.ProtocolVersionV2) {
+		return req.ErrorReply(protocol.NewErrorf(protocol.ErrCodeProtocolVersion, "a %s client certificate cannot be used with protocol version %d", peerAlg, version))
+	}
+
+	// Parse and validate the workload public key before writing to the provider
+	var workloadKey crypto.PublicKey
+	switch {
+	case len(payload.WorkloadPubKey) > 0:
+		workloadKey, err = parseWorkloadKey(version, payload.WorkloadPubKey)
+		if err != nil {
+			return req.ErrorReply(protocol.NewErrorf(protocol.ErrCodeBadRequest, "invalid workload public key: %v", err))
+		}
+	case issueCert:
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "registration is missing the workload public key"))
 	}
 
@@ -354,6 +402,7 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 	// Register the host with the provider, reattaching to an existing registration when an identity is supplied
 	regCtx, cancel := context.WithTimeout(ctx, rt.providerRequestTimeout)
 	defer cancel()
+	hostLevel := hostFeatureLevel(payload.FeatureLevel, version)
 	res, err := rt.provider.RegisterHost(regCtx, components.RegisterHostReq{
 		Address:            payload.Address,
 		ActorTypes:         protocolActorTypesToComponents(payload.ActorTypes),
@@ -362,8 +411,16 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 		RuntimeID:          rt.runtimeID,
 		JoinToken:          joinToken,
 		JoinTokenExpiresAt: joinTokenExpiresAt,
+		FeatureLevel:       hostLevel,
 	})
 	switch {
+	case errors.Is(err, components.ErrFeatureLevelBelowFloor):
+		rt.log.WarnContext(ctx, "Rejected host registration below the cluster feature floor",
+			slog.String("address", payload.Address),
+			slog.Int("level", int(hostLevel)),
+			slog.Int("floor", int(rt.floor.Get())),
+		)
+		return req.ErrorReply(protocol.NewErrorf(protocol.ErrCodeFeatureLevel, "host feature level %d is below the cluster feature floor: %s", hostLevel, belowFloorHint(hostLevel)))
 	case errors.Is(err, components.ErrJoinTokenAlreadyConsumed):
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeUnauthorized, "join token has already been used"))
 	case errors.Is(err, components.ErrClusterLocked):
@@ -376,6 +433,9 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to register host"))
 	}
 
+	// Follow the floor the provider reported, which may have just been raised
+	rt.observeFeatureFloor(res.FeatureFloor)
+
 	// An mTLS reconnect needs a replacement certificate only when the provider assigned a new identity
 	if reattachID != "" && !res.Reattached {
 		issueCert = true
@@ -383,21 +443,25 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 
 	// Build the response and mint any required workload certificate before adding c to HostManager
 	healthCheckPolicy := rt.provider.HealthCheckPolicy()
+	floor := rt.floor.Get()
+	bundle, extra := rt.bundles(version, floor)
 	resp := protocol.RegisterHostResponse{
 		HostID:                res.HostID,
 		SessionID:             sessionID,
-		ProtocolVersion:       negotiatedVersion,
+		ProtocolVersion:       version,
 		HealthCheckDeadlineMs: healthCheckPolicy.Deadline().Milliseconds(),
 		Reattached:            res.Reattached,
-		CABundlePEM:           rt.caBundlePEM(),
+		CABundlePEM:           bundle,
 		ServerProof:           pskServerProof,
+		CryptoBundles:         extra,
+		FeatureFloor:          int(floor),
 	}
 
 	if issueCert {
-		if len(payload.WorkloadPubKey) == 0 {
+		if workloadKey == nil {
 			return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "registration is missing the workload public key"))
 		}
-		der, notAfter, certErr := rt.issueWorkloadCert(res.HostID, payload.WorkloadPubKey)
+		der, notAfter, certErr := rt.issueWorkloadCert(res.HostID, workloadKey)
 		if certErr != nil {
 			rt.log.ErrorContext(ctx, "Failed to issue workload certificate", slog.Any("error", certErr))
 			return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to issue workload certificate"))
@@ -416,7 +480,16 @@ func (rt *Runtime) handleRegister(ctx context.Context, c *hostConn, req *protoco
 	c.sessionID = sessionID
 	c.address = payload.Address
 	c.setActorTypes(payload.ActorTypes)
-	c.protocolVersion = negotiatedVersion
+	c.protocolVersion = version
+	c.peerAlgorithm = peerAlg
+	c.tlsGroup = tlsState.CurveID
+	c.pinnedAlgorithms = payload.PinnedAlgorithms
+	rt.metrics.recordHostSession(ctx, tlsState.CurveID, peerAlg, version)
+
+	// Warn if the host still pins an Ed25519 root after the cluster has retired Ed25519
+	if rt.floor.Get() >= featurelevels.PQ() && slices.Contains(payload.PinnedAlgorithms, string(ca.AlgorithmEd25519)) {
+		rt.log.WarnContext(ctx, "Host still pins an Ed25519 root after the cluster retired Ed25519 - remove the Ed25519 pin from its configuration", slog.String("hostId", res.HostID))
+	}
 
 	superseded := rt.hosts.Register(c)
 	if superseded != nil {
@@ -456,6 +529,7 @@ func (rt *Runtime) authenticateJWT(ctx context.Context, token string) (joinToken
 }
 
 // handleRenewCert issues a fresh workload certificate over an already authenticated session
+// Requests must match the session's protocol version, except for a v1-to-v2 conversion renewal once the cluster floor reaches the TrustPQ level
 func (rt *Runtime) handleRenewCert(_ context.Context, c *hostConn, req *protocol.Envelope) *protocol.Envelope {
 	var payload protocol.RenewCertRequest
 	err := req.DecodePayload(&payload)
@@ -466,17 +540,41 @@ func (rt *Runtime) handleRenewCert(_ context.Context, c *hostConn, req *protocol
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeBadRequest, "renew cert is missing the workload public key"))
 	}
 
+	// Bind the renewal to the session's version, allowing only the conversion from v1 to v2 once the cluster has started switching
+	version := c.protocolVersion
+	if req.ProtocolVersion != c.protocolVersion {
+		conversion := c.protocolVersion == protocol.ProtocolVersionV1 &&
+			req.ProtocolVersion == protocol.ProtocolVersionV2 &&
+			rt.floor.Get() >= featurelevels.TrustPQ()
+		if !conversion {
+			return req.ErrorReply(protocol.NewErrorf(protocol.ErrCodeProtocolVersion, "a renewal on a protocol version %d session can't use version %d", c.protocolVersion, req.ProtocolVersion))
+		}
+		version = protocol.ProtocolVersionV2
+	}
+
+	pub, err := parseWorkloadKey(version, payload.WorkloadPubKey)
+	if err != nil {
+		return req.ErrorReply(protocol.NewErrorf(protocol.ErrCodeBadRequest, "invalid workload public key: %v", err))
+	}
+
 	// dispatch already verified the session and host ID, so the certificate is issued for this connection's host
-	der, notAfter, err := rt.issueWorkloadCert(c.hostID, payload.WorkloadPubKey)
+	der, notAfter, err := rt.issueWorkloadCert(c.hostID, pub)
 	if err != nil {
 		rt.log.Error("Failed to renew workload certificate", slog.String("hostId", c.hostID), slog.Any("error", err))
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to issue certificate"))
 	}
+	if version != c.protocolVersion {
+		rt.log.Info("Issued an ML-DSA-87 certificate to a converting host", slog.String("hostId", c.hostID))
+	}
 
+	floor := rt.floor.Get()
+	bundle, extra := rt.bundles(version, floor)
 	return rt.reply(req, protocol.KindRenewCertResponse, protocol.RenewCertResponse{
 		WorkloadCertDER: der,
-		CABundlePEM:     rt.caBundlePEM(),
+		CABundlePEM:     bundle,
 		CertNotAfterMs:  notAfter.UnixMilli(),
+		CryptoBundles:   extra,
+		FeatureFloor:    int(floor),
 	})
 }
 
@@ -549,6 +647,11 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 		SessionID:             c.sessionID,
 	}
 
+	// Record the level the host reports, which releases before feature levels omit, capped by what its session presents
+	if payload.FeatureLevel > 0 {
+		updateReq.FeatureLevel = hostFeatureLevel(payload.FeatureLevel, c.protocolVersion)
+	}
+
 	// A non-nil actor type list replaces the host's supported types
 	// A nil list leaves them unchanged
 	if payload.ActorTypes != nil {
@@ -570,7 +673,8 @@ func (rt *Runtime) handleHealthCheck(parentCtx context.Context, c *hostConn, req
 		return req.ErrorReply(protocol.NewError(protocol.ErrCodeInternal, "failed to persist health check"))
 	}
 
-	return req.Reply(protocol.KindHealthCheckResponse, nil)
+	// Tell the host the floor, so it turns on the features the floor reached
+	return rt.reply(req, protocol.KindHealthCheckResponse, protocol.HealthCheckResponse{FeatureFloor: int(rt.floor.Get())})
 }
 
 // handleLookupActor resolves the placement of an actor, consulting the runtime placement cache when allowed
@@ -744,7 +848,7 @@ func (rt *Runtime) handleSetAlarm(parentCtx context.Context, _ *hostConn, req *p
 	if lease != nil {
 		err = rt.enqueueAlarms(lease)
 		if err != nil {
-			rt.log.ErrorContext(ctx, "Failed to enqueue newly-created alarm; it will be fetched after the lease expires", slog.Any("error", err))
+			rt.log.ErrorContext(ctx, "Failed to enqueue newly-created alarm - it will be fetched after the lease expires", slog.Any("error", err))
 		}
 	}
 
@@ -839,7 +943,7 @@ func (rt *Runtime) storeJob(ctx context.Context, aRef ref.AlarmRef, req componen
 	if lease != nil {
 		err = rt.enqueueAlarms(lease)
 		if err != nil {
-			rt.log.ErrorContext(ctx, "Failed to enqueue newly-created job; it will be fetched after the lease expires", slog.Any("error", err))
+			rt.log.ErrorContext(ctx, "Failed to enqueue newly-created job - it will be fetched after the lease expires", slog.Any("error", err))
 		}
 	}
 

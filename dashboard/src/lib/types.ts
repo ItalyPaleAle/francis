@@ -42,11 +42,21 @@ export interface BoundedCount {
     truncated: boolean
 }
 
+// Cluster feature level reported by a host or runtime
+export type FeatureLevel = number
+
+export interface ClusterFeatureLevels {
+    floor: FeatureLevel
+    latest: FeatureLevel
+    hostLevels: Record<string, number>
+}
+
 export interface ClusterSummary {
     topology: 'remote' | 'local'
     exclusiveLease: { owner: string; expiresAt: string } | null
     runtimes: number | null
     hosts: { total: number; connected: number; draining: number; unreachable: number }
+    featureLevels: ClusterFeatureLevels
     placements: number
     activations: { live: number; partial: boolean; errors: HostError[] }
     jobs: Record<string, BoundedCount>
@@ -57,6 +67,7 @@ export interface ClusterSummary {
 export interface Runtime {
     runtimeId: string
     address: string
+    featureLevel: FeatureLevel
     self: boolean
     connectedHosts: number | null
     error?: string
@@ -75,6 +86,7 @@ export interface Host {
     lastHealthCheck: string
     actorTypeCount: number
     placementCount: number
+    featureLevel: FeatureLevel
 }
 
 export interface Capacity {

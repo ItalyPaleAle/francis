@@ -2,12 +2,18 @@ package local
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/italypaleale/francis/featurelevels"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
+	"github.com/italypaleale/francis/internal/peer"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -37,6 +43,10 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
+		provider.
+			On("RaiseFeatureFloor", mock.Anything).
+			Return(components.FeatureLevel(0), nil).
+			Maybe()
 		const healthCheckInterval = 30 * time.Second
 		provider.
 			On("HealthCheckPolicy").
@@ -45,6 +55,7 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a minimal host for testing
 		host := &Host{
+			floor:                  featurelevel.NewFloor(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -58,7 +69,7 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-123",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, FeatureLevel: featurelevels.TrustPQ()},
 			).
 			Run(func(mock.Arguments) {
 				healthChecks.Add(1)
@@ -115,6 +126,10 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
+		provider.
+			On("RaiseFeatureFloor", mock.Anything).
+			Return(components.FeatureLevel(0), nil).
+			Maybe()
 		const healthCheckInterval = 100 * time.Millisecond
 		provider.
 			On("HealthCheckPolicy").
@@ -123,6 +138,7 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a minimal host for testing
 		host := &Host{
+			floor:                  featurelevel.NewFloor(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -141,7 +157,7 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-456",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, FeatureLevel: featurelevels.TrustPQ()},
 			).
 			Run(recordCall).
 			Return(tempError).
@@ -150,7 +166,7 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-456",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, FeatureLevel: featurelevels.TrustPQ()},
 			).
 			Run(recordCall).
 			Return(tempError).
@@ -159,7 +175,7 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-456",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, FeatureLevel: featurelevels.TrustPQ()},
 			).
 			Run(recordCall).
 			Return(nil).
@@ -168,7 +184,7 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-456",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, FeatureLevel: featurelevels.TrustPQ()},
 			).
 			Run(recordCall).
 			Return(nil).
@@ -236,6 +252,10 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
+		provider.
+			On("RaiseFeatureFloor", mock.Anything).
+			Return(components.FeatureLevel(0), nil).
+			Maybe()
 		const healthCheckInterval = 5 * time.Second
 		provider.
 			On("HealthCheckPolicy").
@@ -244,6 +264,7 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a minimal host for testing
 		host := &Host{
+			floor:                  featurelevel.NewFloor(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -258,7 +279,7 @@ func TestRunHealthChecks(t *testing.T) {
 				"UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-789",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, FeatureLevel: featurelevels.TrustPQ()},
 			).
 			Return(components.ErrHostUnregistered).
 			Once()
@@ -308,6 +329,10 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
+		provider.
+			On("RaiseFeatureFloor", mock.Anything).
+			Return(components.FeatureLevel(0), nil).
+			Maybe()
 		healthCheckInterval := 10 * time.Second
 		policy := components.NewHealthCheckPolicy(20 * time.Second)
 		provider.
@@ -317,6 +342,7 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a minimal host for testing
 		host := &Host{
+			floor:                  featurelevel.NewFloor(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -331,7 +357,7 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-retry",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, FeatureLevel: featurelevels.TrustPQ()},
 			).
 			Return(persistentError).
 			Once()
@@ -339,7 +365,7 @@ func TestRunHealthChecks(t *testing.T) {
 			On("UpdateActorHost",
 				mock.MatchedBy(testutil.MatchContextInterface),
 				"test-host-retry",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true},
+				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, FeatureLevel: featurelevels.TrustPQ()},
 			).
 			Return(persistentError) // Return error always
 
@@ -393,6 +419,10 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a mocked actor provider
 		provider := components_mocks.NewMockActorProvider(t)
+		provider.
+			On("RaiseFeatureFloor", mock.Anything).
+			Return(components.FeatureLevel(0), nil).
+			Maybe()
 		healthCheckInterval := 1 * time.Hour // Long interval so we control when health checks happen
 		provider.
 			On("HealthCheckPolicy").
@@ -401,6 +431,7 @@ func TestRunHealthChecks(t *testing.T) {
 
 		// Create a minimal host for testing
 		host := &Host{
+			floor:                  featurelevel.NewFloor(),
 			actorProvider:          provider,
 			log:                    log,
 			clock:                  clock,
@@ -442,14 +473,15 @@ func TestRunHealthChecks(t *testing.T) {
 
 func TestLocalHostSelfCertRenewal(t *testing.T) {
 	fakeClock := clocktesting.NewFakeClock(time.Now())
-	root, err := ca.DeriveCA([]byte("0123456789abcdef0123456789abcdef"))
+	roots, err := cryptopolicy.DeriveRoots([][]byte{[]byte("0123456789abcdef0123456789abcdef")})
 	require.NoError(t, err)
-	cas := []*ca.CA{root}
+	floor := featurelevel.NewFloor()
 
 	h := &Host{
 		hostID: "host-renew-1",
-		cas:    cas,
-		holder: certholder.New(nil, ca.NewCertPool(cas)),
+		roots:  roots,
+		floor:  floor,
+		holder: certholder.New(nil, roots.Pool(floor.Get())),
 		clock:  fakeClock,
 		log:    slog.New(slog.DiscardHandler),
 	}
@@ -458,6 +490,12 @@ func TestLocalHostSelfCertRenewal(t *testing.T) {
 	require.NoError(t, err)
 	h.selfCertNotAfter = notAfter
 	initialSerial := h.holder.Certificate().Leaf.SerialNumber
+
+	// At the baseline floor the host presents Ed25519 and reports the TrustPQ level, since it trusts the ML-DSA-87 roots it derives
+	alg, err := ca.CertAlgorithm(h.holder.Certificate().Leaf)
+	require.NoError(t, err)
+	assert.Equal(t, ca.AlgorithmEd25519, alg)
+	assert.Equal(t, featurelevels.TrustPQ(), h.featureLevel())
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -476,4 +514,62 @@ func TestLocalHostSelfCertRenewal(t *testing.T) {
 	cancel()
 	runErr := <-done
 	require.NoError(t, runErr)
+}
+
+func TestLocalHostFollowsFeatureFloor(t *testing.T) {
+	roots, err := cryptopolicy.DeriveRoots([][]byte{[]byte("0123456789abcdef0123456789abcdef")})
+	require.NoError(t, err)
+	floor := featurelevel.NewFloor()
+
+	h := &Host{
+		hostID:     "host-floor-1",
+		roots:      roots,
+		floor:      floor,
+		holder:     certholder.New(nil, roots.Pool(floor.Get())),
+		clock:      clocktesting.NewFakeClock(time.Now()),
+		log:        slog.New(slog.DiscardHandler),
+		peerClient: peer.NewClient(peer.ClientConfig{}),
+	}
+	floor.Subscribe(h.applyCryptoFloor)
+
+	_, err = h.issueSelfCert()
+	require.NoError(t, err)
+	algOf := func() ca.Algorithm {
+		a, aErr := ca.CertAlgorithm(h.holder.Certificate().Leaf)
+		require.NoError(t, aErr)
+		return a
+	}
+	assert.Equal(t, ca.AlgorithmEd25519, algOf())
+
+	// At the TrustPQ floor the host switches to ML-DSA-87 and reports the PQ level, while still trusting both roots
+	floor.Observe(featurelevels.TrustPQ())
+	assert.Equal(t, ca.AlgorithmMLDSA87, algOf())
+	assert.Equal(t, featurelevels.PQ(), h.featureLevel())
+	edLeaf := issueLeaf(t, roots.Primary(ca.AlgorithmEd25519))
+	_, err = edLeaf.Verify(x509.VerifyOptions{Roots: h.holder.Roots(), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+	require.NoError(t, err)
+
+	// At the PQ floor it stops trusting Ed25519
+	floor.Observe(featurelevels.PQ())
+	_, err = edLeaf.Verify(x509.VerifyOptions{Roots: h.holder.Roots(), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+	require.Error(t, err)
+	pqLeaf := issueLeaf(t, roots.Primary(ca.AlgorithmMLDSA87))
+	_, err = pqLeaf.Verify(x509.VerifyOptions{Roots: h.holder.Roots(), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+	require.NoError(t, err)
+
+	// With forceLegacyCrypto the host reports the baseline level whatever it presents
+	h.forceLegacyCrypto = true
+	assert.Equal(t, components.FeatureLevel(0), h.featureLevel())
+}
+
+// issueLeaf issues a host certificate from signer
+func issueLeaf(t *testing.T, signer *ca.CA) *x509.Certificate {
+	t.Helper()
+	priv, err := ca.GenerateKey(signer.Algorithm())
+	require.NoError(t, err)
+	der, err := signer.IssueWorkloadCert(ca.HostURI("other"), priv.Public(), time.Hour)
+	require.NoError(t, err)
+	leaf, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return leaf
 }

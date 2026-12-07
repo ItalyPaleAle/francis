@@ -1,5 +1,5 @@
 import { SEED_HOST_ADDRESS } from './cluster.mjs'
-import { expect, filterButton, heading, hostID, test, useToken } from './helpers'
+import { columnCell, expect, filterButton, heading, hostID, test, useToken } from './helpers'
 
 test.beforeEach(async ({ page }) => {
     await useToken(page)
@@ -9,6 +9,10 @@ test('the overview summarizes the cluster', async ({ page }) => {
     await page.goto('/')
     await expect(page.getByText(/^Remote topology · observed/)).toBeVisible()
     await expect(page.getByText('Runtime replicas', { exact: true })).toBeVisible()
+
+    // A new cluster starts at the latest feature level, which is 2
+    const floor = page.getByText('Feature floor', { exact: true }).locator('..')
+    await expect(floor.getByText('2', { exact: true })).toBeVisible()
 
     // The seeded instances show in the workflow table, linked to the filtered instance list
     const row = page.getByRole('row', { name: /checkout/ })
@@ -31,6 +35,7 @@ test('hosts list their state and link to their page', async ({ page }) => {
     const row = page.getByRole('row', { name: new RegExp(id) })
     await expect(row.getByText('connected', { exact: true })).toBeVisible()
     await expect(row.getByText(SEED_HOST_ADDRESS)).toBeVisible()
+    await expect(await columnCell(page, row, 'Feature level')).toHaveText('2')
 
     // Filtering by a state no host is in shows an empty list
     await page.getByRole('link', { name: 'Unreachable', exact: true }).click()
@@ -47,6 +52,7 @@ test('a host page shows its registration, actor types, and activations', async (
     await page.goto(`/hosts/${id}`)
 
     await expect(page.getByText(SEED_HOST_ADDRESS)).toBeVisible()
+    await expect(page.getByText('Feature level', { exact: true }).locator('..').getByRole('definition')).toHaveText('2')
     await expect(page.getByRole('link', { name: 'counter', exact: true })).toBeVisible()
     await expect(page.getByRole('cell', { name: 'checkout', exact: true })).toBeVisible()
 
@@ -60,4 +66,8 @@ test('a host page shows its registration, actor types, and activations', async (
 test('the runtime list marks the replica serving the page', async ({ page }) => {
     await page.goto('/runtimes')
     await expect(page.getByText('serving this page')).toBeVisible()
+
+    // The replica is at the latest feature level
+    const row = page.getByRole('row', { name: /serving this page/ })
+    await expect(await columnCell(page, row, 'Feature level')).toHaveText('2')
 })

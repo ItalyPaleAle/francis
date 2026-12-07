@@ -20,11 +20,13 @@ import (
 	"github.com/italypaleale/francis/builtin/cronjob"
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/host/remote"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/providerfactory"
 	"github.com/italypaleale/francis/internal/runtime"
+	"github.com/italypaleale/francis/internal/tls/ca"
 )
 
 // The demo's credentials are fixed, so they're easy to paste into the dashboard
@@ -288,7 +290,15 @@ func registerWorkflows(h *remote.Host) (*workflows, error) {
 }
 
 // runHost runs a demo host, and starts a replacement whenever the dashboard drains it, as an orchestrator would
-func (c *cluster) runHost(spec hostSpec, runtimeAddress string, caPEM [][]byte) func(ctx context.Context) error {
+func (c *cluster) runHost(spec hostSpec, runtimeAddress string, roots []runtime.LabeledRoot) func(ctx context.Context) error {
+	// Pin only the ML-DSA-87 roots on demo hosts
+	caPEM := make([][]byte, 0, len(roots))
+	for _, r := range roots {
+		if r.Algorithm == ca.AlgorithmMLDSA87 {
+			caPEM = append(caPEM, r.PEM)
+		}
+	}
+
 	return func(ctx context.Context) error {
 		var signalFirstReady sync.Once
 		for {
@@ -352,6 +362,7 @@ func (c *cluster) runUnreachableHost(ctx context.Context) error {
 		ActorTypes: []components.ActorHostType{
 			{ActorType: ghostType, IdleTimeout: 10 * time.Minute},
 		},
+		FeatureLevel: featurelevels.PQ(),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to register the unreachable host: %w", err)

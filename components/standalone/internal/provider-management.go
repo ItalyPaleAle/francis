@@ -3,6 +3,7 @@ package internal
 import (
 	"cmp"
 	"context"
+	"log/slog"
 	"slices"
 	"uuid"
 
@@ -198,6 +199,7 @@ func (p *Provider) hostDetails(h *Host, counts map[HostActorTypeKey]int) compone
 		SessionID:       h.SessionID,
 		RuntimeID:       h.RuntimeID,
 		Draining:        h.Draining,
+		FeatureLevel:    h.FeatureLevel.Normalize(),
 		ActorTypes:      make([]components.HostActorTypeDetails, len(hats)),
 	}
 	for i, hat := range hats {
@@ -492,19 +494,25 @@ func (p *Provider) RegisterRuntime(_ context.Context, req components.RegisterRun
 		Address:       req.Address,
 		LastHeartbeat: now,
 		ExpiresAt:     now.Add(req.TTL),
+		FeatureLevel:  req.FeatureLevel.Normalize(),
 	}
 	return nil
 }
 
 // UnregisterRuntime removes the membership record of a runtime replica, only while it is still held by the given address
-func (p *Provider) UnregisterRuntime(_ context.Context, runtimeID string, address string) error {
-	p.runtimesMu.Lock()
-	defer p.runtimesMu.Unlock()
-
+func (p *Provider) UnregisterRuntime(ctx context.Context, runtimeID string, address string) error {
 	// A record taken over by another address is left alone
+	p.runtimesMu.Lock()
 	existing, ok := p.runtimes[runtimeID]
 	if ok && existing.Address == address {
 		delete(p.runtimes, runtimeID)
+	}
+	p.runtimesMu.Unlock()
+
+	// Recompute the cluster feature floor now that the runtime has been removed
+	_, err := p.RaiseFeatureFloor(ctx)
+	if err != nil {
+		p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a runtime", slog.Any("error", err))
 	}
 	return nil
 }

@@ -8,7 +8,7 @@ import Stat from '$components/Stat.svelte'
 import StatGrid from '$components/StatGrid.svelte'
 import Time from '$components/Time.svelte'
 import { getClusterSummary } from '$lib/api'
-import { capitalize, formatBounded, formatCount } from '$lib/format'
+import { capitalize, formatBounded, formatCount, formatHostsBelowLevel } from '$lib/format'
 import { links } from '$lib/links'
 import { withQuery } from '$lib/paths'
 import { Query } from '$lib/query.svelte'
@@ -69,6 +69,12 @@ const workflowNames = $derived(Object.keys(summary.data?.workflows ?? {}).sort()
                 <Stat label="Runtime replicas" value={formatCount(s.runtimes)} href={links.runtimes()} />
             {:else}
                 <Stat label="Runtime replicas" value="—">Hosts embed the provider</Stat>
+            {/if}
+            {@const below = formatHostsBelowLevel(s.featureLevels.hostLevels, s.featureLevels.latest)}
+            {#if below}
+                <Stat label="Feature floor" value={String(s.featureLevels.floor)}>{below}</Stat>
+            {:else}
+                <Stat label="Feature floor" value={String(s.featureLevels.floor)} />
             {/if}
             <Stat label="Placements" value={formatCount(s.placements)} href={links.placements()} />
             <Stat

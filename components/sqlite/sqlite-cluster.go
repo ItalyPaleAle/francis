@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+
+	sqltransactions "github.com/italypaleale/go-sql-utils/transactions/sql"
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/clusterstate"
@@ -244,4 +247,127 @@ func (s *SQLiteProvider) ReleaseExclusiveLease(ctx context.Context, owner string
 		return fmt.Errorf("error releasing exclusive lease: %w", err)
 	}
 	return nil
+}
+
+// featureLevelBelowFloorMessage is the error message raised by the feature level triggers
+const featureLevelBelowFloorMessage = "FEATURE_LEVEL_BELOW_FLOOR"
+
+// mapFeatureLevelError maps a FEATURE_LEVEL_BELOW_FLOOR trigger abort to components.ErrFeatureLevelBelowFloor
+func mapFeatureLevelError(err error) error {
+	if err == nil || !strings.Contains(err.Error(), featureLevelBelowFloorMessage) {
+		return err
+	}
+	return components.ErrFeatureLevelBelowFloor
+}
+
+// readFeatureFloor reads the cluster feature floor, defaulting to the baseline level 0 if no row exists
+func (s *SQLiteProvider) readFeatureFloor(ctx context.Context, db querier) (components.FeatureLevel, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	var floor int
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := db.QueryRowContext(queryCtx,
+		`SELECT feature_floor FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1`,
+	).Scan(&floor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	} else if err != nil {
+		return 0, fmt.Errorf("error reading the cluster feature floor: %w", err)
+	}
+
+	return components.FeatureLevel(floor), nil
+}
+
+// minLiveFeatureLevel returns the minimum feature level across live hosts and runtimes, or false if none are live
+func (s *SQLiteProvider) minLiveFeatureLevel(ctx context.Context, db querier, nowMs int64) (components.FeatureLevel, bool, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	var minLevel sql.NullInt64
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	err := db.QueryRowContext(queryCtx,
+		`SELECT min(lvl) FROM (
+			SELECT coalesce(host_feature_level, 0) AS lvl
+			FROM `+s.tablePrefix+`hosts
+			WHERE host_last_health_check >= ?
+			UNION ALL
+			SELECT coalesce(runtime_feature_level, 0) AS lvl
+			FROM `+s.tablePrefix+`runtimes
+			WHERE runtime_expires_at >= ?
+		)`,
+		nowMs-s.cfg.HostHealthCheckDeadline.Milliseconds(),
+		nowMs,
+	).Scan(&minLevel)
+	if err != nil {
+		return 0, false, fmt.Errorf("error reading the lowest feature level: %w", err)
+	}
+	if !minLevel.Valid {
+		return 0, false, nil
+	}
+
+	return components.FeatureLevel(minLevel.Int64), true, nil
+}
+
+// raiseFeatureFloorTx recomputes and updates the cluster feature floor inside an immediate write transaction
+func (s *SQLiteProvider) raiseFeatureFloorTx(ctx context.Context, tx querier, nowMs int64) (components.FeatureLevel, error) {
+	floor, err := s.readFeatureFloor(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+
+	minLevel, ok, err := s.minLiveFeatureLevel(ctx, tx, nowMs)
+	if err != nil || !ok || minLevel <= floor {
+		return floor, err
+	}
+
+	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err = tx.ExecContext(queryCtx,
+		`UPDATE `+s.tablePrefix+`cluster_config SET feature_floor = ? WHERE cluster_config_id = 1`,
+		int(minLevel),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("error raising the cluster feature floor: %w", err)
+	}
+
+	return minLevel, nil
+}
+
+// checkFeatureLevel recomputes the cluster feature floor inside a registration transaction and rejects the registration if level is below the floor
+func (s *SQLiteProvider) checkFeatureLevel(ctx context.Context, tx querier, level components.FeatureLevel, nowMs int64) (components.FeatureLevel, error) {
+	floor, err := s.raiseFeatureFloorTx(ctx, tx, nowMs)
+	if err != nil {
+		return 0, err
+	}
+
+	level = level.Normalize()
+	if level < floor {
+		return 0, fmt.Errorf("%w: feature level %d is below the cluster feature floor %d", components.ErrFeatureLevelBelowFloor, level, floor)
+	}
+
+	return floor, nil
+}
+
+// RaiseFeatureFloor recomputes and returns the cluster feature floor
+func (s *SQLiteProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	nowMs := s.clock.Now().UnixMilli()
+
+	// Fast path without acquiring the write lock when the floor cannot increase
+	floor, err := s.readFeatureFloor(ctx, s.db)
+	if err != nil {
+		return 0, err
+	}
+	minLevel, ok, err := s.minLiveFeatureLevel(ctx, s.db, nowMs)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || minLevel <= floor {
+		return floor, nil
+	}
+
+	return sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (components.FeatureLevel, error) {
+		return s.raiseFeatureFloorTx(ctx, tx, s.clock.Now().UnixMilli())
+	})
 }

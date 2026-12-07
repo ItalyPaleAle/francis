@@ -168,7 +168,7 @@ func (s *SQLiteProvider) Seed(ctx context.Context, spec comptesting.Spec) error 
 		now := s.clock.Now()
 
 		// Truncate all data
-		for _, tbl := range []string{"active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state", "alarms"} {
+		for _, tbl := range []string{"active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state", "alarms", "runtimes"} {
 			// Disable the "G202: SQL string concatenation" gosec warning, since there's no risk of SQL injection here
 			// #nosec G202
 			_, err = tx.ExecContext(ctx, "DELETE FROM "+s.tablePrefix+tbl)
@@ -177,11 +177,18 @@ func (s *SQLiteProvider) Seed(ctx context.Context, spec comptesting.Spec) error 
 			}
 		}
 
+		// Reset the cluster feature floor before inserting hosts
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = tx.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET feature_floor = 0 WHERE cluster_config_id = 1")
+		if err != nil {
+			return z, fmt.Errorf("reset feature floor: %w", err)
+		}
+
 		// Hosts
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		insHost, err := tx.PrepareContext(ctx,
-			`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check)
-			VALUES (?, ?, ?)`,
+			`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_feature_level)
+			VALUES (?, ?, ?, ?)`,
 		)
 		if err != nil {
 			return z, fmt.Errorf("prep hosts: %w", err)
@@ -189,7 +196,11 @@ func (s *SQLiteProvider) Seed(ctx context.Context, spec comptesting.Spec) error 
 		defer insHost.Close()
 		for _, h := range spec.Hosts {
 			hb := now.UnixMilli() - h.LastHealthAgo.Milliseconds()
-			_, err = insHost.ExecContext(ctx, h.HostID, h.Address, hb)
+			var level sql.NullInt64
+			if h.FeatureLevel > 0 {
+				level = sql.NullInt64{Int64: int64(h.FeatureLevel), Valid: true}
+			}
+			_, err = insHost.ExecContext(ctx, h.HostID, h.Address, hb, level)
 			if err != nil {
 				return z, fmt.Errorf("insert host '%s': %w", h.HostID, err)
 			}
@@ -1034,4 +1045,47 @@ func TestRuntimeMembershipSharedDatabase(t *testing.T) {
 		require.Len(t, runtimes, 1)
 		assert.Equal(t, "rt-a", runtimes[0].RuntimeID)
 	})
+}
+
+// SetFeatureFloor implements comptesting.LegacyReleaseWriter
+func (s *SQLiteProvider) SetFeatureFloor(ctx context.Context, floor components.FeatureLevel) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := s.db.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET feature_floor = ? WHERE cluster_config_id = 1", int(floor))
+	return err
+}
+
+// InsertLegacyHost implements comptesting.LegacyReleaseWriter
+func (s *SQLiteProvider) InsertLegacyHost(ctx context.Context, hostID string, address string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO `+s.tablePrefix+`hosts (host_id, host_address, host_last_health_check) VALUES (?, ?, ?)`,
+		hostID, address, s.clock.Now().UnixMilli(),
+	)
+	return mapFeatureLevelError(err)
+}
+
+// TouchLegacyHost implements comptesting.LegacyReleaseWriter
+func (s *SQLiteProvider) TouchLegacyHost(ctx context.Context, hostID string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE `+s.tablePrefix+`hosts SET host_last_health_check = ? WHERE host_id = ?`,
+		s.clock.Now().UnixMilli(), hostID,
+	)
+	return mapFeatureLevelError(err)
+}
+
+// UpsertLegacyRuntime implements comptesting.LegacyReleaseWriter
+func (s *SQLiteProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID string, address string, ttl time.Duration) error {
+	now := s.clock.Now()
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO `+s.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (runtime_id) DO UPDATE SET
+			runtime_address = excluded.runtime_address,
+			runtime_last_heartbeat = excluded.runtime_last_heartbeat,
+			runtime_expires_at = excluded.runtime_expires_at`,
+		runtimeID, address, now.UnixMilli(), now.Add(ttl).UnixMilli(),
+	)
+	return mapFeatureLevelError(err)
 }

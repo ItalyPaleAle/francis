@@ -162,6 +162,8 @@ When `OTEL_METRICS_EXPORTER` is set, the runtime emits:
 | `francis.runtime.rpc.duration` | Histogram (s) | Time spent handling each request |
 | `francis.runtime.alarms.executed` | Counter | Alarms dispatched and completed |
 | `francis.runtime.hosts.connected` | Up-down counter | Hosts currently connected |
+| `francis.runtime.feature.floor` | Gauge | Current cluster feature floor (see [Upgrading](/docs/deploying-the-runtime#upgrading-and-feature-levels)) |
+| `francis.runtime.host.sessions` | Counter | Host sessions registered, tagged by `tls.group`, `peer.algorithm` (`none` on bootstrap), and `protocol.version` |
 
 ## Embedded (local) topology
 

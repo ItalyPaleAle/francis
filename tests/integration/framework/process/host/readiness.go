@@ -4,8 +4,6 @@ package host
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"net/http"
 	"testing"
@@ -68,11 +66,11 @@ func waitPeerServer(t *testing.T, address string) {
 // The peer server verifies it against the same CA, so the readiness probe can complete the mTLS handshake
 func probeClientCert(t *testing.T) func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 	t.Helper()
-	cas, err := ca.CABundle([][]byte{clustersecret.RuntimePSK})
+	cas, err := ca.MLDSA87Bundle([][]byte{clustersecret.RuntimePSK})
 	require.NoError(t, err)
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := ca.GenerateKey(ca.AlgorithmMLDSA87)
 	require.NoError(t, err)
-	der, err := cas[0].IssueWorkloadCert(ca.HostURI("readiness-probe"), pub, time.Hour)
+	der, err := cas[0].IssueWorkloadCert(ca.HostURI("readiness-probe"), priv.Public(), time.Hour)
 	require.NoError(t, err)
 
 	cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}

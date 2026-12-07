@@ -2378,6 +2378,66 @@ func (_c *MockActorProvider_QueryJobs_Call) RunAndReturn(run func(ctx context.Co
 	return _c
 }
 
+// RaiseFeatureFloor provides a mock function for the type MockActorProvider
+func (_mock *MockActorProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	ret := _mock.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RaiseFeatureFloor")
+	}
+
+	var r0 components.FeatureLevel
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context) (components.FeatureLevel, error)); ok {
+		return returnFunc(ctx)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context) components.FeatureLevel); ok {
+		r0 = returnFunc(ctx)
+	} else {
+		r0 = ret.Get(0).(components.FeatureLevel)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = returnFunc(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockActorProvider_RaiseFeatureFloor_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RaiseFeatureFloor'
+type MockActorProvider_RaiseFeatureFloor_Call struct {
+	*mock.Call
+}
+
+// RaiseFeatureFloor is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *MockActorProvider_Expecter) RaiseFeatureFloor(ctx any) *MockActorProvider_RaiseFeatureFloor_Call {
+	return &MockActorProvider_RaiseFeatureFloor_Call{Call: _e.mock.On("RaiseFeatureFloor", ctx)}
+}
+
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) Run(run func(ctx context.Context)) *MockActorProvider_RaiseFeatureFloor_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) Return(featureLevel components.FeatureLevel, err error) *MockActorProvider_RaiseFeatureFloor_Call {
+	_c.Call.Return(featureLevel, err)
+	return _c
+}
+
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) RunAndReturn(run func(ctx context.Context) (components.FeatureLevel, error)) *MockActorProvider_RaiseFeatureFloor_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RegisterHost provides a mock function for the type MockActorProvider
 func (_mock *MockActorProvider) RegisterHost(ctx context.Context, req components.RegisterHostReq) (components.RegisterHostRes, error) {
 	ret := _mock.Called(ctx, req)

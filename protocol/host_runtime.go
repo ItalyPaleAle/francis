@@ -64,7 +64,8 @@ type ActorHostType struct {
 type RegisterAuth struct {
 	// Method is the bootstrap method, either "psk" or "jwt"
 	Method string `msgpack:"method"`
-	// Proof is the host's channel-bound proof: an HMAC proof for PSK, or an Ed25519 signature by WorkloadPubKey over the TLS channel binding and token for JWT
+	// Proof is the host's channel-bound proof: an HMAC proof for PSK, or for JWT a signature by WorkloadPubKey over the TLS channel binding and token (and, in v2, the submitted key)
+	// The JWT proof is an Ed25519 signature in v1 and an ML-DSA-87 signature in v2
 	Proof []byte `msgpack:"proof,omitempty"`
 	// Token is the bearer token for the JWT method
 	Token string `msgpack:"token,omitempty"`
@@ -97,13 +98,19 @@ type RegisterHostRequest struct {
 	ActorTypes []ActorHostType `msgpack:"actorTypes,omitempty"`
 	// Auth is the bootstrap credential, omitted on an mTLS reconnect where identity comes from the client certificate
 	Auth RegisterAuth `msgpack:"auth,omitempty"`
-	// WorkloadPubKey is the host's freshly-generated Ed25519 public key the runtime signs into a workload certificate
+	// WorkloadPubKey is the host's public key to be signed into a workload certificate (raw Ed25519 in v1, DER-encoded SPKI ML-DSA-87 in v2)
 	// It is omitted on an mTLS reconnect that does not need a new certificate
 	WorkloadPubKey []byte `msgpack:"wlpub,omitempty"`
+	// FeatureLevel is the host's feature level (omitted by releases that predate feature levels, which count as 0)
+	FeatureLevel int `msgpack:"fl,omitempty"`
+	// PinnedAlgorithms lists the certificate algorithms present in the host's pinned CA bundle
+	PinnedAlgorithms []string `msgpack:"pins,omitempty"`
 }
 
 // RegisterHostResponse is the runtime's response to RegisterHostRequest
 type RegisterHostResponse struct {
+	CryptoBundles
+
 	// HostID is the provider-backed stable host identity
 	HostID string `msgpack:"hostId"`
 	// SessionID identifies this runtime session and is echoed on subsequent messages so the runtime can detect a superseded session
@@ -116,12 +123,24 @@ type RegisterHostResponse struct {
 	Reattached bool `msgpack:"reattached,omitempty"`
 	// WorkloadCertDER is the host's newly issued workload certificate, omitted when no new certificate was issued
 	WorkloadCertDER []byte `msgpack:"wlcert,omitempty"`
-	// CABundlePEM is the set of trust anchors the host should trust, carrying more than one entry during a root rotation
+	// CABundlePEM is the set of trust anchors for the session's algorithm (Ed25519 in v1, ML-DSA-87 in v2)
 	CABundlePEM [][]byte `msgpack:"cabundle,omitempty"`
 	// CertNotAfterMs is the workload certificate's expiry in Unix milliseconds, used to schedule renewal
 	CertNotAfterMs int64 `msgpack:"certExp,omitempty"`
 	// ServerProof is the runtime's channel-bound HMAC proof for PSK bootstrap, sent only after the host's proof has been verified
 	ServerProof []byte `msgpack:"sproof,omitempty"`
+	// FeatureFloor is the current cluster feature floor
+	FeatureFloor int `msgpack:"floor,omitempty"`
+}
+
+// CryptoBundles carries supplemental trust anchors alongside a session's main CABundlePEM
+type CryptoBundles struct {
+	// PQCABundlePEM carries the ML-DSA-87 roots on a v1 session
+	PQCABundlePEM [][]byte `msgpack:"pqcabundle,omitempty"`
+	// LegacyCABundlePEM carries the Ed25519 roots on a v2 session while the cluster feature floor is below 3
+	LegacyCABundlePEM [][]byte `msgpack:"edcabundle,omitempty"`
+	// RetireLegacy instructs the host to drop its Ed25519 roots once the cluster has retired Ed25519
+	RetireLegacy bool `msgpack:"retireEd,omitempty"`
 }
 
 // RenewCertRequest asks the runtime for a fresh workload certificate over an already authenticated session
@@ -132,12 +151,16 @@ type RenewCertRequest struct {
 
 // RenewCertResponse carries a renewed workload certificate and the current trust bundle
 type RenewCertResponse struct {
+	CryptoBundles
+
 	// WorkloadCertDER is the renewed workload certificate
 	WorkloadCertDER []byte `msgpack:"wlcert"`
-	// CABundlePEM is the current set of trust anchors
+	// CABundlePEM is the current set of trust anchors for the renewed certificate's algorithm
 	CABundlePEM [][]byte `msgpack:"cabundle"`
 	// CertNotAfterMs is the renewed certificate's expiry in Unix milliseconds
 	CertNotAfterMs int64 `msgpack:"certExp"`
+	// FeatureFloor is the current cluster feature floor
+	FeatureFloor int `msgpack:"floor,omitempty"`
 }
 
 // StartDrainRequest notifies the runtime that the host is beginning a graceful drain
@@ -171,6 +194,14 @@ type HealthCheckRequest struct {
 	ActorTypes []ActorHostType `msgpack:"actorTypes,omitempty"`
 	// Retry indicates this request repeats an earlier attempt that failed without a definitive answer
 	Retry bool `msgpack:"retry,omitempty"`
+	// FeatureLevel is the host's current feature level
+	FeatureLevel int `msgpack:"fl,omitempty"`
+}
+
+// HealthCheckResponse acknowledges a health report
+type HealthCheckResponse struct {
+	// FeatureFloor is the current cluster feature floor
+	FeatureFloor int `msgpack:"floor,omitempty"`
 }
 
 // LookupActorRequest asks the runtime for the placement of an actor

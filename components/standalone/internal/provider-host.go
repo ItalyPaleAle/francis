@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -42,6 +43,9 @@ func (p *Provider) RegisterHost(ctx context.Context, req components.RegisterHost
 	// Enforce cluster admission (exclusive-access lease, host limit, and limit agreement) before adding the host
 	// This reads the cluster state atomically with the host count under the same lock
 	clusterClaim, admissionErr := p.checkClusterAdmission(nowMs)
+	if admissionErr == nil {
+		admissionErr = p.checkFeatureLevel(req.FeatureLevel)
+	}
 
 	var (
 		cleanupApply   func()
@@ -78,6 +82,7 @@ func (p *Provider) RegisterHost(ctx context.Context, req components.RegisterHost
 		LastHealthCheck: now,
 		SessionID:       req.SessionID,
 		RuntimeID:       req.RuntimeID,
+		FeatureLevel:    req.FeatureLevel.Normalize(),
 	}
 	changes.Hosts.Set = append(changes.Hosts.Set, HostChange{Key: hostID, Value: h})
 
@@ -100,7 +105,13 @@ func (p *Provider) RegisterHost(ctx context.Context, req components.RegisterHost
 		return components.RegisterHostRes{}, err
 	}
 
-	return components.RegisterHostRes{HostID: hostID}, nil
+	// Recompute the feature floor after registering the host
+	floor, err := p.raiseFeatureFloorLocked(ctx)
+	if err != nil {
+		return components.RegisterHostRes{}, err
+	}
+
+	return components.RegisterHostRes{HostID: hostID, FeatureFloor: floor}, nil
 }
 
 // reattachHost reattaches a reconnecting host to its existing registration, identified by req.ExistingHostID
@@ -208,6 +219,7 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 			updatedHost.RuntimeID = req.RuntimeID
 			updatedHost.Draining = false
 			updatedHost.DrainToken = ""
+			updatedHost.FeatureLevel = req.FeatureLevel.Normalize()
 			changes.Hosts.Set = append(changes.Hosts.Set, HostChange{Key: req.ExistingHostID, Value: updatedHost})
 
 			// Replace the supported actor types and drop placements of removed types
@@ -245,6 +257,13 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 	}
 	if admissionErr != nil {
 		return components.RegisterHostRes{}, admissionErr
+	}
+
+	p.Mu.RLock()
+	levelErr := p.checkFeatureLevel(req.FeatureLevel)
+	p.Mu.RUnlock()
+	if levelErr != nil {
+		return components.RegisterHostRes{}, levelErr
 	}
 
 	if conflict {
@@ -290,7 +309,12 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		if err != nil {
 			return components.RegisterHostRes{}, err
 		}
-		return components.RegisterHostRes{HostID: req.ExistingHostID, Reattached: true}, nil
+
+		floor, err := p.raiseFeatureFloorLocked(ctx)
+		if err != nil {
+			return components.RegisterHostRes{}, err
+		}
+		return components.RegisterHostRes{HostID: req.ExistingHostID, Reattached: true, FeatureFloor: floor}, nil
 	}
 
 	// The existing registration was not found: create a new one with a fresh host ID
@@ -302,6 +326,7 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		LastHealthCheck: p.Clock.Now(),
 		SessionID:       req.SessionID,
 		RuntimeID:       req.RuntimeID,
+		FeatureLevel:    req.FeatureLevel.Normalize(),
 	}
 	changes.Hosts.Set = append(changes.Hosts.Set, HostChange{Key: hostID, Value: h})
 	freshHats := buildHostActorTypes(hostID, req.ActorTypes, changes)
@@ -323,7 +348,12 @@ func (p *Provider) reattachHost(ctx context.Context, req components.RegisterHost
 		return components.RegisterHostRes{}, err
 	}
 
-	return components.RegisterHostRes{HostID: hostID, Reattached: false}, nil
+	floor, err := p.raiseFeatureFloorLocked(ctx)
+	if err != nil {
+		return components.RegisterHostRes{}, err
+	}
+
+	return components.RegisterHostRes{HostID: hostID, Reattached: false, FeatureFloor: floor}, nil
 }
 
 // stageConsumeJoinToken prunes expired join tokens and stages consumption of joinToken when non-empty
@@ -425,6 +455,11 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 			updatedHost = h.Clone()
 			if req.UpdateLastHealthCheck {
 				updatedHost.LastHealthCheck = p.Clock.Now()
+
+				// Hosts report their feature level with their health checks, and a zero level keeps the recorded one
+				if req.FeatureLevel > 0 {
+					updatedHost.FeatureLevel = req.FeatureLevel.Normalize()
+				}
 			}
 
 			// The draining flag is only ever set here, and reset when the host registers or reattaches again
@@ -556,6 +591,12 @@ func (p *Provider) UnregisterHost(ctx context.Context, hostID string, opts compo
 		return err
 	}
 
+	// Recompute the cluster feature floor now that the host has been removed
+	_, err = p.raiseFeatureFloorLocked(ctx)
+	if err != nil {
+		p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a host", slog.Any("error", err))
+	}
+
 	// If the host was unhealthy, we still cleaned it up, but we report it as unregistered
 	if !wasHealthy {
 		return components.ErrHostUnregistered
@@ -580,6 +621,7 @@ func (p *Provider) ListHosts(ctx context.Context) ([]components.HostInfo, error)
 			HostID:          h.ID,
 			Address:         h.Address,
 			LastHealthCheck: h.LastHealthCheck,
+			FeatureLevel:    h.FeatureLevel.Normalize(),
 		})
 	}
 

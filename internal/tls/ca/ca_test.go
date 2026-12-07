@@ -1,9 +1,14 @@
 package ca
 
 import (
+	"bytes"
+	"crypto"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/pem"
+	"os"
 	"testing"
 	"time"
 
@@ -15,23 +20,23 @@ func TestDeriveCADeterministic(t *testing.T) {
 	psk := []byte("runtime-psk-abcdefghijklmnopqrstuvwxyz")
 
 	// Deriving twice from the same PSK must produce a byte-identical certificate, since hosts pin this cert out-of-band
-	a, err := DeriveCA(psk)
+	a, err := DeriveMLDSA87CA(psk)
 	require.NoError(t, err)
-	b, err := DeriveCA(psk)
+	b, err := DeriveMLDSA87CA(psk)
 	require.NoError(t, err)
 	assert.Equal(t, a.certDER, b.certDER)
 
 	// A different PSK must produce a different CA
-	c, err := DeriveCA([]byte("a-totally-different-psk-value-xyzzy"))
+	c, err := DeriveMLDSA87CA([]byte("a-totally-different-psk-value-xyzzy"))
 	require.NoError(t, err)
 	assert.NotEqual(t, a.certDER, c.certDER)
 }
 
 func TestIssueWorkloadCertVerifies(t *testing.T) {
-	root, err := DeriveCA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
+	root, err := DeriveMLDSA87CA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
 	require.NoError(t, err)
 
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	pub, err := newMLDSAPub()
 	require.NoError(t, err)
 
 	der, err := root.IssueWorkloadCert(HostURI("host-1"), pub, time.Hour)
@@ -51,9 +56,9 @@ func TestIssueWorkloadCertVerifies(t *testing.T) {
 }
 
 func TestIssueWorkloadCertTTLBounds(t *testing.T) {
-	root, err := DeriveCA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
+	root, err := DeriveMLDSA87CA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
 	require.NoError(t, err)
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	pub, err := newMLDSAPub()
 	require.NoError(t, err)
 
 	// A TTL above the ceiling is rejected so a leaked leaf key cannot stay valid indefinitely
@@ -75,9 +80,9 @@ func TestIssueWorkloadCertTTLBounds(t *testing.T) {
 }
 
 func TestHostIDFromCert(t *testing.T) {
-	root, err := DeriveCA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
+	root, err := DeriveMLDSA87CA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
 	require.NoError(t, err)
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	pub, err := newMLDSAPub()
 	require.NoError(t, err)
 
 	// A host certificate yields its host ID
@@ -99,9 +104,9 @@ func TestHostIDFromCert(t *testing.T) {
 }
 
 func TestVerifyPeerSPIFFE(t *testing.T) {
-	root, err := DeriveCA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
+	root, err := DeriveMLDSA87CA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
 	require.NoError(t, err)
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	pub, err := newMLDSAPub()
 	require.NoError(t, err)
 	der, err := root.IssueWorkloadCert(HostURI("host-1"), pub, time.Hour)
 	require.NoError(t, err)
@@ -130,7 +135,7 @@ func TestVerifyPeerSPIFFE(t *testing.T) {
 	require.Error(t, err)
 
 	// Reject a cert signed by an untrusted CA
-	other, err := DeriveCA([]byte("a-totally-different-psk-value-xyzzy"))
+	other, err := DeriveMLDSA87CA([]byte("a-totally-different-psk-value-xyzzy"))
 	require.NoError(t, err)
 	otherDER, err := other.IssueWorkloadCert(HostURI("host-1"), pub, time.Hour)
 	require.NoError(t, err)
@@ -139,9 +144,9 @@ func TestVerifyPeerSPIFFE(t *testing.T) {
 }
 
 func TestSPIFFEURIValidation(t *testing.T) {
-	root, err := DeriveCA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
+	root, err := DeriveMLDSA87CA([]byte("runtime-psk-abcdefghijklmnopqrstuvwxyz"))
 	require.NoError(t, err)
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	pub, err := newMLDSAPub()
 	require.NoError(t, err)
 
 	// Reject multi-segment or empty IDs during issuance
@@ -171,5 +176,99 @@ func TestSPIFFEURIValidation(t *testing.T) {
 	leaf.URIs[0].RawQuery = ""
 	leaf.URIs[0].Path = "/host/a/b"
 	_, err = SPIFFEIDFromCert(leaf)
+	require.Error(t, err)
+}
+
+// newMLDSAPub returns the public half of a fresh ML-DSA-87 key
+func newMLDSAPub() (crypto.PublicKey, error) {
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		return nil, err
+	}
+	return k.Public(), nil
+}
+
+// goldenPSK is the PSK of the golden root fixtures, which pin the derivation to exact bytes across releases and supported Go builds
+var goldenPSK = []byte("francis-golden-fixture-psk-0123456789")
+
+func TestDeriveMLDSA87CAGolden(t *testing.T) {
+	root, err := DeriveMLDSA87CA(goldenPSK)
+	require.NoError(t, err)
+
+	// Regenerate the fixture with UPDATE_GOLDEN=1 only when the derivation is meant to change, which breaks every operator's pin
+	if os.Getenv("UPDATE_GOLDEN") == "1" {
+		err = os.WriteFile("testdata/mldsa87-root.pem", root.CertPEM(), 0o600)
+		require.NoError(t, err)
+	}
+
+	golden, err := os.ReadFile("testdata/mldsa87-root.pem")
+	require.NoError(t, err)
+	assert.Equal(t, string(golden), string(root.CertPEM()))
+
+	// The root carries its own subject and the ML-DSA-87 algorithm
+	assert.Equal(t, AlgorithmMLDSA87, root.Algorithm())
+	assert.Equal(t, "Francis CA (ML-DSA-87)", root.Certificate().Subject.CommonName)
+	assert.Equal(t, x509.MLDSA87, root.Certificate().SignatureAlgorithm)
+
+	// The self-signature verifies
+	err = root.Certificate().CheckSignatureFrom(root.Certificate())
+	require.NoError(t, err)
+}
+
+func TestIssueWorkloadCertRejectsMismatchedAlgorithms(t *testing.T) {
+	root, err := DeriveMLDSA87CA(goldenPSK)
+	require.NoError(t, err)
+
+	// An ML-DSA-87 CA never signs a classical key
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	_, err = root.IssueWorkloadCert(HostURI("host-1"), edPub, time.Hour)
+	require.Error(t, err)
+
+	// Other ML-DSA parameter sets are rejected
+	k65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	_, err = root.IssueWorkloadCert(HostURI("host-1"), k65.Public(), time.Hour)
+	require.Error(t, err)
+}
+
+func TestWorkloadKeyEncoding(t *testing.T) {
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+
+	// A key round-trips through its SubjectPublicKeyInfo encoding
+	spki, err := MarshalWorkloadKey(k.PublicKey())
+	require.NoError(t, err)
+	parsed, err := ParseWorkloadKey(spki)
+	require.NoError(t, err)
+	assert.True(t, parsed.Equal(k.PublicKey()))
+
+	// Trailing bytes, truncation, and oversized input are rejected
+	_, err = ParseWorkloadKey(append(bytes.Clone(spki), 0))
+	require.Error(t, err)
+	_, err = ParseWorkloadKey(spki[:len(spki)-1])
+	require.Error(t, err)
+	_, err = ParseWorkloadKey(make([]byte, maxWorkloadKeySPKISize+1))
+	require.Error(t, err)
+	_, err = ParseWorkloadKey(nil)
+	require.Error(t, err)
+
+	// Other ML-DSA parameter sets and other algorithms are rejected
+	k65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	spki65, err := x509.MarshalPKIXPublicKey(k65.Public())
+	require.NoError(t, err)
+	_, err = ParseWorkloadKey(spki65)
+	require.Error(t, err)
+
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	spkiEd, err := x509.MarshalPKIXPublicKey(edPub)
+	require.NoError(t, err)
+	_, err = ParseWorkloadKey(spkiEd)
+	require.Error(t, err)
+
+	// The PEM wrapper is not accepted where DER is expected
+	_, err = ParseWorkloadKey(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spki}))
 	require.Error(t, err)
 }

@@ -187,7 +187,7 @@ The `dashboard` subcommand, which serves the [standalone dashboard](/docs/dashbo
 | `bootstrap.hostPSK` | The shared host bootstrap secret, for `method: psk`. Must be at least 32 bytes long. |
 | `bootstrap.jwt.issuer` / `audience` / `jwksURL` / `staticJWKS` | JWT validation settings, for `method: jwt`. Tokens must include `exp` at most `1h` in the future. |
 | `bootstrap.jwt.allowedSubjects` | Optional list of allowed `sub` values or `*` patterns (e.g. `"system:serviceaccount:my-namespace:*"`) for `method: jwt`. |
-| `provider.connectionString` | Connection string for the data store; the backend is inferred from its scheme. `postgres://…` or `postgresql://…` selects the standard PostgreSQL provider, `memory` selects the non-durable in-memory provider, and anything else selects the standard SQLite provider. Prefix the same values with `standalone:` to use the single-runtime provider with in-memory reads and optional PostgreSQL or SQLite persistence. **Required.** |
+| `provider.connectionString` | Connection string for the data store. The backend is inferred from its scheme. `postgres://…` or `postgresql://…` selects the standard PostgreSQL provider, `memory` selects the non-durable in-memory provider, and anything else selects the standard SQLite provider. Prefix the same values with `standalone:` to use the single-runtime provider with in-memory reads and optional PostgreSQL or SQLite persistence. **Required.** |
 | `provider.queryLog.enabled` | Log every SQL statement at Debug level with its duration when the provider opens the connection. Default `false`. |
 | `provider.queryLog.includeParameters` | Include parameter values as `db.query.parameter.<name-or-position>` attributes in traces and in SQL logs that include query text. This may expose sensitive data. Default `false`. |
 | `provider.queryLog.slowThreshold` | Log a Warn record for every SQL statement that reaches this duration (e.g. `"250ms"`). At Info level the warning omits SQL text and parameters. Warnings are disabled by default or when the value is zero. |
@@ -198,6 +198,7 @@ The `dashboard` subcommand, which serves the [standalone dashboard](/docs/dashbo
 | `alarmsPollInterval` | How often the runtime polls for due alarms. Default `1500ms`. |
 | `alarmsLeaseDuration` | How long an alarm lease is held while executing. Default `20s`. |
 | `shutdownGracePeriod` | Grace period for a clean shutdown. Default `30s`. |
+| `forceLegacyCrypto` | Keep this runtime on Ed25519 credentials, holding the cluster at feature level 0 while the runtime is running. Use only during an upgrade when all nodes restart at once or an older remote worker is offline, then unset it. The runtime refuses to start once the cluster has switched to ML-DSA-87. Will be deprecated in a future release. See [Post-quantum credentials](/docs/security#post-quantum-credentials). Default `false`. |
 | `log.level` | `debug`, `info`, `warn`, or `error`. |
 | `log.json` | Log in structured JSON instead of text. Default `false`. |
 | `management.enabled` | Serve the [management REST API](/docs/management-api) and its [dashboard](/docs/dashboard). Default `false`, in which case no TCP port is opened. |
@@ -265,6 +266,8 @@ docker run --rm \
 
 Pass the PEM output to the worker via `remote.WithPinnedCA(caPEM)`. Pinning is strongly recommended — especially with JWT bootstrap, where a bearer token would otherwise be exposed to a meddler-in-the-middle on the first connection. Only use `remote.WithUnsafeNoPinnedCA()` for local testing.
 
+The output contains two roots per runtime PSK, each preceded by a comment line naming its algorithm: the post-quantum ML-DSA-87 root first, followed by the legacy Ed25519 root. New clusters use ML-DSA-87 immediately, so pin only the ML-DSA-87 roots. When upgrading an existing cluster, pin both until the migration completes, then remove the Ed25519 roots. Any worker that does not pin an ML-DSA-87 root holds the cluster on Ed25519. See [Post-quantum credentials](/docs/security#post-quantum-credentials).
+
 ## Connecting workers
 
 A worker is an ordinary `host/remote` host. The key options are the runtime address(es), the bootstrap credential, and the pinned CA:
@@ -278,7 +281,7 @@ h, err := remote.NewHost(
 )
 ```
 
-`WithRuntimeAddresses` accepts multiple runtime replicas; the host connects to one at a time and rolls over to another on failure.
+`WithRuntimeAddresses` accepts multiple runtime replicas. The host connects to one at a time and rolls over to another on failure.
 
 ## Running multiple runtime replicas
 
@@ -300,6 +303,26 @@ For forwarding to work:
 
 - Make sure replicas can reach each other on that address over UDP. If you use Kubernetes NetworkPolicies or firewall rules, allow traffic between the runtime pods on the runtime's UDP port.
 - If you set `runtimeId`, give each replica a distinct one, for example with `FRANCIS_RUNTIME_ID`. A replica can't register with a runtime ID that another live replica holds with a different advertised address. Without a `runtimeId`, each replica picks a random one on every start.
+
+## Upgrading and feature levels
+
+Changes that require support from every node in the cluster, such as a new certificate algorithm, are rolled out using _feature levels_:
+
+- Every runtime and host reports the highest feature level it currently supports. Nodes from releases before feature levels were introduced count as level 0.
+- The cluster tracks the lowest level among live members as its _feature floor_. The floor only increases.
+- Once the floor reaches level `N`, features for that level are enabled cluster-wide and nodes below level `N` can no longer join.
+
+The floor advances automatically once all live members report a higher level. Any node that is offline during an upgrade must be upgraded before rejoining. The [dashboard](/docs/dashboard) and [management API](/docs/management-api) report each member's level and the current floor, and runtimes export the floor as the `francis.runtime.feature.floor` [metric](/docs/observability).
+
+| Level | Feature |
+| --- | --- |
+| 0 | Baseline for releases without feature levels (Ed25519 credentials). |
+| 1 | Trusts ML-DSA-87 roots. Once the floor reaches 1, members begin presenting ML-DSA-87 certificates. |
+| 2 | Presents ML-DSA-87 certificates. Once the floor reaches 2, Ed25519 credentials are retired. |
+
+See [Post-quantum credentials](/docs/security#post-quantum-credentials) for remote worker pinning requirements and how to hold the cluster at level 0 during an upgrade.
+
+Downgrading after the floor has increased is not supported. Older runtimes and local hosts refuse to start when the floor exceeds the levels they support, and database writes from releases that predate feature levels are rejected once the floor is above 0.
 
 ## Management API
 

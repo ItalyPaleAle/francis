@@ -78,6 +78,7 @@ function deactivate(a: Activation) {
             <Fact label="Address"><span class="font-mono">{h.address}</span></Fact>
             <Fact label="Runtime"><span class="font-mono">{h.ownerRuntimeId ?? '—'}</span></Fact>
             <Fact label="Last health check"><Time value={h.lastHealthCheck} absolute /></Fact>
+            <Fact label="Feature level">{h.featureLevel}</Fact>
             <Fact label="Placements">
                 <a class="link tabular-nums" href={withQuery(links.placements(), { host: h.hostId })}>{formatCount(h.placementCount)}</a>
             </Fact>

@@ -20,6 +20,8 @@ const (
 	ErrCodeUnauthorized ErrorCode = "unauthorized"
 	// ErrCodeProtocolVersion indicates the peer's protocol version is unsupported
 	ErrCodeProtocolVersion ErrorCode = "protocol_version"
+	// ErrCodeFeatureLevel indicates the host's feature level is below the cluster feature floor
+	ErrCodeFeatureLevel ErrorCode = "feature_level"
 	// ErrCodeDeadlineExceeded indicates the operation deadline elapsed
 	ErrCodeDeadlineExceeded ErrorCode = "deadline_exceeded"
 	// ErrCodeCanceled indicates the operation was canceled

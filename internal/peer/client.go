@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/italypaleale/go-kit/utils"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 	"go.opentelemetry.io/otel/trace"
 
@@ -47,6 +48,8 @@ type ClientConfig struct {
 	// PeerID returns the identity of a peer from its certificate, which defaults to the host identity
 	// Runtime replicas set it to the runtime identity to reach each other's peer endpoint
 	PeerID func(cert *x509.Certificate) (string, error)
+	// TLSPolicy, when set, adjusts the TLS configuration for each new connection at dial time
+	TLSPolicy func(*tls.Config) *tls.Config
 }
 
 // Client invokes actors on other hosts over WebTransport, pooling one session per peer address
@@ -77,9 +80,17 @@ func NewClient(cfg ClientConfig) *Client {
 		cfg.PeerID = ca.HostIDFromCert
 	}
 
+	// The dialer's QUIC idle timeout reclaims a session once it stops carrying traffic, while an active stream keeps it alive
+	transport := wt.NewDialer(cfg.TLSConfig, wt.WithMaxIdleTimeout(cfg.IdleTimeout))
+	if cfg.TLSPolicy != nil {
+		policy := cfg.TLSPolicy
+		transport.DialAddr = func(ctx context.Context, addr string, tlsConf *tls.Config, quicConf *quic.Config) (*quic.Conn, error) {
+			return quic.DialAddrEarly(ctx, addr, policy(tlsConf), quicConf)
+		}
+	}
+
 	return &Client{
-		// The dialer's QUIC idle timeout reclaims a session once it stops carrying traffic, while an active stream keeps it alive
-		transport:   wt.NewDialer(cfg.TLSConfig, wt.WithMaxIdleTimeout(cfg.IdleTimeout)),
+		transport:   transport,
 		dialTimeout: cfg.DialTimeout,
 		connectPath: cfg.ConnectPath,
 		peerID:      cfg.PeerID,
@@ -463,6 +474,23 @@ func (c *Client) dial(ctx context.Context, address string) (*webtransport.Sessio
 	}
 
 	return session, nil
+}
+
+// DropSessions closes all pooled peer sessions so subsequent calls dial fresh connections
+func (c *Client) DropSessions() {
+	c.sessionsMu.Lock()
+	toClose := make([]*webtransport.Session, 0, len(c.sessions))
+	for address, session := range c.sessions {
+		delete(c.sessions, address)
+		if session != nil {
+			toClose = append(toClose, session)
+		}
+	}
+	c.sessionsMu.Unlock()
+
+	for _, session := range toClose {
+		_ = session.CloseWithError(0, "crypto policy changed")
+	}
 }
 
 // Close tears down all pooled sessions and the dialer

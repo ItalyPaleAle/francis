@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/italypaleale/francis/builtin/workflow"
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/protocol"
 )
 
@@ -35,6 +37,19 @@ type clusterHostsJSON struct {
 	Unreachable int `json:"unreachable"`
 } //	@name	ClusterHosts
 
+// clusterFeatureLevelsJSON reports the cluster feature floor and the number of hosts at each feature level
+//
+//	@Description	The cluster feature floor and the number of hosts at each feature level.
+//	@Description	Each member reports the highest feature level it currently supports, and features for a level are enabled cluster-wide once the floor reaches that level.
+type clusterFeatureLevelsJSON struct {
+	// The cluster feature floor (the minimum feature level across live members)
+	Floor int `json:"floor" minimum:"0"`
+	// The highest feature level supported by the replica serving this request
+	Latest int `json:"latest" minimum:"0"`
+	// Number of hosts at each feature level, keyed by level (levels 0 through `latest` are always present)
+	HostLevels map[string]int `json:"hostLevels"`
+} //	@name	ClusterFeatureLevels
+
 type clusterActivationsJSON struct {
 	// The number of in-memory activations reported by the hosts that answered
 	Live int `json:"live"`
@@ -49,8 +64,9 @@ type clusterSummaryJSON struct {
 	// The holder of the cluster exclusive-access lease, `null` when none is held; while held, actions are refused
 	ExclusiveLease *exclusiveLeaseJSON `json:"exclusiveLease" extensions:"x-nullable"`
 	// The number of runtime replicas with a live membership, `null` in the local topology
-	Runtimes *int             `json:"runtimes" extensions:"x-nullable"`
-	Hosts    clusterHostsJSON `json:"hosts"`
+	Runtimes      *int                     `json:"runtimes" extensions:"x-nullable"`
+	Hosts         clusterHostsJSON         `json:"hosts"`
+	FeatureLevels clusterFeatureLevelsJSON `json:"featureLevels"`
 	// Total placements across all hosts, from the provider
 	Placements  int                    `json:"placements"`
 	Activations clusterActivationsJSON `json:"activations"`
@@ -67,7 +83,7 @@ type clusterSummaryJSON struct {
 //	@ID				getClusterSummary
 //	@Description	Requires scope `cluster:read`.
 //	@Description
-//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, placements, live activations, jobs by status, and workflow instances by status.
+//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, placements, live activations, jobs by status, and workflow instances by status.
 //	@Description		Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
 //	@Description		The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
 //	@Description		The counts are gathered from separate reads and are not transactionally consistent with each other.
@@ -90,6 +106,10 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 
 	res := clusterSummaryJSON{
 		Topology: string(s.backend.Topology()),
+		FeatureLevels: clusterFeatureLevelsJSON{
+			Latest:     int(featurelevels.Latest()),
+			HostLevels: make(map[string]int, int(featurelevels.Latest())+1),
+		},
 		Activations: clusterActivationsJSON{
 			Errors: []hostErrorJSON{},
 		},
@@ -103,6 +123,16 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 	}
 	if lease.IsHeld() {
 		res.ExclusiveLease = &exclusiveLeaseJSON{Owner: lease.Owner, ExpiresAt: lease.ExpiresAt.UTC()}
+	}
+
+	// Read the feature floor, which recomputing never lowers
+	floor, err := provider.RaiseFeatureFloor(ctx)
+	if err != nil {
+		return s.fail(r, "failed to read the cluster feature floor", err)
+	}
+	res.FeatureLevels.Floor = int(floor.Normalize())
+	for l := components.FeatureLevel(0); l <= featurelevels.Latest(); l++ {
+		res.FeatureLevels.HostLevels[strconv.Itoa(int(l))] = 0
 	}
 
 	runtimes, err := s.backend.Runtimes(ctx)
@@ -136,6 +166,7 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 			res.Hosts.Unreachable++
 		}
 		res.Placements += item.PlacementCount
+		res.FeatureLevels.HostLevels[strconv.Itoa(item.FeatureLevel)]++
 		if item.State != HostStateUnreachable {
 			reachable = append(reachable, h)
 		}

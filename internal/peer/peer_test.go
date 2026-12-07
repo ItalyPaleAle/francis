@@ -3,8 +3,6 @@ package peer
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"io"
@@ -13,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/italypaleale/francis/internal/featurelevel"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,12 +30,12 @@ var peerTestPSK = []byte("peer-test-psk-0123456789abcdefgh")
 // peerTLSPair builds matching server and client TLS configs for host-to-host mTLS, both signed by the same test CA
 func peerTLSPair(t *testing.T) (server *tls.Config, client *tls.Config) {
 	t.Helper()
-	cas, err := ca.CABundle([][]byte{peerTestPSK})
+	cas, err := ca.MLDSA87Bundle([][]byte{peerTestPSK})
 	require.NoError(t, err)
 	pool := ca.NewCertPool(cas)
 
-	server = hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"))
-	client = hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"))
+	server = hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"), featurelevel.NewFloor())
+	client = hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"), featurelevel.NewFloor())
 	return server, client
 }
 
@@ -43,10 +43,10 @@ func peerTLSPair(t *testing.T) (server *tls.Config, client *tls.Config) {
 func newHostHolder(t *testing.T, signer *ca.CA, pool *x509.CertPool, hostID string) *certholder.Holder {
 	t.Helper()
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := ca.GenerateKey(signer.Algorithm())
 	require.NoError(t, err)
 
-	der, err := signer.IssueWorkloadCert(ca.HostURI(hostID), pub, time.Hour)
+	der, err := signer.IssueWorkloadCert(ca.HostURI(hostID), priv.Public(), time.Hour)
 	require.NoError(t, err)
 
 	leaf, err := x509.ParseCertificate(der)
@@ -969,11 +969,11 @@ func TestPeerInvocationPinsHostIdentity(t *testing.T) {
 
 	// The peer's certificate identity is host-b, but it claims host-z at the application layer
 	// so the server's own TargetHostID check would accept host-z and only the client-side certificate pin can catch the mismatch
-	cas, err := ca.CABundle([][]byte{peerTestPSK})
+	cas, err := ca.MLDSA87Bundle([][]byte{peerTestPSK})
 	require.NoError(t, err)
 	pool := ca.NewCertPool(cas)
-	srvTLS := hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"))
-	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"))
+	srvTLS := hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"), featurelevel.NewFloor())
+	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"), featurelevel.NewFloor())
 
 	// The handler records whether any invocation payload ever reached the host
 	var invoked atomic.Bool
@@ -1312,12 +1312,12 @@ func TestPeerStreamInvocationMidStreamFailure(t *testing.T) {
 
 func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *testing.T) {
 	addr := freeUDPAddr(t)
-	cas, err := ca.CABundle([][]byte{peerTestPSK})
+	cas, err := ca.MLDSA87Bundle([][]byte{peerTestPSK})
 	require.NoError(t, err)
 	pool := ca.NewCertPool(cas)
 
 	srvHolder := newHostHolder(t, cas[0], pool, "host-old")
-	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-caller"))
+	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-caller"), featurelevel.NewFloor())
 
 	var activeHostID atomic.Pointer[string]
 	oldID := "host-old"
@@ -1325,7 +1325,7 @@ func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *
 
 	ps := NewServer(ServerConfig{
 		Bind:          addr,
-		TLSConfig:     hosttls.PeerServerTLSConfig(srvHolder),
+		TLSConfig:     hosttls.PeerServerTLSConfig(srvHolder, featurelevel.NewFloor()),
 		HostID:        func() string { return *activeHostID.Load() },
 		Handler:       echoHandler,
 		StreamHandler: echoStreamHandler,

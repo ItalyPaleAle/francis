@@ -73,6 +73,7 @@ func WithHostBootstrapJWTFile(path string) HostOption {
 
 // WithPinnedCA pins one or more PEM-encoded cluster CA certificates the host trusts before its first connection
 // Pinning closes the bootstrap trust gap, so the host verifies the runtime from the very first connection
+// Include the ML-DSA-87 root printed by print-ca so the cluster can use post-quantum credentials (along with the Ed25519 root when upgrading an existing cluster)
 // Exactly one of WithPinnedCA or WithUnsafeNoPinnedCA must be set
 func WithPinnedCA(caPEM ...[]byte) HostOption {
 	return func(o *newHostOptions) { o.PinnedCAPEM = caPEM }
@@ -83,6 +84,13 @@ func WithPinnedCA(caPEM ...[]byte) HostOption {
 // Exactly one of WithPinnedCA or WithUnsafeNoPinnedCA must be set
 func WithUnsafeNoPinnedCA() HostOption {
 	return func(o *newHostOptions) { o.UnsafeNoPinnedCA = true }
+}
+
+// WithForceLegacyCrypto keeps the host on Ed25519 credentials at the baseline feature level 0, holding the cluster floor at 0 while the host is connected
+// The host is rejected if the cluster floor is already 1 or higher
+// This option will be deprecated in a future release
+func WithForceLegacyCrypto(force bool) HostOption {
+	return func(o *newHostOptions) { o.ForceLegacyCrypto = force }
 }
 
 // WithLogger sets the instance of the slog logger
@@ -121,6 +129,7 @@ type newHostOptions struct {
 	BootstrapTokenFn    func() (string, error)
 	PinnedCAPEM         [][]byte
 	UnsafeNoPinnedCA    bool
+	ForceLegacyCrypto   bool
 	Logger              *slog.Logger
 	ShutdownGracePeriod time.Duration
 	RequestTimeout      time.Duration

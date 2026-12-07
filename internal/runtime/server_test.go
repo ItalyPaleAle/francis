@@ -66,7 +66,8 @@ func runRuntimeServer(t *testing.T, extraOpts ...RuntimeOption) (*Runtime, *stan
 	require.NoError(t, err)
 
 	// A long poll interval keeps the alarm fetcher quiet, since these tests only exercise the session lifecycle
-	opts := append([]RuntimeOption{WithBind(addr), WithAlarmsPollInterval(time.Hour)}, baseRuntimeOpts()...)
+	// The tests act as hosts of releases before the ML-DSA-87 switch, so the runtime holds the cluster on Ed25519 the way an upgrade with forceLegacyCrypto does, unless a test overrides it
+	opts := append([]RuntimeOption{WithBind(addr), WithAlarmsPollInterval(time.Hour), WithForceLegacyCrypto(true)}, baseRuntimeOpts()...)
 	opts = append(opts, extraOpts...)
 	rt, err := NewRuntime(prov, opts...)
 	require.NoError(t, err)
@@ -137,6 +138,17 @@ func dialRuntimeWithTLS(t *testing.T, ctx context.Context, addr string, cliTLS *
 }
 
 // registerOnSession runs the PSK bootstrap handshake on the session's first stream and returns the runtime's response
+// newV1Request builds a registration frame at protocol v1, the way releases before the ML-DSA-87 switch send it
+// These tests act as such hosts, with Ed25519 workload keys, which also covers compatibility with them
+func newV1Request(kind string, payload any) (*protocol.Envelope, error) {
+	env, err := protocol.NewRequest(kind, payload)
+	if err != nil {
+		return nil, err
+	}
+	env.ProtocolVersion = protocol.ProtocolVersionV1
+	return env, nil
+}
+
 func registerOnSession(t *testing.T, ctx context.Context, session *webtransport.Session) protocol.RegisterHostResponse {
 	t.Helper()
 	out, _ := registerOnSessionWithKey(t, ctx, session)
@@ -159,7 +171,7 @@ func registerOnSessionWithKey(t *testing.T, ctx context.Context, session *webtra
 	clientNonce, err := bootstrapauth.Nonce()
 	require.NoError(t, err)
 
-	begin, err := protocol.NewRequest(protocol.KindRegisterHostAuth, protocol.RegisterAuthBeginRequest{
+	begin, err := newV1Request(protocol.KindRegisterHostAuth, protocol.RegisterAuthBeginRequest{
 		Method:      bootstrapauth.MethodPSK,
 		ClientNonce: clientNonce,
 	})
@@ -177,7 +189,7 @@ func registerOnSessionWithKey(t *testing.T, ctx context.Context, session *webtra
 	require.NoError(t, err)
 	proof := psk.ClientProof(cb, clientNonce, challenge.ServerNonce)
 
-	req, err := protocol.NewRequest(protocol.KindRegisterHost, protocol.RegisterHostRequest{
+	req, err := newV1Request(protocol.KindRegisterHost, protocol.RegisterHostRequest{
 		Address:        "10.9.0.1:1",
 		ActorTypes:     []protocol.ActorHostType{{ActorType: "T", IdleTimeoutMs: 60000}},
 		Auth:           protocol.RegisterAuth{Method: bootstrapauth.MethodPSK, Proof: proof},
@@ -205,7 +217,7 @@ func reconnectOnSession(t *testing.T, ctx context.Context, session *webtransport
 	require.NoError(t, err)
 	defer stream.Close()
 
-	req, err := protocol.NewRequest(protocol.KindRegisterHost, protocol.RegisterHostRequest{
+	req, err := newV1Request(protocol.KindRegisterHost, protocol.RegisterHostRequest{
 		PreviousHostID: previousHostID,
 		Address:        "10.9.0.1:1",
 		ActorTypes:     []protocol.ActorHostType{{ActorType: "T", IdleTimeoutMs: 60000}},
@@ -286,7 +298,7 @@ func pskBootstrap(t *testing.T, ctx context.Context, session *webtransport.Sessi
 	clientNonce, err := bootstrapauth.Nonce()
 	require.NoError(t, err)
 
-	begin, err := protocol.NewRequest(protocol.KindRegisterHostAuth, protocol.RegisterAuthBeginRequest{
+	begin, err := newV1Request(protocol.KindRegisterHostAuth, protocol.RegisterAuthBeginRequest{
 		Method:      bootstrapauth.MethodPSK,
 		ClientNonce: clientNonce,
 	})
@@ -304,7 +316,7 @@ func pskBootstrap(t *testing.T, ctx context.Context, session *webtransport.Sessi
 	require.NoError(t, err)
 	proof := psk.ClientProof(cb, clientNonce, challenge.ServerNonce)
 
-	req, err := protocol.NewRequest(protocol.KindRegisterHost, protocol.RegisterHostRequest{
+	req, err := newV1Request(protocol.KindRegisterHost, protocol.RegisterHostRequest{
 		PreviousHostID: prevHostID,
 		Address:        address,
 		ActorTypes:     []protocol.ActorHostType{{ActorType: "T", IdleTimeoutMs: 60000}},
@@ -464,7 +476,7 @@ func TestRuntimeRunWaitsForSessionTeardown(t *testing.T) {
 
 	// Start a runtime whose alarm loop stays idle while this test exercises shutdown
 	addr := freeUDPAddr(t)
-	rt, err := NewRuntime(prov, append([]RuntimeOption{WithBind(addr), WithAlarmsPollInterval(time.Hour)}, baseRuntimeOpts()...)...)
+	rt, err := NewRuntime(prov, append([]RuntimeOption{WithBind(addr), WithAlarmsPollInterval(time.Hour), WithForceLegacyCrypto(true)}, baseRuntimeOpts()...)...)
 	require.NoError(t, err)
 	runCtx, cancel := context.WithCancel(t.Context())
 	runErrC := make(chan error, 1)
@@ -647,7 +659,7 @@ func TestPSKBootstrapRejectsInvalidNonceAndWithholdsServerProof(t *testing.T) {
 		require.NoError(t, err)
 		defer stream.Close()
 
-		begin, err := protocol.NewRequest(protocol.KindRegisterHostAuth, protocol.RegisterAuthBeginRequest{
+		begin, err := newV1Request(protocol.KindRegisterHostAuth, protocol.RegisterAuthBeginRequest{
 			Method:      bootstrapauth.MethodPSK,
 			ClientNonce: []byte("too-short"),
 		})
@@ -668,7 +680,7 @@ func TestPSKBootstrapRejectsInvalidNonceAndWithholdsServerProof(t *testing.T) {
 
 		clientNonce, err := bootstrapauth.Nonce()
 		require.NoError(t, err)
-		begin, err := protocol.NewRequest(protocol.KindRegisterHostAuth, protocol.RegisterAuthBeginRequest{
+		begin, err := newV1Request(protocol.KindRegisterHostAuth, protocol.RegisterAuthBeginRequest{
 			Method:      bootstrapauth.MethodPSK,
 			ClientNonce: clientNonce,
 		})
@@ -687,7 +699,7 @@ func TestPSKBootstrapRejectsInvalidNonceAndWithholdsServerProof(t *testing.T) {
 		// A registration with a wrong PSK proof receives an unauthorized error with no server proof
 		pub, _, err := ed25519.GenerateKey(rand.Reader)
 		require.NoError(t, err)
-		req, err := protocol.NewRequest(protocol.KindRegisterHost, protocol.RegisterHostRequest{
+		req, err := newV1Request(protocol.KindRegisterHost, protocol.RegisterHostRequest{
 			Address:        "10.9.0.99:1",
 			ActorTypes:     []protocol.ActorHostType{{ActorType: "T", IdleTimeoutMs: 60000}},
 			Auth:           protocol.RegisterAuth{Method: bootstrapauth.MethodPSK, Proof: []byte("forged-proof")},

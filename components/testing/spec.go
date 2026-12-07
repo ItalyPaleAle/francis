@@ -53,6 +53,7 @@ type HostSpec struct {
 	HostID        string
 	Address       string
 	LastHealthAgo time.Duration // now - LastHealthAgo
+	FeatureLevel  components.FeatureLevel
 }
 
 // String implements fmt.Stringer and is used for debugging

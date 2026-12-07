@@ -38,6 +38,13 @@ func WithRuntimePSKs(psks ...[]byte) HostOption {
 	return func(o *newHostOptions) { o.RuntimePSKs = psks }
 }
 
+// WithForceLegacyCrypto keeps the host on Ed25519 credentials at the baseline feature level 0, holding the cluster floor at 0 while the host is active
+// The host is rejected at registration if the cluster floor is already 1 or higher
+// This option will be deprecated in a future release
+func WithForceLegacyCrypto(force bool) HostOption {
+	return func(o *newHostOptions) { o.ForceLegacyCrypto = force }
+}
+
 // WithLogger sets the instance of the slog logger
 func WithLogger(logger *slog.Logger) HostOption {
 	return func(o *newHostOptions) { o.Logger = logger }
@@ -128,6 +135,7 @@ type newHostOptions struct {
 	BindPort                  int
 	BindAddress               string
 	RuntimePSKs               [][]byte
+	ForceLegacyCrypto         bool
 	Logger                    *slog.Logger
 	ProviderOptions           components.ProviderOptions
 	HostHealthCheckDeadline   time.Duration

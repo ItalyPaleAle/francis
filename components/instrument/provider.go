@@ -244,6 +244,15 @@ func (w *providerWrapper) UpdateActorHost(ctx context.Context, hostID string, re
 	return err
 }
 
+// RaiseFeatureFloor implements components.ActorProvider
+func (w *providerWrapper) RaiseFeatureFloor(ctx context.Context) (res components.FeatureLevel, err error) {
+	spanCtx, span, start := w.beginOp(ctx, "RaiseFeatureFloor")
+	res, err = w.base.RaiseFeatureFloor(spanCtx)
+	w.finishOp(spanCtx, span, "RaiseFeatureFloor", start, err)
+
+	return res, err
+}
+
 // UnregisterHost implements components.ActorProvider
 func (w *providerWrapper) UnregisterHost(ctx context.Context, hostID string, opts components.UnregisterHostOpts) (err error) {
 	spanCtx, span, start := w.beginOp(ctx, "UnregisterHost")
