@@ -1,3 +1,5 @@
 # Francis Docs
 
-This folder contains the documentation for Francis, which is rendered with Hugo and deployed at [`https://gofrancis.dev`](https://gofrancis.dev). The docs are served and built by Vercel.
+This folder contains the documentation for Francis, which is rendered with Hugo and deployed at [`https://gofrancis.dev`](https://gofrancis.dev). The docs are built and served by Vercel, and the [Deploy docs](../.github/workflows/docs.yaml) workflow publishes them when a release tag is pushed.
+
+To publish them at any other time, run that workflow by hand from the Actions tab, on `main` or a tag. Running it on any other branch makes a preview deployment instead.

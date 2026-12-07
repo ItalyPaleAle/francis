@@ -1,0 +1,87 @@
+# Deploys the docs site to Vercel
+# The Vercel project is not connected to the Git repository, so the site changes only when a release tag is pushed or this workflow is run by hand
+
+# Required repository variables:
+# - VERCEL_ORG_ID
+# - VERCEL_PROJECT_ID
+
+# To create the OIDC policy:
+#    vercel oidc-policies create --scope [TEAM_SLUG] --name [PROJECT_NAME]-deploy --issuer https://token.actions.githubusercontent.com --claim aud=https://github.com/ItalyPaleAle --claim repository=ItalyPaleAle/francis --claim workflow="Deploy docs" --command deploy --project [PROJECT_NAME]
+
+name: Deploy docs
+
+on:
+  push:
+    tags:
+      # Push to tags matching v*
+      - 'v*'
+  # Allow manual deploys for any branch or tag
+  # Runs from main or a tag deploy to production, and runs from any other branch make a preview deployment
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  deploy:
+    name: Deploy docs to Vercel
+    runs-on: ubuntu-26.04
+
+    permissions:
+      contents: read
+      # Needed to request the GitHub OIDC token that is exchanged for a short-lived Vercel token
+      id-token: write
+
+    # Push events only fire for tags, so a branch other than main can only come from a manual run
+    # Each preview branch gets its own group
+    concurrency:
+      group: deploy-docs-${{ (startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main') && github.ref || 'production' }}
+      cancel-in-progress: false
+
+    env:
+      VERCEL_CLI_VERSION: "68.0.0"
+      VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+      # Same condition as the concurrency group above
+      VERCEL_TARGET: ${{ (startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main') && 'preview' || 'production' }}
+
+    steps:
+
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The working tree is uploaded to Vercel, and nothing here needs Git credentials
+          persist-credentials: false
+
+      # Installed before authenticating, so no package install script runs while the Vercel token is in the environment
+      - name: Install Vercel CLI
+        run: |
+          npm install --global --ignore-scripts "vercel@${VERCEL_CLI_VERSION}"
+          vercel --version
+
+      # Sets VERCEL_TOKEN and VERCEL_ORG_ID for the following steps
+      - name: Authenticate Vercel CLI
+        uses: vercel/authenticate-cli-action@1d60c0e74a487523ecfe0345df7d8045e187d70a # v1.0.0
+        with:
+          team: ${{ vars.VERCEL_ORG_ID }}
+
+      # Vercel builds the site using the project's settings
+      # The project's root directory is docs, so the CLI must run from the repository root
+      - name: Deploy to ${{ env.VERCEL_TARGET }}
+        run: |
+          # Without --prod, the CLI makes a preview deployment
+          deploy_args=(--yes)
+          if [[ "${VERCEL_TARGET}" == "production" ]]; then
+            deploy_args+=(--prod)
+          fi
+
+          url=$(vercel deploy "${deploy_args[@]}")
+
+          echo "Deployed to ${VERCEL_TARGET}: ${url}"
+          {
+            echo "## Docs deployed to ${VERCEL_TARGET}"
+            echo
+            echo "Ref: \`${GITHUB_REF_NAME}\`"
+            echo
+            echo "Deployment: <${url}>"
+          } >> "${GITHUB_STEP_SUMMARY}"
