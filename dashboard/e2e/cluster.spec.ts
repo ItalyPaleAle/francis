@@ -115,3 +115,18 @@ test('the runtime list shows the roots to pin', async ({ page }) => {
     }
     expect(Buffer.concat(chunks).toString()).toBe(ca.bundle)
 })
+
+test('the runtime list points to print-ca when the runtime predates the cluster CA route', async ({ page }) => {
+    // A runtime from an earlier release answers the route like any unknown one, which the hosted dashboard can reach
+    await page.route('**/api/v1/cluster/ca', (route) =>
+        route.fulfill({
+            status: 404,
+            contentType: 'application/json',
+            body: JSON.stringify({ code: 'notFound', message: 'no such route' }),
+        })
+    )
+
+    await page.goto('/runtimes')
+    await expect(page.getByText("This runtime doesn't serve its certificates to the dashboard")).toBeVisible()
+    await expect(page.getByLabel('Bundle to pin')).toBeHidden()
+})

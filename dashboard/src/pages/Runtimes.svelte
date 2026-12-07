@@ -108,63 +108,71 @@ function downloadBundle(bundle: string) {
             </div>
         {/if}
 
-        <Loader query={ca} rows={2}>
-            {#snippet children(c)}
-                <p class="mb-3 max-w-3xl text-[13px] leading-relaxed text-gray-600 dark:text-gray-400">
-                    {#if c.roots.some((r) => r.retired)}
-                        The cluster has retired Ed25519, so the bundle to pin has only the ML-DSA-87 roots. Remove any
-                        Ed25519 root from your remote hosts' pinned bundles.
-                    {:else}
-                        Pin every root in the bundle until the cluster reaches feature level 2, then keep only the
-                        ML-DSA-87 roots.
-                    {/if}
-                </p>
+        <!-- A runtime from a release before the endpoint existed answers it like any unknown route, which the hosted dashboard can connect to -->
+        {#if isApiError(ca.error, 'notFound')}
+            <Empty>
+                This runtime doesn't serve its certificates to the dashboard. Run
+                <span class="font-mono">francis print-ca</span> on it to get the roots to pin, or upgrade it.
+            </Empty>
+        {:else}
+            <Loader query={ca} rows={2}>
+                {#snippet children(c)}
+                    <p class="mb-3 max-w-3xl text-[13px] leading-relaxed text-gray-600 dark:text-gray-400">
+                        {#if c.roots.some((r) => r.retired)}
+                            The cluster has retired Ed25519, so the bundle to pin has only the ML-DSA-87 roots. Remove any
+                            Ed25519 root from your remote hosts' pinned bundles.
+                        {:else}
+                            Pin every root in the bundle until the cluster reaches feature level 2, then keep only the
+                            ML-DSA-87 roots.
+                        {/if}
+                    </p>
 
-                <div class="table-frame">
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Algorithm</th>
-                                <th>SHA-256 fingerprint</th>
-                                <th>Status</th>
-                                {#if canCopy}<th><span class="sr-only">Copy</span></th>{/if}
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {#each c.roots as root (root.fingerprint)}
+                    <div class="table-frame">
+                        <table>
+                            <thead>
                                 <tr>
-                                    <td>{root.algorithm}</td>
-                                    <td class="font-mono text-xs whitespace-normal wrap-anywhere">{root.fingerprint}</td>
-                                    <td>
-                                        <span class="inline-flex items-center gap-1.5">
-                                            {#if root.retired}<Badge tone="amber">retired</Badge>{:else}<Badge tone="green">pin</Badge>{/if}
-                                            {#if !root.primary}<Badge>additional PSK</Badge>{/if}
-                                        </span>
-                                    </td>
-                                    {#if canCopy}
-                                        <td><CopyButton value={root.pem} label={`Copy the ${root.algorithm} root`} /></td>
-                                    {/if}
+                                    <th>Algorithm</th>
+                                    <th>SHA-256 fingerprint</th>
+                                    <th>Status</th>
+                                    {#if canCopy}<th><span class="sr-only">Copy</span></th>{/if}
                                 </tr>
-                            {/each}
-                        </tbody>
-                    </table>
-                </div>
-
-                <div class="mt-4">
-                    <div class="mb-2 flex items-center justify-between gap-2">
-                        <h3 class="text-xs font-medium text-gray-700 dark:text-gray-300">Bundle to pin</h3>
-                        <span class="inline-flex items-center gap-2">
-                            {#if canCopy}<CopyButton value={c.bundle} label="Copy the bundle" />{/if}
-                            <Button size="sm" onclick={() => downloadBundle(c.bundle)}>
-                                <Icon name="download" class="size-3.5" />Download
-                            </Button>
-                        </span>
+                            </thead>
+                            <tbody>
+                                {#each c.roots as root (root.fingerprint)}
+                                    <tr>
+                                        <td>{root.algorithm}</td>
+                                        <td class="font-mono text-xs whitespace-normal wrap-anywhere">{root.fingerprint}</td>
+                                        <td>
+                                            <span class="inline-flex items-center gap-1.5">
+                                                {#if root.retired}<Badge tone="amber">retired</Badge>{:else}<Badge tone="green">pin</Badge>{/if}
+                                                {#if !root.primary}<Badge>additional PSK</Badge>{/if}
+                                            </span>
+                                        </td>
+                                        {#if canCopy}
+                                            <td><CopyButton value={root.pem} label={`Copy the ${root.algorithm} root`} /></td>
+                                        {/if}
+                                    </tr>
+                                {/each}
+                            </tbody>
+                        </table>
                     </div>
-                    <pre
-                        aria-label="Bundle to pin"
-                        class="max-h-72 overflow-auto rounded-lg border border-gray-200 bg-gray-0 p-3 font-mono text-xs leading-relaxed text-gray-900 dark:border-gray-850 dark:bg-gray-950 dark:text-gray-100">{c.bundle}</pre>
-                </div>
-            {/snippet}
-        </Loader>
+
+                    <div class="mt-4">
+                        <div class="mb-2 flex items-center justify-between gap-2">
+                            <h3 class="text-xs font-medium text-gray-700 dark:text-gray-300">Bundle to pin</h3>
+                            <span class="inline-flex items-center gap-2">
+                                {#if canCopy}<CopyButton value={c.bundle} label="Copy the bundle" />{/if}
+                                <Button size="sm" onclick={() => downloadBundle(c.bundle)}>
+                                    <Icon name="download" class="size-3.5" />Download
+                                </Button>
+                            </span>
+                        </div>
+                        <pre
+                            aria-label="Bundle to pin"
+                            class="max-h-72 overflow-auto rounded-lg border border-gray-200 bg-gray-0 p-3 font-mono text-xs leading-relaxed text-gray-900 dark:border-gray-850 dark:bg-gray-950 dark:text-gray-100">{c.bundle}</pre>
+                    </div>
+                {/snippet}
+            </Loader>
+        {/if}
     </Section>
 {/if}

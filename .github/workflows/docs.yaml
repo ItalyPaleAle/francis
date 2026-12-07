@@ -2,8 +2,8 @@
 # The Vercel project is not connected to the Git repository, so the site changes only when a release tag is pushed or this workflow is run by hand
 
 # Required repository variables:
-# - VERCEL_ORG_ID
-# - VERCEL_PROJECT_ID
+# - VERCEL_ORG_ID: the Vercel team ID (team_…)
+# - VERCEL_DOCS_PROJECT_ID: the docs project's ID (prj_…)
 
 # To create the OIDC policy:
 #    vercel oidc-policies create --scope [TEAM_SLUG] --name [PROJECT_NAME]-deploy --issuer https://token.actions.githubusercontent.com --claim aud=https://github.com/ItalyPaleAle --claim repository=ItalyPaleAle/francis --claim workflow="Deploy docs" --command deploy --project [PROJECT_NAME]
@@ -41,7 +41,7 @@ jobs:
 
     env:
       VERCEL_CLI_VERSION: "68.0.0"
-      VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+      VERCEL_PROJECT_ID: ${{ vars.VERCEL_DOCS_PROJECT_ID }}
       # Same condition as the concurrency group above
       VERCEL_TARGET: ${{ (startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main') && 'preview' || 'production' }}
 
