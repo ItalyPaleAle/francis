@@ -38,7 +38,7 @@ When running from a container, invoke the subcommand inside it with the config a
 docker run --rm \
     -v "$(pwd)/config.yaml:/etc/francis/config.yaml:ro" \
     -v francis-data:/data \
-    ghcr.io/italypaleale/francis:1 \
+    ghcr.io/italypaleale/francis:0 \
     backup -f - \
   > backup.francis
 ```
@@ -69,7 +69,7 @@ cat backup.francis \
   | docker run --rm -i \
     -v "$(pwd)/config.yaml:/etc/francis/config.yaml:ro" \
     -v francis-data:/data \
-    ghcr.io/italypaleale/francis:1 \
+    ghcr.io/italypaleale/francis:0 \
     restore -f -
 ```
 

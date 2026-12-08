@@ -29,7 +29,7 @@ docker run \
   -p 7400:7400/udp \
   -v "$(pwd)/config.yaml:/etc/francis/config.yaml:ro" \
   -v francis-data:/data \
-  ghcr.io/italypaleale/francis:1
+  ghcr.io/italypaleale/francis:0
 ```
 
 Or, with [Podman](https://podman.io/):
@@ -40,7 +40,7 @@ podman run \
   -p 7400:7400/udp \
   -v "$(pwd)/config.yaml:/etc/francis/config.yaml:ro" \
   -v francis-data:/data \
-  ghcr.io/italypaleale/francis:1
+  ghcr.io/italypaleale/francis:0
 ```
 
 > The image is built on a distroless base and runs as a **non-root** user (UID 65532). When using SQLite, persist the SQLite store on a volume, then point `provider.connectionString` at the mounted volume (for example `/data/data.db`). The data directory must be writable by that user.
@@ -54,7 +54,7 @@ To run the runtime under Docker Compose, drop this into a `docker-compose.yaml` 
 ```yaml
 services:
   runtime:
-    image: ghcr.io/italypaleale/francis:1
+    image: ghcr.io/italypaleale/francis:0
     ports:
       - "7400:7400/udp"
     volumes:
@@ -80,7 +80,7 @@ JWT bootstrap is enabled by default, so find your Kubernetes cluster's issuer an
 
 ```sh
 helm install francis oci://ghcr.io/italypaleale/charts/francis \
-  --version 1.2.3 \
+  --version 0.3.0 \
   --namespace francis --create-namespace \
   --set-string 'runtimePSKs[0]=change-me-runtime-psk' \
   --set-string 'bootstrap.jwt.issuer=<your Kubernetes OIDC issuer>' \
@@ -92,7 +92,7 @@ That deploys one replica backed by SQLite on a persistent volume. For a highly-a
 
 ```sh
 helm install francis oci://ghcr.io/italypaleale/charts/francis \
-  --version 1.2.3 \
+  --version 0.3.0 \
   --namespace francis --create-namespace \
   --set replicaCount=3 \
   --set database.type=postgres \
@@ -260,7 +260,7 @@ When running from a container, invoke the same subcommand inside it — for exam
 ```sh
 docker run --rm \
   -v "$(pwd)/config.yaml:/etc/francis/config.yaml:ro" \
-  ghcr.io/italypaleale/francis:1 \
+  ghcr.io/italypaleale/francis:0 \
   print-ca
 ```
 
