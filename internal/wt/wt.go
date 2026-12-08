@@ -31,6 +31,7 @@ func WithMaxIdleTimeout(d time.Duration) Option {
 
 // WithMaxIncomingStreams caps the number of concurrent bidirectional streams a peer may open on a connection
 // A server uses this to bound the streams a single connection can hold open, which backs its in-flight request limit
+// An accepted stream keeps counting against the limit until both of its directions are closed or canceled, as CloseStream does
 func WithMaxIncomingStreams(n int64) Option {
 	return func(c *quic.Config) {
 		if n > 0 {
@@ -136,11 +137,13 @@ func IsServeError(err error) bool {
 }
 
 // quicConfig returns the QUIC configuration required for WebTransport, with any options applied
-// Both datagram support and stream-reset partial delivery are mandatory for the WebTransport handshake
+// Datagram support and stream-reset partial delivery are mandatory for the WebTransport handshake
+// Stream credit release lets webtransport-go return a stream's credit to the peer only once it is done with the stream: it turns it on for the QUIC connections it creates, and refuses ones created without it
 func quicConfig(opts ...Option) *quic.Config {
 	c := &quic.Config{
 		EnableDatagrams:                  true,
 		EnableStreamResetPartialDelivery: true,
+		RequireStreamCreditRelease:       true,
 	}
 
 	for _, o := range opts {

@@ -84,3 +84,9 @@ dashboard-demo:
 .PHONY: gomod-age
 gomod-age:
 	go tool gomod-age
+
+.PHONY: modtidy
+modtidy:
+	go mod tidy
+	go work sync
+	go tool gomod-age
