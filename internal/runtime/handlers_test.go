@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone"
+	"github.com/italypaleale/francis/featurelevels"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	components_mocks "github.com/italypaleale/francis/internal/mocks/components"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/tls/ca"
@@ -27,34 +30,95 @@ import (
 func TestHandleRenewCert(t *testing.T) {
 	rt, prov := newTestRuntime(t)
 	hostID := registerTestHost(t, prov, "10.0.0.30:1", "T")
-	c := &hostConn{hostID: hostID, sessionID: "s1"}
 
-	t.Run("issues a certificate for the connection's host", func(t *testing.T) {
-		pub, _, err := ed25519.GenerateKey(rand.Reader)
+	// renew sends a renewal at the given envelope version on a session of the session's version
+	renew := func(t *testing.T, sessionVersion uint16, version uint16, key []byte) *protocol.Envelope {
+		t.Helper()
+		c := &hostConn{hostID: hostID, sessionID: "s1", protocolVersion: sessionVersion}
+		env, err := protocol.NewRequest(protocol.KindRenewCert, protocol.RenewCertRequest{WorkloadPubKey: key})
 		require.NoError(t, err)
+		env.ProtocolVersion = version
+		env.HostID = c.hostID
+		env.SessionID = c.sessionID
+		return rt.dispatch(t.Context(), c, env)
+	}
 
-		resp := dispatchReq(t, rt, c, protocol.KindRenewCert, protocol.RenewCertRequest{WorkloadPubKey: pub})
+	// requireIssued checks that a renewal issued a certificate of the given algorithm for this host, chaining to that algorithm's root
+	requireIssued := func(t *testing.T, resp *protocol.Envelope, alg ca.Algorithm) protocol.RenewCertResponse {
+		t.Helper()
 		require.Equal(t, protocol.KindRenewCertResponse, resp.Kind)
 
 		var out protocol.RenewCertResponse
-		require.NoError(t, resp.DecodePayload(&out))
+		err := resp.DecodePayload(&out)
+		require.NoError(t, err)
 		require.NotEmpty(t, out.WorkloadCertDER)
 		require.NotEmpty(t, out.CABundlePEM)
 
-		// The issued certificate chains to the cluster CA and carries this host's SPIFFE identity
 		leaf, err := x509.ParseCertificate(out.WorkloadCertDER)
 		require.NoError(t, err)
-		pool := ca.NewCertPool(rt.cas)
+		got, err := ca.CertAlgorithm(leaf)
+		require.NoError(t, err)
+		assert.Equal(t, alg, got)
+		pool, err := ca.PoolFromPEM(out.CABundlePEM)
+		require.NoError(t, err)
 		_, err = leaf.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
 		require.NoError(t, err)
 		id, err := ca.SPIFFEIDFromCert(leaf)
 		require.NoError(t, err)
 		assert.Equal(t, "/host/"+hostID, id.Path)
+		return out
+	}
+
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	pqKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+	spki, err := ca.MarshalWorkloadKey(pqKey.PublicKey())
+	require.NoError(t, err)
+
+	t.Run("a v1 session renews an Ed25519 key and gets both bundles", func(t *testing.T) {
+		out := requireIssued(t, renew(t, protocol.ProtocolVersionV1, protocol.ProtocolVersionV1, edPub), ca.AlgorithmEd25519)
+		assert.NotEmpty(t, out.PQCABundlePEM)
+		assert.Equal(t, 0, out.FeatureFloor)
+	})
+
+	t.Run("a v2 session renews an ML-DSA-87 key", func(t *testing.T) {
+		out := requireIssued(t, renew(t, protocol.ProtocolVersionV2, protocol.ProtocolVersionV2, spki), ca.AlgorithmMLDSA87)
+		assert.NotEmpty(t, out.LegacyCABundlePEM)
+		assert.False(t, out.RetireLegacy)
+	})
+
+	t.Run("keys must match the session's version", func(t *testing.T) {
+		requireError(t, renew(t, protocol.ProtocolVersionV1, protocol.ProtocolVersionV1, spki), protocol.ErrCodeBadRequest)
+		requireError(t, renew(t, protocol.ProtocolVersionV2, protocol.ProtocolVersionV2, edPub), protocol.ErrCodeBadRequest)
+		requireError(t, renew(t, protocol.ProtocolVersionV2, protocol.ProtocolVersionV1, edPub), protocol.ErrCodeProtocolVersion)
+	})
+
+	t.Run("a conversion renewal needs the TrustPQ floor", func(t *testing.T) {
+		requireError(t, renew(t, protocol.ProtocolVersionV1, protocol.ProtocolVersionV2, spki), protocol.ErrCodeProtocolVersion)
+
+		rt.floor.Observe(featurelevels.TrustPQ())
+		requireIssued(t, renew(t, protocol.ProtocolVersionV1, protocol.ProtocolVersionV2, spki), ca.AlgorithmMLDSA87)
+	})
+
+	t.Run("rejects other ML-DSA parameter sets", func(t *testing.T) {
+		k65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		require.NoError(t, err)
+		spki65, err := x509.MarshalPKIXPublicKey(k65.Public())
+		require.NoError(t, err)
+		requireError(t, renew(t, protocol.ProtocolVersionV2, protocol.ProtocolVersionV2, spki65), protocol.ErrCodeBadRequest)
 	})
 
 	t.Run("rejects a request missing the public key", func(t *testing.T) {
-		resp := dispatchReq(t, rt, c, protocol.KindRenewCert, protocol.RenewCertRequest{})
-		requireError(t, resp, protocol.ErrCodeBadRequest)
+		requireError(t, renew(t, protocol.ProtocolVersionV2, protocol.ProtocolVersionV2, nil), protocol.ErrCodeBadRequest)
+	})
+
+	t.Run("bundles retire Ed25519 at the PQ floor", func(t *testing.T) {
+		rt.floor.Observe(featurelevels.PQ())
+		out := requireIssued(t, renew(t, protocol.ProtocolVersionV2, protocol.ProtocolVersionV2, spki), ca.AlgorithmMLDSA87)
+		assert.Empty(t, out.LegacyCABundlePEM)
+		assert.True(t, out.RetireLegacy)
+		assert.Equal(t, int(featurelevels.PQ()), out.FeatureFloor)
 	})
 }
 
@@ -181,8 +245,9 @@ func TestHandleHealthCheck(t *testing.T) {
 				UpdateLastHealthCheck: true,
 				Retry:                 true,
 				SessionID:             "s1",
+				ReturnFeatureFloor:    true,
 			}).
-			Return(nil).
+			Return(components.UpdateActorHostRes{}, nil).
 			Once()
 
 		retryRuntime, err := NewRuntime(provider, append([]RuntimeOption{WithBind("127.0.0.1:0")}, baseRuntimeOpts()...)...)
@@ -210,6 +275,72 @@ func TestHandleHealthCheck(t *testing.T) {
 			{ActorType: "T2", IdleTimeoutMs: 60000},
 		}, *stored)
 	})
+
+	t.Run("sends the host's level only when it changed and reads the floor until the runtime is at the latest level", func(t *testing.T) {
+		provider := components_mocks.NewMockActorProvider(t)
+		mockRuntime, err := NewRuntime(provider, append([]RuntimeOption{WithBind("127.0.0.1:0")}, baseRuntimeOpts()...)...)
+		require.NoError(t, err)
+		c := &hostConn{hostID: "h1", sessionID: "s1", protocolVersion: protocol.ProtocolVersionV2}
+		c.setFeatureLevel(featurelevels.TrustPQ())
+
+		// A host still at the level it registered with doesn't send it, and a runtime below the latest level asks for the floor
+		provider.EXPECT().
+			UpdateActorHost(mock.Anything, "h1", components.UpdateActorHostReq{UpdateLastHealthCheck: true, SessionID: "s1", ReturnFeatureFloor: true}).
+			Return(components.UpdateActorHostRes{FeatureFloor: featurelevels.TrustPQ()}, nil).
+			Once()
+		resp := dispatchReq(t, mockRuntime, c, protocol.KindHealthCheck, protocol.HealthCheckRequest{FeatureLevel: int(featurelevels.TrustPQ())})
+		assert.Equal(t, protocol.KindHealthCheckResponse, resp.Kind)
+
+		// A changed level is sent, and the session remembers it
+		provider.EXPECT().
+			UpdateActorHost(mock.Anything, "h1", components.UpdateActorHostReq{UpdateLastHealthCheck: true, SessionID: "s1", FeatureLevel: featurelevels.PQ(), ReturnFeatureFloor: true}).
+			Return(components.UpdateActorHostRes{FeatureFloor: featurelevels.TrustPQ()}, nil).
+			Once()
+		resp = dispatchReq(t, mockRuntime, c, protocol.KindHealthCheck, protocol.HealthCheckRequest{FeatureLevel: int(featurelevels.PQ())})
+		assert.Equal(t, protocol.KindHealthCheckResponse, resp.Kind)
+		assert.Equal(t, featurelevels.PQ(), c.featureLevel())
+
+		// Once the runtime follows the latest level, it stops asking for the floor and tells the host the one it follows
+		mockRuntime.floor.Observe(featurelevels.Latest())
+		provider.EXPECT().
+			UpdateActorHost(mock.Anything, "h1", components.UpdateActorHostReq{UpdateLastHealthCheck: true, SessionID: "s1"}).
+			Return(components.UpdateActorHostRes{}, nil).
+			Once()
+		resp = dispatchReq(t, mockRuntime, c, protocol.KindHealthCheck, protocol.HealthCheckRequest{FeatureLevel: int(featurelevels.PQ())})
+		require.Equal(t, protocol.KindHealthCheckResponse, resp.Kind)
+		var out protocol.HealthCheckResponse
+		err = resp.DecodePayload(&out)
+		require.NoError(t, err)
+		assert.Equal(t, int(featurelevels.Latest()), out.FeatureFloor)
+	})
+}
+
+func TestReportFeatureFloor(t *testing.T) {
+	rt, _ := newTestRuntime(t, WithForceLegacyCrypto(false))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- rt.runFeatureFloor(ctx)
+	}()
+
+	// The loop applies the highest floor reported, and a lower report afterwards changes nothing
+	rt.reportFeatureFloor(featurelevels.TrustPQ())
+	rt.reportFeatureFloor(0)
+	assert.Eventually(t, func() bool {
+		return rt.floor.Get() == featurelevels.TrustPQ()
+	}, time.Second, 10*time.Millisecond)
+
+	// A floor above what this release supports stops the runtime
+	rt.reportFeatureFloor(featurelevels.Latest() + 1)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, featurelevel.ErrAboveReachable)
+	case <-time.After(time.Second):
+		t.Fatal("the feature floor loop did not stop")
+	}
+	assert.Equal(t, featurelevels.TrustPQ(), rt.floor.Get())
 }
 
 func TestHandleLookupActor(t *testing.T) {
@@ -574,7 +705,7 @@ func TestFailedRegistrationMissingPubKeyDoesNotLeakInHostManager(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	resp := rt.handleRegister(t.Context(), c, req, nil, []byte("proof"))
+	resp := rt.handleRegister(t.Context(), c, req, protocol.ProtocolVersionV2, nil, []byte("proof"))
 	requireError(t, resp, protocol.ErrCodeBadRequest)
 	assert.Zero(t, rt.hosts.Count(), "failed registration must not leak a hostConn in HostManager")
 }
@@ -599,7 +730,8 @@ func TestHandleRegisterRejectsMalformedAddresses(t *testing.T) {
 		bad.WorkloadPubKey = pub
 		req, reqErr := protocol.NewRequest(protocol.KindRegisterHost, bad)
 		require.NoError(t, reqErr)
-		resp := rt.handleRegister(t.Context(), &hostConn{}, req, nil, []byte("proof"))
+		req.ProtocolVersion = protocol.ProtocolVersionV1
+		resp := rt.handleRegister(t.Context(), &hostConn{}, req, protocol.ProtocolVersionV1, nil, []byte("proof"))
 		requireError(t, resp, protocol.ErrCodeBadRequest)
 	}
 }
@@ -612,7 +744,7 @@ func TestRuntimeServerCertRenewal(t *testing.T) {
 	})
 	fakeClock := clocktesting.NewFakeClock(time.Now())
 	rt.clock = fakeClock
-	rt.serverCertNotAfter = fakeClock.Now().Add(runtimeServerCertTTL)
+	rt.serverCertNotAfter.Store(fakeClock.Now().Add(runtimeServerCertTTL).UnixMilli())
 
 	beforeCert, err := rt.serverTLSConfig.GetCertificate(nil)
 	require.NoError(t, err)

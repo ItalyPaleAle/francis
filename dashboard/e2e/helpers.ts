@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
-import { test as base, expect, type Page } from '@playwright/test'
+import { test as base, expect, type Locator, type Page } from '@playwright/test'
 
 import {
     CONTROL_URL,
@@ -122,6 +122,19 @@ export const utcTime = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} UTC$/
 
 export function heading(page: Page) {
     return page.locator('main header h1')
+}
+
+// columnCell returns the cell of a table row under the column with the given header, for values that carry no label of their own
+// It reads the headers of the row's own table, so pages with several tables work too
+// Wait for the row before reading headers in case the table is still loading
+export async function columnCell(row: Locator, header: string): Promise<Locator> {
+    await row.waitFor()
+    const headers = await row.locator('xpath=ancestor::table[1]').getByRole('columnheader').allTextContents()
+    const index = headers.findIndex((h) => h.trim() === header)
+    if (index < 0) {
+        throw new Error(`no column with header "${header}"`)
+    }
+    return row.getByRole('cell').nth(index)
 }
 
 // pageStatus returns the status badge next to the page's main heading

@@ -17,6 +17,7 @@ const (
 	DefaultAlarmsLeaseDuration       = 20 * time.Second
 	DefaultAlarmsFetchAheadInterval  = 2500 * time.Millisecond
 	DefaultAlarmsFetchAheadBatchSize = 25
+	DefaultFeatureFloorSettleTime    = time.Minute
 
 	// DefaultListStatesLimit is the number of actor states returned by ListStates when the request does not specify a limit
 	DefaultListStatesLimit = 100
@@ -46,8 +47,16 @@ type ActorProvider interface {
 	RegisterHost(ctx context.Context, req RegisterHostReq) (RegisterHostRes, error)
 
 	// UpdateActorHost updates the properties for an actor host
-	// If the host doesn't exist, returns ErrHostUnregistered.
-	UpdateActorHost(ctx context.Context, hostID string, req UpdateActorHostReq) error
+	// If the host doesn't exist, returns ErrHostUnregistered
+	// A health check also recomputes the cluster feature floor when it changes the host's feature level or when ReturnFeatureFloor is set and a pending raise has settled
+	UpdateActorHost(ctx context.Context, hostID string, req UpdateActorHostReq) (UpdateActorHostRes, error)
+
+	// RaiseFeatureFloor recomputes and returns the cluster feature floor
+	// The floor is raised to the minimum feature level across live hosts and runtimes and never decreases
+	// Once the cluster has had a level 0 member, raises require all live members to remain at or above the new level for ProviderConfig.FeatureFloorSettleTime before taking effect
+	// Providers also recompute the floor when a member registers, unregisters, or reports a higher level
+	// A member that stops without unregistering, such as after a crash, holds the floor back until the next of those events
+	RaiseFeatureFloor(ctx context.Context) (FeatureLevel, error)
 
 	// UnregisterHost unregisters an actor host.
 	// If the host doesn't exist, returns ErrHostUnregistered.
@@ -212,6 +221,9 @@ type RegisterHostReq struct {
 	// RuntimeID is the ID of the runtime replica that owns the host's session, stored next to SessionID and replaced with it on every reattach
 	// Empty for hosts that are not connected through a runtime, such as in-process hosts
 	RuntimeID string
+	// FeatureLevel is the host's feature level
+	// Registration fails with ErrFeatureLevelBelowFloor if the level is below the cluster floor
+	FeatureLevel FeatureLevel
 }
 
 // RegisterHostRes is the response object for the RegisterHost method.
@@ -221,6 +233,8 @@ type RegisterHostRes struct {
 	// Reattached is true if the registration reattached to an existing host (matching req.ExistingHostID)
 	// If false, a new host registration was created
 	Reattached bool
+	// FeatureFloor is the current cluster feature floor
+	FeatureFloor FeatureLevel
 }
 
 // UpdateActorHostReq is the request object for the UpdateActorHost method.
@@ -239,6 +253,18 @@ type UpdateActorHostReq struct {
 	Draining bool
 	// SessionID, when non-empty, makes the update conditional on the registration still being owned by this session (returning ErrHostSuperseded otherwise)
 	SessionID string
+	// FeatureLevel, when above the baseline level 0, updates the host's recorded feature level and recomputes the cluster feature floor
+	// A zero level leaves the recorded level unchanged, so callers set it only when the host's level changed, which is the only time the floor can rise from a health check
+	FeatureLevel FeatureLevel
+	// ReturnFeatureFloor, when true, makes a health check return the cluster feature floor in UpdateActorHostRes
+	// Callers that already follow the latest level they support can leave it unset, since the floor can't rise past their own level while they're live
+	ReturnFeatureFloor bool
+}
+
+// UpdateActorHostRes is the response object for the UpdateActorHost method
+type UpdateActorHostRes struct {
+	// FeatureFloor is the cluster feature floor after the health check, or 0 unless the request set UpdateLastHealthCheck and ReturnFeatureFloor
+	FeatureFloor FeatureLevel
 }
 
 // UnregisterHostOpts contains options for UnregisterHost.
@@ -302,6 +328,8 @@ type HostInfo struct {
 	Address string
 	// Time of the host's last health check
 	LastHealthCheck time.Time
+	// FeatureLevel is the host's recorded feature level
+	FeatureLevel FeatureLevel
 }
 
 // LookupActorOpts contains options for LookupActor.

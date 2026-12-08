@@ -9,10 +9,16 @@ import (
 	msgpack "github.com/vmihailenco/msgpack/v5"
 )
 
-// ProtocolVersion is the current version of the wire protocol
-// The host advertises it when registering
-// Hosts requiring a newer version than supported are rejected
-const ProtocolVersion uint16 = 1
+// Wire protocol versions
+const (
+	// ProtocolVersionV1 uses Ed25519 credentials (raw 32-byte Ed25519 workload public keys and Ed25519 JWT bootstrap proofs)
+	ProtocolVersionV1 uint16 = 1
+	// ProtocolVersionV2 uses ML-DSA-87 credentials (DER SubjectPublicKeyInfo workload public keys and ML-DSA-87 JWT bootstrap proofs)
+	ProtocolVersionV2 uint16 = 2
+)
+
+// ProtocolVersion is the latest wire protocol version supported by this build
+const ProtocolVersion = ProtocolVersionV2
 
 // Size limits for protocol messages
 const (
@@ -210,8 +216,8 @@ func (e *Envelope) AsError() (*Error, bool) {
 	return perr, true
 }
 
-// NegotiateVersion validates a peer's advertised protocol version and returns the version the session will use
-// The session runs at the version the peer advertised, which is the lower of the two when the peer is older, so older peers stay supported
+// NegotiateVersion validates a peer's requested protocol version and returns the version the session will use
+// The session runs at exactly the version the peer requested, so older peers stay supported
 // A missing version, or one newer than this node understands, is rejected: this node does not assume forward compatibility with a version it has never seen
 func NegotiateVersion(peerVersion uint16) (uint16, error) {
 	switch {
@@ -222,6 +228,14 @@ func NegotiateVersion(peerVersion uint16) (uint16, error) {
 	default:
 		return peerVersion, nil
 	}
+}
+
+// NewEnvelopeVersion returns a new envelope of the given kind and protocol version carrying the pre-encoded payload
+// Hosts use it to request a specific version on the registration stream, and to request a conversion renewal
+func NewEnvelopeVersion(version uint16, kind string, payload []byte) *Envelope {
+	e := NewEnvelope(kind, payload)
+	e.ProtocolVersion = version
+	return e
 }
 
 // Marshal encodes v using MessagePack

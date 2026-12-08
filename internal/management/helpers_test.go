@@ -74,6 +74,8 @@ type fakeBackend struct {
 	dispatchFn   func(aRef ref.AlarmRef, req components.SetAlarmReq) (bool, error)
 	runtimes     []RuntimeStatus
 	runtimesErr  error
+	clusterCA    ClusterCA
+	clusterCAErr error
 
 	mu          sync.Mutex
 	drains      []drainCall
@@ -141,6 +143,10 @@ func (f *fakeBackend) DispatchJob(ctx context.Context, aRef ref.AlarmRef, req co
 
 func (f *fakeBackend) Runtimes(ctx context.Context) ([]RuntimeStatus, error) {
 	return f.runtimes, f.runtimesErr
+}
+
+func (f *fakeBackend) ClusterCA(ctx context.Context) (ClusterCA, error) {
+	return f.clusterCA, f.clusterCAErr
 }
 
 // syncBuffer is a bytes.Buffer safe for concurrent writes by a log handler

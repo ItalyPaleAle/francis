@@ -56,6 +56,9 @@ type PostgresProvider struct {
 	namePrefix string
 	// Schema containing the provider's objects (unquoted), or empty to rely on the connection's search_path
 	schema string
+
+	// floorDirty records that a post-write RaiseFeatureFloor failed and must be retried on the next health check or membership renewal
+	floorDirty atomic.Bool
 }
 
 func NewPostgresProvider(log *slog.Logger, postgresOpts PostgresProviderOptions, providerConfig components.ProviderConfig) (*PostgresProvider, error) {

@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,7 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/internal/management"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/protocol"
 )
 
@@ -88,7 +92,7 @@ func TestManagementRouteExplainsAnUnreachableAdvertiseAddress(t *testing.T) {
 	b := &managementBackend{rt: rt}
 
 	// Another replica registered its unspecified bind address, which this replica can't dial
-	err := prov.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "other", Address: ":8443", TTL: time.Minute})
+	_, err := prov.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "other", Address: ":8443", TTL: time.Minute})
 	require.NoError(t, err)
 	res, err := prov.RegisterHost(t.Context(), components.RegisterHostReq{
 		Address:    "127.0.0.1:9999",
@@ -132,5 +136,64 @@ func TestDrainHostConnMarksTheSessionOnlyOnceTheHostAccepted(t *testing.T) {
 		_, err := rt.drainHostConn(t.Context(), c, protocol.HostDrainRequest{})
 		require.NoError(t, err)
 		assert.True(t, c.IsDraining())
+	})
+}
+
+func TestManagementClusterCA(t *testing.T) {
+	rt, _ := newTestRuntime(t)
+	backend := &managementBackend{rt: rt}
+
+	// printCA is what print-ca prints for the runtime's PSK
+	labeled, err := CABundlePEM(testRuntimePSK)
+	require.NoError(t, err)
+	printCA := FormatCABundle(labeled)
+
+	t.Run("lists every root and pins them all while the cluster trusts Ed25519", func(t *testing.T) {
+		res, err := backend.ClusterCA(t.Context())
+		require.NoError(t, err)
+
+		// The roots are the ones print-ca prints, in the same order, and the bundle to pin is print-ca's output
+		require.Len(t, res.Roots, len(labeled))
+		for i, r := range labeled {
+			assert.Equal(t, string(r.Algorithm), res.Roots[i].Algorithm)
+			assert.Equal(t, r.PEM, res.Roots[i].PEM)
+			assert.Equal(t, r.Fingerprint, res.Roots[i].Fingerprint)
+			assert.True(t, res.Roots[i].Primary, "a single PSK yields one primary root per algorithm")
+			assert.False(t, res.Roots[i].Retired)
+		}
+		assert.Equal(t, string(printCA), string(res.Bundle))
+
+		// Each root is preceded by a comment line with its algorithm and fingerprint, which PEM parsers skip
+		assert.True(t, strings.HasPrefix(string(res.Bundle), "# ML-DSA-87, SHA-256 fingerprint "+res.Roots[0].Fingerprint+"\n-----BEGIN CERTIFICATE-----\n"))
+		var blocks int
+		rest := res.Bundle
+		for {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			blocks++
+		}
+		assert.Equal(t, len(labeled), blocks)
+	})
+
+	t.Run("retires the Ed25519 roots once the floor reaches the PQ level", func(t *testing.T) {
+		rt.floor.Observe(featurelevels.PQ())
+
+		res, err := backend.ClusterCA(t.Context())
+		require.NoError(t, err)
+
+		var pinned []LabeledRoot
+		for i, r := range res.Roots {
+			retired := r.Algorithm == string(ca.AlgorithmEd25519)
+			assert.Equal(t, retired, r.Retired, "root %d", i)
+			if !retired {
+				pinned = append(pinned, labeled[i])
+			}
+		}
+		require.NotEmpty(t, pinned)
+		assert.Equal(t, string(FormatCABundle(pinned)), string(res.Bundle))
+		assert.NotContains(t, string(res.Bundle), string(ca.AlgorithmEd25519))
 	})
 }

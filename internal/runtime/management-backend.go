@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/ref"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/protocol"
 )
 
@@ -135,9 +137,9 @@ func (b *managementBackend) querySessions(ctx context.Context, runtimeID string,
 func checkPeerAddress(runtimeID string, address string) error {
 	switch {
 	case address == "":
-		return fmt.Errorf("runtime %s has no live membership", runtimeID)
+		return fmt.Errorf("runtime %s has no live membership with an address, or doesn't serve the management API", runtimeID)
 	case isUnspecifiedAddress(address):
-		return fmt.Errorf("runtime %s advertises the address '%s', which other replicas can't dial; set advertiseAddress on that replica", runtimeID, address)
+		return fmt.Errorf("runtime %s advertises the address '%s', which other replicas can't dial - set advertiseAddress on that replica", runtimeID, address)
 	default:
 		return nil
 	}
@@ -152,7 +154,7 @@ func (b *managementBackend) runtimeAddresses(ctx context.Context) (map[string]st
 
 	res := make(map[string]string, len(runtimes))
 	for _, r := range runtimes {
-		res[r.RuntimeID] = r.Address
+		res[r.RuntimeID] = peerAddress(r.Address)
 	}
 	return res, nil
 }
@@ -270,6 +272,7 @@ func (b *managementBackend) Runtimes(ctx context.Context) ([]management.RuntimeS
 	res := make([]management.RuntimeStatus, len(runtimes))
 	var wg sync.WaitGroup
 	for i, r := range runtimes {
+		r.Address = peerAddress(r.Address)
 		res[i].RuntimeInfo = r
 
 		// This replica counts its own sessions
@@ -277,6 +280,12 @@ func (b *managementBackend) Runtimes(ctx context.Context) ([]management.RuntimeS
 			n := b.rt.hosts.Count()
 			res[i].Self = true
 			res[i].ConnectedHosts = &n
+			continue
+		}
+
+		// A replica without the management API has no peer address, so it can't be asked about its sessions
+		if r.Address == "" {
+			res[i].Error = "the replica doesn't serve the management API, so its host sessions can't be listed"
 			continue
 		}
 
@@ -291,6 +300,33 @@ func (b *managementBackend) Runtimes(ctx context.Context) ([]management.RuntimeS
 		})
 	}
 	wg.Wait()
+
+	return res, nil
+}
+
+// ClusterCA returns the roots this replica derived from the runtime PSKs, in the order print-ca prints them
+func (b *managementBackend) ClusterCA(context.Context) (management.ClusterCA, error) {
+	retireLegacy := b.rt.floor.Get() >= featurelevels.PQ()
+
+	roots := labelRoots(b.rt.roots)
+	res := management.ClusterCA{
+		Roots: make([]management.CARoot, len(roots)),
+	}
+	pinned := make([]LabeledRoot, 0, len(roots))
+	for i, r := range roots {
+		retired := retireLegacy && r.Algorithm == ca.AlgorithmEd25519
+		res.Roots[i] = management.CARoot{
+			Algorithm:   string(r.Algorithm),
+			PEM:         r.PEM,
+			Fingerprint: r.Fingerprint,
+			Primary:     r.Primary,
+			Retired:     retired,
+		}
+		if !retired {
+			pinned = append(pinned, r)
+		}
+	}
+	res.Bundle = FormatCABundle(pinned)
 
 	return res, nil
 }

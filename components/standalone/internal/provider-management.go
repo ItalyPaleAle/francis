@@ -3,6 +3,7 @@ package internal
 import (
 	"cmp"
 	"context"
+	"log/slog"
 	"slices"
 	"uuid"
 
@@ -198,6 +199,7 @@ func (p *Provider) hostDetails(h *Host, counts map[HostActorTypeKey]int) compone
 		SessionID:       h.SessionID,
 		RuntimeID:       h.RuntimeID,
 		Draining:        h.Draining,
+		FeatureLevel:    h.FeatureLevel.Normalize(),
 		ActorTypes:      make([]components.HostActorTypeDetails, len(hats)),
 	}
 	for i, hat := range hats {
@@ -475,36 +477,58 @@ func compareAlarmKey(key AlarmKey, cursor ref.AlarmRef) int {
 
 // RegisterRuntime records or renews the membership of a runtime replica, extending its lease to now+ttl
 // It returns components.ErrRuntimeIDInUse if another address holds a live lease for the same runtime ID
-func (p *Provider) RegisterRuntime(_ context.Context, req components.RegisterRuntimeReq) error {
+func (p *Provider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error) {
 	now := p.Clock.Now()
-
-	p.runtimesMu.Lock()
-	defer p.runtimesMu.Unlock()
+	level := req.FeatureLevel.Normalize()
 
 	// A live record at a different address belongs to another replica using the same ID
+	p.runtimesMu.Lock()
 	existing, ok := p.runtimes[req.RuntimeID]
-	if ok && existing.Address != req.Address && existing.ExpiresAt.After(now) {
-		return components.ErrRuntimeIDInUse
+	live := ok && existing.ExpiresAt.After(now)
+	if live && existing.Address != req.Address {
+		p.runtimesMu.Unlock()
+		return components.RegisterRuntimeRes{}, components.ErrRuntimeIDInUse
 	}
 
+	// A plain renewal of a live membership at a level no higher than before can't raise the floor
+	renewal := live && level <= existing.FeatureLevel
 	p.runtimes[req.RuntimeID] = components.RuntimeInfo{
 		RuntimeID:     req.RuntimeID,
 		Address:       req.Address,
 		LastHeartbeat: now,
 		ExpiresAt:     now.Add(req.TTL),
+		FeatureLevel:  level,
 	}
-	return nil
+	p.runtimesMu.Unlock()
+
+	// Recompute on new registrations, level increases, failed-persist retries, or settled pending raises
+	// The membership is already recorded, so a failed recompute is logged and retried on the next renewal or health check
+	if !renewal || p.floorDirty.Load() || p.featureFloorDue() {
+		_, err := p.RaiseFeatureFloor(ctx)
+		if err != nil {
+			p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after registering a runtime", slog.Any("error", err))
+		}
+	}
+
+	p.Mu.RLock()
+	defer p.Mu.RUnlock()
+	return components.RegisterRuntimeRes{FeatureFloor: p.currentFeatureFloor()}, nil
 }
 
 // UnregisterRuntime removes the membership record of a runtime replica, only while it is still held by the given address
-func (p *Provider) UnregisterRuntime(_ context.Context, runtimeID string, address string) error {
-	p.runtimesMu.Lock()
-	defer p.runtimesMu.Unlock()
-
+func (p *Provider) UnregisterRuntime(ctx context.Context, runtimeID string, address string) error {
 	// A record taken over by another address is left alone
+	p.runtimesMu.Lock()
 	existing, ok := p.runtimes[runtimeID]
 	if ok && existing.Address == address {
 		delete(p.runtimes, runtimeID)
+	}
+	p.runtimesMu.Unlock()
+
+	// Recompute the cluster feature floor now that the runtime has been removed
+	_, err := p.RaiseFeatureFloor(ctx)
+	if err != nil {
+		p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a runtime", slog.Any("error", err))
 	}
 	return nil
 }

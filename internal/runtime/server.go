@@ -3,13 +3,13 @@ package runtime
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -21,10 +21,11 @@ import (
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/bootstrapauth"
+	"github.com/italypaleale/francis/internal/cryptopolicy"
+	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/peer"
 	"github.com/italypaleale/francis/internal/ref"
-	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tls/certholder"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
@@ -39,13 +40,30 @@ type Runtime struct {
 	bind            string
 	serverTLSConfig *tls.Config
 
-	// cas is the CA bundle derived from the runtime PSKs, index 0 being the primary used to mint new certificates
-	cas                []*ca.CA
-	caPool             *x509.CertPool
-	certHolder         *certholder.Holder
-	serverCertNotAfter time.Time
+	// roots holds the ML-DSA-87 and Ed25519 CA bundles derived from the runtime PSKs (index 0 is the primary issuer)
+	roots *cryptopolicy.Roots
+	// floor tracks the observed cluster feature floor
+	floor *featurelevel.Floor
+	// forceLegacyCrypto keeps the runtime on Ed25519 credentials at the baseline feature level 0
+	forceLegacyCrypto bool
+	// floorFatal receives an error if the cluster floor advances beyond what this runtime supports
+	floorFatal chan error
+	// reportedFloor is the highest cluster feature floor reported by health checks and membership renewals, which runFeatureFloor applies
+	reportedFloor atomic.Int64
+	// floorReported wakes runFeatureFloor when reportedFloor rises
+	floorReported chan struct{}
+	// membershipNow triggers an immediate membership renewal when the runtime's feature level changes
+	membershipNow chan struct{}
+	// certHolder holds the runtime's server certificate and trusted root pool
+	certHolder *certholder.Holder
+	// serverCertMu serializes server certificate renewal and feature floor updates
+	serverCertMu sync.Mutex
+	// serverCertNotAfter is the expiry of the runtime's server certificate in Unix milliseconds
+	serverCertNotAfter atomic.Int64
 	// runtimeID identifies this runtime in its server certificate
 	runtimeID string
+	// unroutableAddress is the unique per-process membership token used when the management API is disabled, preventing duplicate runtime IDs from sharing a lease
+	unroutableAddress string
 	// workloadCertTTL is the lifetime of issued host workload certificates
 	workloadCertTTL time.Duration
 	// bootstrapMethod is the cluster-wide host bootstrap method, either "psk" or "jwt"
@@ -121,8 +139,8 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 		return nil, errors.New("option RuntimePSKs is required")
 	}
 
-	// Derive the CA bundle from the runtime PSKs so every runtime sharing the PSKs acts as the same issuer without coordination
-	cas, err := ca.CABundle(options.runtimePSKs)
+	// Derive the roots of both algorithms from the runtime PSKs so every runtime sharing the PSKs acts as the same issuer without coordination
+	roots, err := cryptopolicy.DeriveRoots(options.runtimePSKs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to derive cluster CA: %w", err)
 	}
@@ -133,13 +151,14 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 		runtimeID = uuid.NewV4().String()
 	}
 
-	// Mint the runtime server certificate from the primary CA, which hosts verify against the pinned or in-band CA bundle
-	serverCert, serverCertNotAfter, err := mintServerCert(cas[0], runtimeID, options.clock.Now())
+	// Mint an Ed25519 server certificate from the primary CA to start with, since the floor isn't known until the provider is initialized
+	// Run replaces it with an ML-DSA-87 certificate before serving when the cluster has already switched
+	floor := featurelevel.NewFloor()
+	serverCert, serverCertNotAfter, err := mintServerCert(roots, cryptopolicy.PresentedAlgorithm(floor.Get(), options.forceLegacyCrypto), runtimeID, options.clock.Now())
 	if err != nil {
 		return nil, fmt.Errorf("failed to mint runtime server certificate: %w", err)
 	}
-	caPool := ca.NewCertPool(cas)
-	certHolder := certholder.New(serverCert, caPool)
+	certHolder := certholder.New(serverCert, roots.Pool(floor.Get()))
 
 	// Resolve the cluster-wide host bootstrap method, which must be exactly one of PSK or JWT
 	bootstrapMethod, bootstrapPSK, err := resolveBootstrap(options)
@@ -163,22 +182,33 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 	}
 
 	// The runtime requests but does not require a client certificate, so a first-time bootstrap that presents no certificate and an mTLS reconnect that does both reach the registration handler, which is the authority on whether a session is authenticated
+	// Session tickets are disabled so no connection resumes past a root rotation or a feature floor raise, and the key exchange groups follow the floor
 	serverTLSConfig := &tls.Config{
-		MinVersion:     tls.VersionTLS13,
-		GetCertificate: certHolder.GetCertificate,
-		ClientAuth:     tls.RequestClientCert,
+		MinVersion:             tls.VersionTLS13,
+		GetCertificate:         certHolder.GetCertificate,
+		ClientAuth:             tls.RequestClientCert,
+		SessionTicketsDisabled: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			// The certificate of a host is checked by the registration handler, so only the group is checked here
+			return cryptopolicy.CheckConnection(floor.Get(), tls.ConnectionState{CurveID: cs.CurveID, DidResume: cs.DidResume})
+		},
 	}
+	serverTLSConfig.GetConfigForClient = cryptopolicy.ServerConfigForClient(serverTLSConfig, floor)
 
 	rt := &Runtime{
 		provider:                provider,
 		hosts:                   NewHostManager(),
 		bind:                    options.bind,
 		serverTLSConfig:         serverTLSConfig,
-		cas:                     cas,
-		caPool:                  caPool,
+		roots:                   roots,
+		floor:                   floor,
+		forceLegacyCrypto:       options.forceLegacyCrypto,
+		floorFatal:              make(chan error, 1),
+		floorReported:           make(chan struct{}, 1),
+		membershipNow:           make(chan struct{}, 1),
 		certHolder:              certHolder,
-		serverCertNotAfter:      serverCertNotAfter,
 		runtimeID:               runtimeID,
+		unroutableAddress:       unroutableAddressPrefix + runtimeID + ":" + uuid.NewV4().String(),
 		workloadCertTTL:         options.workloadCertTTL,
 		bootstrapMethod:         bootstrapMethod,
 		bootstrapPSK:            bootstrapPSK,
@@ -196,10 +226,15 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 		activeAlarmActors:       make(map[string]*actorAlarmExecutions),
 		metrics:                 metrics,
 		advertiseAddress:        advertiseAddress,
-		peers:                   newRuntimePeerClient(certHolder, options.logger),
+		peers:                   newRuntimePeerClient(certHolder, floor, options.logger),
 		log:                     options.logger,
 		clock:                   options.clock,
 	}
+	rt.serverCertNotAfter.Store(serverCertNotAfter.UnixMilli())
+
+	// Follow the cluster feature floor as it rises: record the raise, then let each feature react to it
+	floor.Subscribe(rt.onFeatureFloorRaised)
+	floor.Subscribe(rt.applyCryptoFloor)
 
 	// Create the management API server when it is enabled
 	if options.management != nil {
@@ -231,6 +266,15 @@ func (rt *Runtime) Run(parentCtx context.Context) error {
 	initCancel()
 	if err != nil {
 		return fmt.Errorf("failed to init provider: %w", err)
+	}
+
+	// Synchronize with the cluster feature floor before serving traffic
+	if rt.forceLegacyCrypto {
+		rt.log.WarnContext(ctx, "forceLegacyCrypto is enabled: holding the cluster on Ed25519 credentials while this runtime is running - this option will be deprecated in a future release")
+	}
+	err = rt.initFeatureFloor(ctx)
+	if err != nil {
+		return err
 	}
 
 	// Build the JWT validator here so its background JWKS refresh goroutine is bound to the run context
@@ -269,14 +313,20 @@ func (rt *Runtime) Run(parentCtx context.Context) error {
 		// Renew the runtime's own server and peer certificate before it expires
 		rt.runServerCertRenewal,
 
+		// Apply the cluster feature floor that health checks and membership renewals report
+		rt.runFeatureFloor,
+
+		// Keep this replica's membership registered, which counts toward the cluster feature floor and lets other replicas route management requests to it
+		rt.runMembership,
+
 		// Run the actor provider
 		rt.provider.Run,
 	}
 
-	// Serve the management API when it is enabled, keeping this replica's membership registered so other replicas can route management requests to it
-	// Only the management API uses the membership, so a replica without the API doesn't write it, and its hosts can't be reached from the API of another replica
+	// Serve the management API when it is enabled
+	// A replica without the API registers its membership without an address, so other replicas know they can't reach its hosts through it
 	if rt.management != nil {
-		services = append(services, rt.runMembership, rt.management.Run)
+		services = append(services, rt.management.Run)
 	}
 
 	// Run all background services
@@ -287,15 +337,15 @@ func (rt *Runtime) Run(parentCtx context.Context) error {
 }
 
 // runServerCertRenewal periodically renews the runtime's own certificate and installs it into certHolder
+// Each renewal mints a certificate for the algorithm the current floor calls for
 func (rt *Runtime) runServerCertRenewal(ctx context.Context) error {
-	return certholder.RunRenewal(ctx, rt.clock, rt.log, rt.serverCertNotAfter, func(context.Context) (time.Time, error) {
-		cert, nextNotAfter, err := mintServerCert(rt.cas[0], rt.runtimeID, rt.clock.Now())
+	return certholder.RunRenewal(ctx, rt.clock, rt.log, time.UnixMilli(rt.serverCertNotAfter.Load()), func(context.Context) (time.Time, error) {
+		notAfter, err := rt.renewServerCert()
 		if err != nil {
 			return time.Time{}, err
 		}
-
-		rt.certHolder.SetCertificate(cert)
-		return nextNotAfter, nil
+		rt.serverCertNotAfter.Store(notAfter.UnixMilli())
+		return notAfter, nil
 	})
 }
 

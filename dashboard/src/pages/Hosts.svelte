@@ -55,6 +55,7 @@ const segments = $derived([
                             <th>Runtime</th>
                             <th class="num">Actor types</th>
                             <th class="num">Placements</th>
+                            <th>Feature level</th>
                             <th>Last health check</th>
                         </tr>
                     </thead>
@@ -69,6 +70,7 @@ const segments = $derived([
                                 <td class="num">
                                     <a class="link" href={withQuery(links.placements(), { host: host.hostId })}>{formatCount(host.placementCount)}</a>
                                 </td>
+                                <td>{host.featureLevel ?? '—'}</td>
                                 <td><Time value={host.lastHealthCheck} /></td>
                             </tr>
                         {/each}

@@ -1,6 +1,7 @@
 package ca
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -143,5 +144,18 @@ func VerifyPeerSPIFFE(rootsFn func() *x509.CertPool, wantPrefix string, expected
 		}
 
 		return nil
+	}
+}
+
+// VerifyConnectionSPIFFE returns a tls.Config.VerifyConnection callback that runs VerifyPeerSPIFFE on the peer's certificate chain
+// Unlike VerifyPeerCertificate, Go also runs VerifyConnection on resumed sessions
+func VerifyConnectionSPIFFE(rootsFn func() *x509.CertPool, wantPrefix string, expectedID func() string) func(tls.ConnectionState) error {
+	verify := VerifyPeerSPIFFE(rootsFn, wantPrefix, expectedID)
+	return func(cs tls.ConnectionState) error {
+		raw := make([][]byte, len(cs.PeerCertificates))
+		for i, c := range cs.PeerCertificates {
+			raw[i] = c.Raw
+		}
+		return verify(raw, nil)
 	}
 }

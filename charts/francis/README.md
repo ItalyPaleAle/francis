@@ -226,7 +226,7 @@ Choose whichever fits your setup:
   existingConfigSecretKey: config.yaml
   ```
 
-  With `existingConfigSecret` set the chart stops rendering a config file, so `database` (except its persistence settings), `runtimePSKs`, `bootstrap`, `tuning`, `log`, and the management tokens are all ignored. The Secret must hold a complete [runtime configuration](https://gofrancis.dev/docs/deploying-the-runtime/#configuration), and it must bind to `0.0.0.0` on the port in `service.port`. If you enable the [management API](#management-api), the Secret must also contain the `management` block, as described there.
+  With `existingConfigSecret` set the chart stops rendering a config file, so `database` (except its persistence settings), `runtimePSKs`, `forceLegacyCrypto`, `bootstrap`, `tuning`, `log`, and the management tokens are all ignored. The Secret must hold a complete [runtime configuration](https://gofrancis.dev/docs/deploying-the-runtime/#configuration), and it must bind to `0.0.0.0` on the port in `service.port`. If you enable the [management API](#management-api), the Secret must also contain the `management` block, as described there.
 
 Treat the runtime PSKs as your most sensitive cluster secret: anyone holding a current one can mint a trusted certificate and join the cluster.
 
@@ -336,6 +336,7 @@ The test runs the image's own `francis healthcheck` against the first replica, w
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `runtimePSKs` | list | `[]` | **Required.** Pre-shared keys the cluster CA is derived from. The first is the primary, the rest stay trusted so keys can be rotated. |
+| `forceLegacyCrypto` | bool | `false` | Keep the runtime on Ed25519 credentials, holding the cluster at feature level 0 while it runs. Enable it during an upgrade while older nodes are offline or untracked, then unset it once all nodes are upgraded. The runtime refuses to start once the cluster has switched to feature level 1 (ML-DSA-87). Will be removed in a future release. See [Post-quantum credentials](https://gofrancis.dev/docs/security#post-quantum-credentials) for when this is needed. |
 | `runtimeId` | string | `""` | Optional prefix for the runtime ID recorded in each replica's server certificate, logs, and traces. Each replica gets `<runtimeId>-<pod name>`, or just its pod name when this is empty, so IDs are distinct and stable across restarts. It is set with the `FRANCIS_RUNTIME_ID` env var, so it also applies (and overrides the file's `runtimeId`) with `existingConfigSecret`. |
 | `bootstrap.method` | string | `jwt` | How workers authenticate when joining: `psk` or `jwt`. |
 | `bootstrap.hostPSK` | string | `""` | Shared secret workers present (at least 32 bytes), required with `method: psk`. |

@@ -48,6 +48,32 @@ type Backend interface {
 	// Runtimes returns the runtime replicas with a live membership, with their locally connected hosts
 	// It returns ErrNotApplicable in the local topology
 	Runtimes(ctx context.Context) ([]RuntimeStatus, error)
+
+	// ClusterCA returns the root certificates that remote hosts pin to trust the runtimes
+	// It returns ErrNotApplicable in the local topology, where no host pins a root
+	ClusterCA(ctx context.Context) (ClusterCA, error)
+}
+
+// ClusterCA is the cluster CA that remote hosts pin to trust the runtimes on their first connection
+type ClusterCA struct {
+	// Roots lists every root certificate in the order print-ca prints them, ML-DSA-87 first
+	Roots []CARoot
+	// Bundle is the PEM bundle to pin: the roots that aren't retired, formatted as print-ca prints them
+	Bundle []byte
+}
+
+// CARoot is a root certificate of the cluster CA
+type CARoot struct {
+	// Algorithm is the root's signature algorithm, such as ML-DSA-87 or Ed25519
+	Algorithm string
+	// PEM is the PEM-encoded certificate
+	PEM []byte
+	// Fingerprint is the certificate's SHA-256 fingerprint, in the format openssl x509 -fingerprint -sha256 prints
+	Fingerprint string
+	// Primary is true for the root derived from the first runtime PSK, which issues new certificates of its algorithm
+	Primary bool
+	// Retired is true for a root the cluster no longer trusts, which remote hosts should stop pinning
+	Retired bool
 }
 
 // HostReachability describes whether a host can currently be reached

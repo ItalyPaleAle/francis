@@ -26,6 +26,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone/internal"
 	comptesting "github.com/italypaleale/francis/components/testing"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/testutil"
 )
@@ -547,6 +548,7 @@ func (p *StandaloneMemory) Seed(ctx context.Context, spec comptesting.Spec) erro
 
 	// Clear all data
 	p.clearData()
+	p.ResetFeatureFloorLocked()
 
 	// Seed hosts
 	for _, h := range spec.Hosts {
@@ -554,6 +556,7 @@ func (p *StandaloneMemory) Seed(ctx context.Context, spec comptesting.Spec) erro
 			ID:              h.HostID,
 			Address:         h.Address,
 			LastHealthCheck: now.Add(-h.LastHealthAgo),
+			FeatureLevel:    h.FeatureLevel,
 		}
 		p.Hosts[h.HostID] = host
 		p.HostsByAddress[h.Address] = h.HostID
@@ -759,6 +762,7 @@ func (p *StandaloneSQLiteBacked) Seed(ctx context.Context, spec comptesting.Spec
 
 	// Clear all data from memory
 	p.clearData()
+	p.ResetFeatureFloorLocked()
 
 	// Clear all data from database
 	err := p.clearDatabase(ctx)
@@ -772,6 +776,7 @@ func (p *StandaloneSQLiteBacked) Seed(ctx context.Context, spec comptesting.Spec
 			ID:              h.HostID,
 			Address:         h.Address,
 			LastHealthCheck: now.Add(-h.LastHealthAgo),
+			FeatureLevel:    h.FeatureLevel,
 		}
 		p.Hosts[h.HostID] = host
 		p.HostsByAddress[h.Address] = h.HostID
@@ -977,6 +982,7 @@ func (p *StandalonePostgresBacked) Seed(ctx context.Context, spec comptesting.Sp
 
 	// Clear all data from memory
 	p.clearData()
+	p.ResetFeatureFloorLocked()
 
 	// Clear all data from database
 	err := p.clearDatabase(ctx)
@@ -990,6 +996,7 @@ func (p *StandalonePostgresBacked) Seed(ctx context.Context, spec comptesting.Sp
 			ID:              h.HostID,
 			Address:         h.Address,
 			LastHealthCheck: now.Add(-h.LastHealthAgo),
+			FeatureLevel:    h.FeatureLevel,
 		}
 		p.Hosts[h.HostID] = host
 		p.HostsByAddress[h.Address] = h.HostID
@@ -1283,7 +1290,7 @@ func TestPersistHook_UpdateActorHost(t *testing.T) {
 		},
 	}
 
-	err = p.UpdateActorHost(t.Context(), res.HostID, updateReq)
+	_, err = p.UpdateActorHost(t.Context(), res.HostID, updateReq)
 	require.NoError(t, err)
 
 	// Verify PersistChanges was called
@@ -2470,4 +2477,96 @@ func TestStandaloneRestoreRefusesWhileExternalRuntimeActive(t *testing.T) {
 
 	err = s2.Restore(t.Context(), bytes.NewReader(snap.Bytes()))
 	require.NoError(t, err)
+}
+
+type failingFeatureFloorStore struct {
+	internal.NoopPersistHook
+
+	fail        bool
+	saved       components.FeatureLevel
+	savedLegacy bool
+}
+
+func (f *failingFeatureFloorStore) SaveFeatureFloor(_ context.Context, floor components.FeatureLevel, legacy bool) error {
+	if f.fail {
+		return errors.New("simulated persist failure")
+	}
+	f.saved = floor
+	f.savedLegacy = legacy
+	return nil
+}
+
+func TestStandaloneFeatureFloorRetriesFailedPersist(t *testing.T) {
+	hook := &failingFeatureFloorStore{}
+	p, err := internal.NewProvider(slog.New(slog.DiscardHandler), internal.ProviderOptions{
+		CleanupInterval: -1,
+		PersistHook:     hook,
+	}, components.NewProviderConfig())
+	require.NoError(t, err)
+	err = p.Init(t.Context())
+	require.NoError(t, err)
+
+	// Register a TrustPQ host and a PQ host so the floor stays at 1
+	// Neither is at level 0, so raises aren't held for the settle time
+	blocker, err := p.RegisterHost(t.Context(), components.RegisterHostReq{
+		Address:      "10.1.0.1:8080",
+		FeatureLevel: featurelevels.TrustPQ(),
+	})
+	require.NoError(t, err)
+	survivor, err := p.RegisterHost(t.Context(), components.RegisterHostReq{
+		Address:      "10.1.0.2:8080",
+		FeatureLevel: featurelevels.PQ(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, featurelevels.TrustPQ(), survivor.FeatureFloor)
+
+	// Fail SaveFeatureFloor while unregistering the TrustPQ host: UnregisterHost succeeds, and the floor stays at 1 until the retry succeeds
+	hook.fail = true
+	err = p.UnregisterHost(t.Context(), blocker.HostID, components.UnregisterHostOpts{})
+	require.NoError(t, err)
+
+	res, err := p.UpdateActorHost(t.Context(), survivor.HostID, components.UpdateActorHostReq{
+		UpdateLastHealthCheck: true,
+		ReturnFeatureFloor:    true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, featurelevels.TrustPQ(), res.FeatureFloor)
+
+	// Once persistence recovers, the next plain health check retries the failed raise and advances the floor
+	hook.fail = false
+	res, err = p.UpdateActorHost(t.Context(), survivor.HostID, components.UpdateActorHostReq{
+		UpdateLastHealthCheck: true,
+		ReturnFeatureFloor:    true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, featurelevels.PQ(), res.FeatureFloor)
+	require.Equal(t, featurelevels.PQ(), hook.saved)
+	require.False(t, hook.savedLegacy)
+}
+
+func TestStandaloneFeatureFloorPersistsLegacyFlag(t *testing.T) {
+	hook := &failingFeatureFloorStore{}
+	p, err := internal.NewProvider(slog.New(slog.DiscardHandler), internal.ProviderOptions{
+		CleanupInterval: -1,
+		PersistHook:     hook,
+	}, components.NewProviderConfig())
+	require.NoError(t, err)
+	err = p.Init(t.Context())
+	require.NoError(t, err)
+
+	// Registering a level 0 host immediately persists the legacy flag
+	_, err = p.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.1.0.1:8080", FeatureLevel: 0})
+	require.NoError(t, err)
+	require.True(t, hook.savedLegacy)
+	require.Equal(t, components.FeatureLevel(0), hook.saved)
+
+	// Restoring the legacy flag holds raises for the settle time even with no live level 0 member
+	restarted, err := internal.NewProvider(slog.New(slog.DiscardHandler), internal.ProviderOptions{CleanupInterval: -1}, components.NewProviderConfig())
+	require.NoError(t, err)
+	err = restarted.Init(t.Context())
+	require.NoError(t, err)
+	restarted.SetFeatureFloor(hook.saved, hook.savedLegacy)
+	res, err := restarted.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.1.0.2:8080", FeatureLevel: featurelevels.PQ()})
+	require.NoError(t, err)
+	require.Equal(t, components.FeatureLevel(0), res.FeatureFloor)
 }

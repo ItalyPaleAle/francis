@@ -18,6 +18,9 @@ type Host struct {
 	RuntimeID  string
 	Draining   bool
 	DrainToken string
+
+	// FeatureLevel is kept in memory only, like the session: a host loaded from the backing store after a restart counts as the baseline level 0 until it reattaches
+	FeatureLevel components.FeatureLevel
 }
 
 // Clone creates a deep copy of the Host
@@ -30,6 +33,7 @@ func (h *Host) Clone() *Host {
 		RuntimeID:       h.RuntimeID,
 		Draining:        h.Draining,
 		DrainToken:      h.DrainToken,
+		FeatureLevel:    h.FeatureLevel,
 	}
 }
 

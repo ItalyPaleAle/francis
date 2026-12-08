@@ -230,7 +230,7 @@ func (s Suite) TestHostDetails(t *testing.T) {
 		// A health check moves the reported time forward
 		err = s.p.AdvanceClock(10 * time.Second)
 		require.NoError(t, err)
-		err = s.p.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 		require.NoError(t, err)
 		got = getDetails(t, ctx, res.HostID)
 		assertTimeNear(t, s.p.Now(), got.LastHealthCheck)
@@ -250,7 +250,7 @@ func (s Suite) TestHostDetails(t *testing.T) {
 			assert.Positive(t, h.ActorTypes[0].DeadLetteredJobRetention)
 		}
 		assertPolicies()
-		err = s.p.UpdateActorHost(t.Context(), res.HostID, components.UpdateActorHostReq{ActorTypes: types})
+		_, err = s.p.UpdateActorHost(t.Context(), res.HostID, components.UpdateActorHostReq{ActorTypes: types})
 		require.NoError(t, err)
 		assertPolicies()
 		_, err = s.p.RegisterHost(t.Context(), components.RegisterHostReq{ExistingHostID: res.HostID, Address: "10.1.9.1:5000", ActorTypes: types})
@@ -327,7 +327,7 @@ func (s Suite) TestHostDetails(t *testing.T) {
 		require.NoError(t, err)
 
 		// Replacing the actor types rewrites the retentions
-		err = s.p.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{
 			ActorTypes: []components.ActorHostType{
 				{ActorType: "HD-A", IdleTimeout: time.Minute, CompletedJobRetention: -time.Second, DeadLetteredJobRetention: 3 * time.Hour},
 				{ActorType: "HD-B", IdleTimeout: time.Minute},
@@ -342,7 +342,7 @@ func (s Suite) TestHostDetails(t *testing.T) {
 		}, got.ActorTypes)
 
 		// A health check alone leaves them untouched
-		err = s.p.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+		_, err = s.p.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 		require.NoError(t, err)
 		got = getDetails(t, ctx, res.HostID)
 		require.Len(t, got.ActorTypes, 2)
@@ -375,7 +375,7 @@ func (s Suite) TestHostDetails(t *testing.T) {
 		other, err := s.p.RegisterHost(ctx, components.RegisterHostReq{Address: "10.1.0.7:5000", ActorTypes: types})
 		require.NoError(t, err)
 
-		err = s.p.UpdateActorHost(ctx, draining.HostID, components.UpdateActorHostReq{Draining: true})
+		_, err = s.p.UpdateActorHost(ctx, draining.HostID, components.UpdateActorHostReq{Draining: true})
 		require.NoError(t, err)
 
 		// ListHosts hides nothing here either, but only the details say which host is draining
@@ -404,13 +404,13 @@ func (s Suite) TestHostDetails(t *testing.T) {
 		require.NoError(t, err)
 
 		// Draining does not keep a host visible once its health check is past the deadline
-		err = s.p.UpdateActorHost(ctx, stale.HostID, components.UpdateActorHostReq{Draining: true})
+		_, err = s.p.UpdateActorHost(ctx, stale.HostID, components.UpdateActorHostReq{Draining: true})
 		require.NoError(t, err)
 
 		// Only the live host checks in before its deadline, so the stale one ends up past it while the live one does not
 		err = s.p.AdvanceClock(40 * time.Second)
 		require.NoError(t, err)
-		err = s.p.UpdateActorHost(ctx, live.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+		_, err = s.p.UpdateActorHost(ctx, live.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 		require.NoError(t, err)
 		err = s.p.AdvanceClock(40 * time.Second)
 		require.NoError(t, err)
@@ -611,7 +611,7 @@ func (s Suite) TestMarkHostDraining(t *testing.T) {
 
 		// A draining host does not count as a server of the types it registered
 		h3 := register(t, "10.3.0.3:5000", "MD-C")
-		err = s.p.UpdateActorHost(t.Context(), h3, components.UpdateActorHostReq{Draining: true})
+		_, err = s.p.UpdateActorHost(t.Context(), h3, components.UpdateActorHostReq{Draining: true})
 		require.NoError(t, err)
 
 		// Without force the host is left alone, and the types without another server are reported in order
@@ -704,7 +704,7 @@ func (s Suite) TestMarkHostDraining(t *testing.T) {
 				assert.True(t, other.AlreadyDraining)
 				assert.Empty(t, other.RollbackToken)
 			case "accepted drain":
-				err = s.p.UpdateActorHost(t.Context(), h1, components.UpdateActorHostReq{Draining: true})
+				_, err = s.p.UpdateActorHost(t.Context(), h1, components.UpdateActorHostReq{Draining: true})
 				require.NoError(t, err)
 			case "reattach":
 				_, err = s.p.RegisterHost(t.Context(), components.RegisterHostReq{ExistingHostID: h1, Address: "10.3.6.1:5000", ActorTypes: []components.ActorHostType{{ActorType: "MD-A"}}})
@@ -844,7 +844,7 @@ func (s Suite) TestListPlacements(t *testing.T) {
 	require.NoError(t, err)
 
 	// A draining host keeps its placements until it removes them, so they stay listed
-	err = s.p.UpdateActorHost(ctx, SpecHostH2, components.UpdateActorHostReq{Draining: true})
+	_, err = s.p.UpdateActorHost(ctx, SpecHostH2, components.UpdateActorHostReq{Draining: true})
 	require.NoError(t, err)
 
 	all := []string{
@@ -2067,7 +2067,7 @@ func (s Suite) TestRuntimeMembership(t *testing.T) {
 	// register records a runtime and schedules its removal, so later tests are not affected
 	register := func(t *testing.T, runtimeID string, address string, ttl time.Duration) error {
 		t.Helper()
-		err := s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: runtimeID, Address: address, TTL: ttl})
+		_, err := s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: runtimeID, Address: address, TTL: ttl})
 		if err == nil {
 			t.Cleanup(func() { _ = s.p.UnregisterRuntime(context.WithoutCancel(t.Context()), runtimeID, address) })
 		}

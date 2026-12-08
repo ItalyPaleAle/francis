@@ -53,6 +53,7 @@ type HostSpec struct {
 	HostID        string
 	Address       string
 	LastHealthAgo time.Duration // now - LastHealthAgo
+	FeatureLevel  components.FeatureLevel
 }
 
 // String implements fmt.Stringer and is used for debugging
@@ -263,6 +264,7 @@ func GetProviderConfig() components.ProviderConfig {
 		AlarmsLeaseDuration:       1 * time.Minute,
 		AlarmsFetchAheadInterval:  30 * time.Second,
 		AlarmsFetchAheadBatchSize: 24,
+		FeatureFloorSettleTime:    10 * time.Second,
 	}
 }
 

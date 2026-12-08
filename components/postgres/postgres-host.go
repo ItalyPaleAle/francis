@@ -26,6 +26,7 @@ func (p *PostgresProvider) RegisterHost(ctx context.Context, req components.Regi
 
 	hostID := uuid.NewV7().String()
 
+	var floor components.FeatureLevel
 	_, oErr := postgrestransactions.ExecuteInTransaction(ctx, p.log, p.db, p.timeout, func(ctx context.Context, tx pgx.Tx) (zero struct{}, err error) {
 		// To start, we need to delete any actor host with the same address that has not sent a health check in the maximum allotted time
 		// We need to do this because the hosts table has a unique index on the address, so two apps can't have the same address
@@ -56,17 +57,24 @@ func (p *PostgresProvider) RegisterHost(ctx context.Context, req components.Regi
 		defer cancel()
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		_, err = tx.Exec(queryCtx,
-			`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id)
-			VALUES ($1, $2, now() AT TIME ZONE 'utc', $3, $4)`,
+			`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_feature_level)
+			VALUES ($1, $2, now() AT TIME ZONE 'utc', $3, $4, $5)`,
 			hostID,
 			req.Address,
 			utils.NullString(req.SessionID),
 			utils.NullString(req.RuntimeID),
+			int(req.FeatureLevel.Normalize()),
 		)
 		if isConstraintError(err) {
 			return zero, components.ErrHostAlreadyRegistered
 		} else if err != nil {
 			return zero, fmt.Errorf("error inserting host: %w", err)
+		}
+
+		// Check the host's feature level against the cluster floor
+		floor, err = p.checkFeatureLevel(ctx, tx, req.FeatureLevel)
+		if err != nil {
+			return zero, err
 		}
 
 		// Consume the join token inside the same transaction too
@@ -86,11 +94,13 @@ func (p *PostgresProvider) RegisterHost(ctx context.Context, req components.Regi
 		return zero, nil
 	})
 	if oErr != nil {
-		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", oErr)
+		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", mapFeatureLevelError(oErr))
 	}
+	p.floorDirty.Store(false)
 
 	return components.RegisterHostRes{
-		HostID: hostID,
+		HostID:       hostID,
+		FeatureFloor: floor,
 	}, nil
 }
 
@@ -104,6 +114,7 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 	var (
 		hostID     string
 		reattached bool
+		floor      components.FeatureLevel
 	)
 	_, oErr := postgrestransactions.ExecuteInTransaction(ctx, p.log, p.db, p.timeout, func(ctx context.Context, tx pgx.Tx) (zero struct{}, err error) {
 		// Clean up unhealthy hosts
@@ -142,8 +153,8 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 			defer cancel()
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 			_, err = tx.Exec(queryCtx,
-				`UPDATE `+p.tablePrefix+`hosts SET host_address = $1, host_last_health_check = now() AT TIME ZONE 'utc', host_session_id = $3, host_runtime_id = $4, host_draining = false, host_drain_token = '' WHERE host_id = $2`,
-				req.Address, req.ExistingHostID, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID),
+				`UPDATE `+p.tablePrefix+`hosts SET host_address = $1, host_last_health_check = now() AT TIME ZONE 'utc', host_session_id = $3, host_runtime_id = $4, host_draining = false, host_drain_token = '', host_feature_level = $5 WHERE host_id = $2`,
+				req.Address, req.ExistingHostID, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.FeatureLevel.Normalize()),
 			)
 			if isConstraintError(err) {
 				return zero, components.ErrHostAlreadyRegistered
@@ -163,9 +174,9 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 			defer cancel()
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 			_, err = tx.Exec(queryCtx,
-				`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id)
-				VALUES ($1, $2, now() AT TIME ZONE 'utc', $3, $4)`,
-				newHostID, req.Address, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID),
+				`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_feature_level)
+				VALUES ($1, $2, now() AT TIME ZONE 'utc', $3, $4, $5)`,
+				newHostID, req.Address, utils.NullString(req.SessionID), utils.NullString(req.RuntimeID), int(req.FeatureLevel.Normalize()),
 			)
 			if isConstraintError(err) {
 				return zero, components.ErrHostAlreadyRegistered
@@ -174,6 +185,12 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 			}
 			activeHostID = newHostID
 			reattached = false
+		}
+
+		// Check the host's feature level against the cluster floor
+		floor, err = p.checkFeatureLevel(ctx, tx, req.FeatureLevel)
+		if err != nil {
+			return zero, err
 		}
 
 		// Consume the join token inside the same transaction too
@@ -193,30 +210,33 @@ func (p *PostgresProvider) reattachHost(ctx context.Context, req components.Regi
 		return zero, nil
 	})
 	if oErr != nil {
-		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", oErr)
+		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", mapFeatureLevelError(oErr))
 	}
+	p.floorDirty.Store(false)
 
 	return components.RegisterHostRes{
-		HostID:     hostID,
-		Reattached: reattached,
+		HostID:       hostID,
+		Reattached:   reattached,
+		FeatureFloor: floor,
 	}, nil
 }
 
-func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, req components.UpdateActorHostReq) error {
+func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, req components.UpdateActorHostReq) (res components.UpdateActorHostRes, err error) {
 	// At this stage, there are three things we can update here (any combination):
 	// - The last health check
 	// - The list of supported actor types (if non-nil)
 	// - The draining flag (only ever set, never cleared)
 	if !req.UpdateLastHealthCheck && req.ActorTypes == nil && !req.Draining {
 		// Nothing to do/update
-		return nil
+		return res, nil
 	}
 
 	// If we're only updating the health check, we can skip obtaining a transaction to reduce the DB roundtrips
 	if req.UpdateLastHealthCheck && req.ActorTypes == nil && !req.Draining {
 		// A retry may repeat an attempt that committed after the caller stopped waiting
 		// Skip the redundant write when the last committed health check is already fresh enough
-		if req.Retry {
+		// A retry that changes the level always writes, so the floor is recomputed even if the earlier attempt committed without getting that far
+		if req.Retry && req.FeatureLevel <= 0 {
 			// Note: we run this outside of a transaction to avoid 2 extra roundtrips
 			// The extra consistency offered by a transaction is not necessary here
 			ok, err := p.actorHostHealthCheckedWithin(ctx, hostID, req.SessionID, p.cfg.HealthCheckPolicy().Budget())
@@ -224,26 +244,39 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 			case err != nil:
 				// Fall through to the write, which produces the definitive answer
 				p.log.WarnContext(ctx, "Failed to check whether the last health check is recent, retrying the update", slog.Any("error", err))
+			case ok && req.ReturnFeatureFloor:
+				// A recent committed health check makes another write unnecessary, but the caller still needs the floor
+				var dirty bool
+				res.FeatureFloor, dirty, err = p.readFeatureFloor(ctx)
+				if err != nil {
+					return res, fmt.Errorf("failed to read the cluster feature floor: %w", err)
+				}
+				return p.raiseFeatureFloorAfterHealthCheck(ctx, req, dirty, res), nil
 			case ok:
 				// A recent committed health check makes another write unnecessary
-				return nil
+				return p.raiseFeatureFloorAfterHealthCheck(ctx, req, false, res), nil
 			}
 		}
 
-		err := p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, p.db)
+		var dirty bool
+		res.FeatureFloor, dirty, err = p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, req.ReturnFeatureFloor, p.db)
 		if err != nil {
-			return fmt.Errorf("failed to update last health check: %w", err)
+			return res, fmt.Errorf("failed to update last health check: %w", mapFeatureLevelError(err))
 		}
 
-		return nil
+		return p.raiseFeatureFloorAfterHealthCheck(ctx, req, dirty, res), nil
 	}
 
-	_, err := postgrestransactions.ExecuteInTransaction(ctx, p.log, p.db, p.timeout, func(ctx context.Context, tx pgx.Tx) (zero struct{}, rErr error) {
+	type healthCheckState struct {
+		floor components.FeatureLevel
+		dirty bool
+	}
+	hc, err := postgrestransactions.ExecuteInTransaction(ctx, p.log, p.db, p.timeout, func(ctx context.Context, tx pgx.Tx) (hc healthCheckState, rErr error) {
 		// Update the last health check if needed
 		if req.UpdateLastHealthCheck {
-			rErr = p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, tx)
+			hc.floor, hc.dirty, rErr = p.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, req.ReturnFeatureFloor, tx)
 			if rErr != nil {
-				return zero, fmt.Errorf("failed to update last health check: %w", rErr)
+				return hc, fmt.Errorf("failed to update last health check: %w", rErr)
 			}
 		}
 
@@ -251,7 +284,7 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 		if req.Draining {
 			rErr = p.setActorHostDraining(ctx, hostID, req.SessionID, tx)
 			if rErr != nil {
-				return zero, fmt.Errorf("failed to mark host draining: %w", rErr)
+				return hc, fmt.Errorf("failed to mark host draining: %w", rErr)
 			}
 		}
 
@@ -277,32 +310,56 @@ func (p *PostgresProvider) UpdateActorHost(ctx context.Context, hostID string, r
 					req.SessionID,
 				).Scan(&ok)
 				if rErr != nil {
-					return zero, fmt.Errorf("error checking host health: %w", rErr)
+					return hc, fmt.Errorf("error checking host health: %w", rErr)
 				}
 				if !ok {
 					if req.SessionID != "" {
-						return zero, p.updateHostMissError(ctx, tx, hostID, req.SessionID)
+						return hc, p.updateHostMissError(ctx, tx, hostID, req.SessionID)
 					}
 
 					// Host doesn't exist, or exists but is un-healthy
-					return zero, components.ErrHostUnregistered
+					return hc, components.ErrHostUnregistered
 				}
 			}
 
 			// Replace all supported actor types for the host
 			rErr = p.insertHostActorTypes(ctx, tx, hostID, req.ActorTypes, true)
 			if rErr != nil {
-				return zero, fmt.Errorf("error inserting supported actor types: %w", rErr)
+				return hc, fmt.Errorf("error inserting supported actor types: %w", rErr)
 			}
 		}
 
-		return zero, nil
+		return hc, nil
 	})
 	if err != nil {
-		return fmt.Errorf("failed to update host: %w", err)
+		return res, fmt.Errorf("failed to update host: %w", mapFeatureLevelError(err))
+	}
+	res.FeatureFloor = hc.floor
+
+	if !req.UpdateLastHealthCheck {
+		return res, nil
+	}
+	return p.raiseFeatureFloorAfterHealthCheck(ctx, req, hc.dirty, res), nil
+}
+
+// raiseFeatureFloorAfterHealthCheck recomputes the cluster feature floor after a committed health check that changed the host's level or saw a pending recomputation
+// Crashed members whose leases expire without unregistering are not polled here: they hold the stored floor until a member joins, unregisters, or reports a higher level
+// It runs after the commit rather than in the health check's transaction, so it never holds the host's row lock while waiting for the cluster_config lock that registrations take first
+// The health check already succeeded, so a failed recompute is logged and marked for retry on the next health check or membership renewal
+func (p *PostgresProvider) raiseFeatureFloorAfterHealthCheck(ctx context.Context, req components.UpdateActorHostReq, dirty bool, res components.UpdateActorHostRes) components.UpdateActorHostRes {
+	if req.FeatureLevel <= 0 && !dirty && !p.floorDirty.Load() {
+		return res
 	}
 
-	return nil
+	floor, err := p.RaiseFeatureFloor(ctx)
+	if err != nil {
+		p.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after a host health check", slog.Any("error", err))
+		return res
+	}
+	if req.ReturnFeatureFloor {
+		res.FeatureFloor = floor
+	}
+	return res
 }
 
 // actorHostHealthCheckedWithin reports whether the host's last health check is within window and the host is still admitted to the cluster
@@ -337,15 +394,42 @@ func (p *PostgresProvider) actorHostHealthCheckedWithin(ctx context.Context, hos
 	return ok, nil
 }
 
-func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, db postgresadapter.PGXQuerier) error {
+// updateActorHostLastHealthCheck updates a host's health check timestamp and, when level is above the baseline level 0, its feature level
+// When returnFloor is true, the same statement also reads the cluster feature floor and whether a recomputation is pending
+func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, level components.FeatureLevel, returnFloor bool, db postgresadapter.PGXQuerier) (components.FeatureLevel, bool, error) {
+	var levelArg *int
+	if level > 0 {
+		v := int(level.Normalize())
+		levelArg = &v
+	}
+
+	// Read the floor only when the caller asked for it, so callers already at the latest level don't pay for the lookup
+	// The second column reports whether the floor is dirty or has a settled pending raise to commit
+	returningExpr := "0, false"
+	args := []any{
+		hostID,
+		p.cfg.HostHealthCheckDeadline,
+		sessionID,
+		levelArg,
+	}
+	if returnFloor {
+		returningExpr = `coalesce((SELECT feature_floor FROM ` + p.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0), ` + p.featureFloorDueExpr("$5")
+		args = append(args, p.cfg.FeatureFloorSettle())
+	}
+
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-	res, err := db.
-		Exec(queryCtx,
+	var (
+		floor int
+		dirty bool
+	)
+	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
+	err := db.
+		QueryRow(queryCtx,
 			`UPDATE `+p.tablePrefix+`hosts
 		SET
-			host_last_health_check = now() AT TIME ZONE 'utc'
+			host_last_health_check = now() AT TIME ZONE 'utc',
+			host_feature_level = coalesce($4::integer, host_feature_level)
 		WHERE
 			host_id = $1
 			AND ($3 = '' OR host_session_id = $3)
@@ -354,27 +438,26 @@ func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, h
 				SELECT 1 FROM `+p.tablePrefix+`cluster_config
 				WHERE cluster_config_id = 1
 					AND exclusive_expires_at >= `+nowMsExpr+`
-			)`,
-			hostID,
-			p.cfg.HostHealthCheckDeadline,
-			sessionID,
-		)
-	if err != nil {
-		return fmt.Errorf("error executing query: %w", err)
-	}
+			)
+		RETURNING `+returningExpr,
+			args...,
+		).
+		Scan(&floor, &dirty)
 
-	// Check how many rows were updated
+	// No returned row means no row was updated
 	// Because we added a check for the last health check, if the host hadn't been updated in too long, it may have been considered unhealthy already
 	// A live exclusive-access lease also blocks the update, which is how a locked cluster evicts running hosts: the failed health check surfaces as ErrHostUnregistered and the host shuts down
-	if res.RowsAffected() == 0 {
+	if errors.Is(err, pgx.ErrNoRows) {
 		if sessionID != "" {
-			return p.updateHostMissError(ctx, db, hostID, sessionID)
+			return 0, false, p.updateHostMissError(ctx, db, hostID, sessionID)
 		}
 
-		return components.ErrHostUnregistered
+		return 0, false, components.ErrHostUnregistered
+	} else if err != nil {
+		return 0, false, fmt.Errorf("error executing query: %w", err)
 	}
 
-	return nil
+	return components.FeatureLevel(floor), dirty, nil
 }
 
 // setActorHostDraining marks a registered, healthy host as draining
@@ -466,6 +549,12 @@ func (p *PostgresProvider) UnregisterHost(ctx context.Context, hostID string, op
 		return fmt.Errorf("error executing query: %w", err)
 	}
 
+	// Recompute the cluster feature floor now that the host has been removed
+	_, err = p.RaiseFeatureFloor(ctx)
+	if err != nil {
+		p.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a host", slog.Any("error", err))
+	}
+
 	// If hostActive is false, there was a host, but it was unhealthy
 	// In this case too, we return ErrHostUnregistered, because what we just did was essentially a "garbage collection"
 	if !hostActive {
@@ -504,7 +593,7 @@ func (p *PostgresProvider) ListHosts(ctx context.Context) ([]components.HostInfo
 	defer cancel()
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	rows, err := p.db.Query(queryCtx,
-		`SELECT host_id, host_address, host_last_health_check
+		`SELECT host_id, host_address, host_last_health_check, coalesce(host_feature_level, 0)
 		FROM `+p.tablePrefix+`hosts
 		WHERE host_last_health_check >= ((now() AT TIME ZONE 'utc') - $1::interval)`,
 		p.cfg.HostHealthCheckDeadline,
@@ -518,7 +607,7 @@ func (p *PostgresProvider) ListHosts(ctx context.Context) ([]components.HostInfo
 	hosts := make([]components.HostInfo, 0)
 	for rows.Next() {
 		var h components.HostInfo
-		err = rows.Scan(&h.HostID, &h.Address, &h.LastHealthCheck)
+		err = rows.Scan(&h.HostID, &h.Address, &h.LastHealthCheck, &h.FeatureLevel)
 		if err != nil {
 			return nil, fmt.Errorf("error scanning host row: %w", err)
 		}

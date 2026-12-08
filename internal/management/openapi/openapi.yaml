@@ -302,6 +302,36 @@ components:
       - count
       - truncated
       type: object
+    CARoot:
+      properties:
+        algorithm:
+          description: The root's signature algorithm
+          enum:
+          - ML-DSA-87
+          - Ed25519
+          type: string
+        fingerprint:
+          description: SHA-256 fingerprint of the certificate, in the format `openssl
+            x509 -fingerprint -sha256` prints
+          type: string
+        pem:
+          description: The PEM-encoded certificate
+          type: string
+        primary:
+          description: True for the root derived from the first runtime PSK, which
+            issues new certificates of its algorithm
+          type: boolean
+        retired:
+          description: True for an Ed25519 root once the cluster has retired Ed25519
+            at feature level 2, which remote hosts should stop pinning
+          type: boolean
+      required:
+      - algorithm
+      - fingerprint
+      - pem
+      - primary
+      - retired
+      type: object
     Capacity:
       description: The placement usage of an actor type.
       properties:
@@ -371,6 +401,54 @@ components:
       - live
       - partial
       type: object
+    ClusterCA:
+      description: The root certificates of the cluster CA, which remote hosts pin
+        with `remote.WithPinnedCA` to trust the runtimes on their first connection.
+        They're derived from the runtime PSKs, and are the same roots `francis print-ca`
+        prints.
+      properties:
+        bundle:
+          description: 'The PEM bundle to pin: every root that isn''t retired, each
+            preceded by a comment line with its algorithm and fingerprint, as `francis
+            print-ca` prints them'
+          type: string
+        roots:
+          description: Every root of the cluster CA, ML-DSA-87 first, in the order
+            `francis print-ca` prints them
+          items:
+            $ref: '#/components/schemas/CARoot'
+          type: array
+      required:
+      - bundle
+      - roots
+      type: object
+    ClusterFeatureLevels:
+      description: The cluster feature floor and the number of hosts at each feature
+        level. Each member reports the highest feature level it currently supports,
+        and features for a level are enabled cluster-wide once the floor reaches that
+        level.
+      properties:
+        floor:
+          description: The cluster feature floor (the minimum feature level across
+            live members)
+          minimum: 0
+          type: integer
+        hostLevels:
+          additionalProperties:
+            type: integer
+          description: Number of hosts at each feature level, keyed by level (levels
+            0 through `latest` are always present)
+          type: object
+        latest:
+          description: The highest feature level supported by the replica serving
+            this request
+          minimum: 0
+          type: integer
+      required:
+      - floor
+      - hostLevels
+      - latest
+      type: object
     ClusterHosts:
       properties:
         connected:
@@ -397,6 +475,8 @@ components:
           description: The holder of the cluster exclusive-access lease, `null` when
             none is held; while held, actions are refused
           nullable: true
+        featureLevels:
+          $ref: '#/components/schemas/ClusterFeatureLevels'
         hosts:
           $ref: '#/components/schemas/ClusterHosts'
         jobs:
@@ -435,6 +515,7 @@ components:
       required:
       - activations
       - exclusiveLease
+      - featureLevels
       - hosts
       - jobs
       - observedAt
@@ -684,6 +765,10 @@ components:
           type: string
         draining:
           type: boolean
+        featureLevel:
+          description: The host's feature level
+          minimum: 0
+          type: integer
         hostId:
           type: string
         lastHealthCheck:
@@ -708,6 +793,7 @@ components:
       - actorTypeCount
       - address
       - draining
+      - featureLevel
       - hostId
       - lastHealthCheck
       - placementCount
@@ -766,6 +852,10 @@ components:
           type: string
         draining:
           type: boolean
+        featureLevel:
+          description: The host's feature level
+          minimum: 0
+          type: integer
         hostId:
           type: string
         lastHealthCheck:
@@ -802,6 +892,7 @@ components:
       - actorTypes
       - address
       - draining
+      - featureLevel
       - hostId
       - lastHealthCheck
       - observedAt
@@ -1200,6 +1291,8 @@ components:
     Runtime:
       properties:
         address:
+          description: Peer address other replicas dial to reach this replica (empty
+            when the management API is disabled on that replica)
           type: string
         connectedHosts:
           description: The number of host sessions the replica holds, `null` when
@@ -1213,6 +1306,10 @@ components:
           description: When the replica's membership expires unless renewed
           format: date-time
           type: string
+        featureLevel:
+          description: The replica's feature level
+          minimum: 0
+          type: integer
         lastHeartbeat:
           format: date-time
           type: string
@@ -1225,6 +1322,7 @@ components:
       - address
       - connectedHosts
       - expiresAt
+      - featureLevel
       - lastHeartbeat
       - runtimeId
       - self
@@ -2226,12 +2324,106 @@ paths:
       tags:
       - Jobs
       x-required-scope: jobs:read
+  /api/v1/cluster/ca:
+    get:
+      description: |-
+        Requires scope `cluster:read`.
+
+        Returns the root certificates that remote hosts pin with `remote.WithPinnedCA` to verify the runtime on their first connection, and `bundle`, the PEM bundle to pin.
+        Anyone who can tamper with the response can make hosts trust a CA of their choosing, so only fetch it over HTTPS or from the same machine, or use `francis print-ca`, which derives the same roots from the runtime PSKs offline.
+        In the local topology no host pins a root, and the endpoint returns `404 notApplicable`.
+      operationId: getClusterCA
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterCA'
+          description: The cluster CA
+          headers:
+            X-Request-Id:
+              description: A unique ID assigned to the request, also returned as requestId
+                in error bodies and recorded in audit logs
+              schema:
+                type: string
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: '`unauthorized`: the bearer token is missing or unknown'
+          headers:
+            WWW-Authenticate:
+              description: Always Bearer realm="francis-management" when the token
+                is missing or unknown
+              schema:
+                type: string
+            X-Request-Id:
+              description: A unique ID assigned to the request, also returned as requestId
+                in error bodies and recorded in audit logs
+              schema:
+                type: string
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: '`forbidden`: the token does not grant the scope the route
+            requires'
+          headers:
+            X-Request-Id:
+              description: A unique ID assigned to the request, also returned as requestId
+                in error bodies and recorded in audit logs
+              schema:
+                type: string
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: '`notApplicable`: no host pins a root in the local topology'
+          headers:
+            X-Request-Id:
+              description: A unique ID assigned to the request, also returned as requestId
+                in error bodies and recorded in audit logs
+              schema:
+                type: string
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: '`internal`: an unexpected server error'
+          headers:
+            X-Request-Id:
+              description: A unique ID assigned to the request, also returned as requestId
+                in error bodies and recorded in audit logs
+              schema:
+                type: string
+        "504":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: '`timeout`: the request timed out; retryable'
+          headers:
+            X-Request-Id:
+              description: A unique ID assigned to the request, also returned as requestId
+                in error bodies and recorded in audit logs
+              schema:
+                type: string
+      security:
+      - bearerAuth: []
+      summary: Get the cluster CA to pin
+      tags:
+      - Cluster
+      x-required-scope: cluster:read
   /api/v1/cluster/summary:
     get:
       description: |-
         Requires scope `cluster:read`.
 
-        Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, placements, live activations, jobs by status, and workflow instances by status.
+        Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, placements, live activations, jobs by status, and workflow instances by status.
         Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
         The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
         The counts are gathered from separate reads and are not transactionally consistent with each other.

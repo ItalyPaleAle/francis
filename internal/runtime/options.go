@@ -61,6 +61,9 @@ type runtimeOptions struct {
 	// management, when set, enables the management API server
 	management *management.Config
 
+	// forceLegacyCrypto keeps the runtime on Ed25519 credentials at the baseline feature level 0, so the cluster can't switch to ML-DSA-87 while it's live
+	forceLegacyCrypto bool
+
 	// Allows setting a clock for testing
 	clock clock.WithTicker
 }
@@ -74,6 +77,13 @@ func WithBind(bind string) RuntimeOption {
 // The first key is the primary used to mint new certificates, and additional keys are trusted during a rolling root rotation
 func WithRuntimePSKs(psks ...[]byte) RuntimeOption {
 	return func(o *runtimeOptions) { o.runtimePSKs = psks }
+}
+
+// WithForceLegacyCrypto keeps the runtime on Ed25519 credentials at the baseline feature level 0, holding the cluster floor at 0 while the runtime is active
+// The runtime refuses to start if the cluster floor is already 1 or higher
+// This option will be deprecated in a future release
+func WithForceLegacyCrypto(force bool) RuntimeOption {
+	return func(o *runtimeOptions) { o.forceLegacyCrypto = force }
 }
 
 // WithRuntimeID sets the identity placed in the runtime server certificate

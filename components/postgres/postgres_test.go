@@ -25,6 +25,7 @@ import (
 
 	"github.com/italypaleale/francis/components"
 	comptesting "github.com/italypaleale/francis/components/testing"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/testutil"
 )
@@ -316,7 +317,7 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 		now := p.clock.Now().UTC()
 
 		// Truncate all data
-		for _, tbl := range []string{"active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state", "alarms"} {
+		for _, tbl := range []string{"active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state", "alarms", "runtimes"} {
 			// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 			_, err = tx.Exec(ctx, "DELETE FROM "+p.tablePrefix+tbl)
 			if err != nil {
@@ -324,20 +325,34 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 			}
 		}
 
+		// Reset the cluster feature floor before inserting hosts
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = tx.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET feature_floor = 0, feature_floor_dirty = false, feature_floor_legacy = false, feature_floor_pending = 0, feature_floor_pending_since = NULL WHERE cluster_config_id = 1")
+		if err != nil {
+			return z, fmt.Errorf("reset feature floor: %w", err)
+		}
+		p.floorDirty.Store(false)
+
 		// Hosts
 		if len(spec.Hosts) > 0 {
 			rows := make([][]any, len(spec.Hosts))
 			for i, h := range spec.Hosts {
+				var level *int
+				if h.FeatureLevel > 0 {
+					v := int(h.FeatureLevel)
+					level = &v
+				}
 				rows[i] = []any{
 					h.HostID,
 					h.Address,
 					now.Add(-1 * h.LastHealthAgo),
+					level,
 				}
 			}
 			_, err = tx.CopyFrom(
 				ctx,
 				p.tableIdentifier("hosts"),
-				[]string{"host_id", "host_address", "host_last_health_check"},
+				[]string{"host_id", "host_address", "host_last_health_check", "host_feature_level"},
 				pgx.CopyFromRows(rows),
 			)
 			if err != nil {
@@ -897,9 +912,9 @@ func TestPostgresManagement(t *testing.T) {
 
 	t.Run("expired runtimes are garbage collected", func(t *testing.T) {
 		// Register one runtime with a short lease and one with a long lease, then collect garbage once only the short lease has expired
-		err := p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-gc-short", Address: "10.0.0.1:1", TTL: 10 * time.Second})
+		_, err := p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-gc-short", Address: "10.0.0.1:1", TTL: 10 * time.Second})
 		require.NoError(t, err)
-		err = p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-gc-long", Address: "10.0.0.2:1", TTL: time.Hour})
+		_, err = p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-gc-long", Address: "10.0.0.2:1", TTL: time.Hour})
 		require.NoError(t, err)
 		err = p.AdvanceClock(time.Minute)
 		require.NoError(t, err)
@@ -1058,5 +1073,174 @@ func TestPostgresManagement(t *testing.T) {
 		wg.Wait()
 		require.NoError(t, reattachErr)
 		require.NoError(t, drainErr)
+	})
+}
+
+// SetFeatureFloor implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) SetFeatureFloor(ctx context.Context, floor components.FeatureLevel) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET feature_floor = $1 WHERE cluster_config_id = 1", int(floor))
+	return err
+}
+
+// InsertLegacyHost implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) InsertLegacyHost(ctx context.Context, hostID string, address string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx,
+		`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check) VALUES ($1, $2, now() AT TIME ZONE 'utc')`,
+		hostID, address,
+	)
+	return mapFeatureLevelError(err)
+}
+
+// TouchLegacyHost implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) TouchLegacyHost(ctx context.Context, hostID string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx,
+		`UPDATE `+p.tablePrefix+`hosts SET host_last_health_check = now() AT TIME ZONE 'utc' WHERE host_id = $1`,
+		hostID,
+	)
+	return mapFeatureLevelError(err)
+}
+
+// UpsertLegacyRuntime implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID string, address string, ttl time.Duration) error {
+	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
+	_, err := p.db.Exec(ctx,
+		`INSERT INTO `+p.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at)
+		VALUES ($1, $2, `+nowMsExpr+`, `+nowMsExpr+` + $3::bigint)
+		ON CONFLICT (runtime_id) DO UPDATE SET
+			runtime_address = EXCLUDED.runtime_address,
+			runtime_last_heartbeat = EXCLUDED.runtime_last_heartbeat,
+			runtime_expires_at = EXCLUDED.runtime_expires_at`,
+		runtimeID, address, ttl.Milliseconds(),
+	)
+	return mapFeatureLevelError(err)
+}
+
+// DeleteLegacyHost implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) DeleteLegacyHost(ctx context.Context, hostID string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx, `DELETE FROM `+p.tablePrefix+`hosts WHERE host_id = $1`, hostID)
+	return err
+}
+
+// DeleteLegacyRuntime implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) DeleteLegacyRuntime(ctx context.Context, runtimeID string, address string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx, `DELETE FROM `+p.tablePrefix+`runtimes WHERE runtime_id = $1 AND runtime_address = $2`, runtimeID, address)
+	return err
+}
+
+func TestPostgresFeatureFloorRace(t *testing.T) {
+	p, _ := initTestProvider(t, true)
+
+	t.Run("a recompute that waits for a registration counts the registered host", func(t *testing.T) {
+		// Every live host is at the PQ level and the floor hasn't been recomputed yet, so it could rise to it
+		err := p.Seed(t.Context(), comptesting.Spec{
+			Hosts: comptesting.HostSpecCollection{
+				{HostID: comptesting.SpecHostH1, Address: "10.3.0.1:8080", FeatureLevel: featurelevels.PQ()},
+			},
+		})
+		require.NoError(t, err)
+
+		// Model a registration of a baseline host paused after it took the cluster lock and inserted its row, before it commits
+		side, err := p.db.Begin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = side.Rollback(context.WithoutCancel(t.Context())) }()
+		var sidePID int
+		err = side.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&sidePID)
+		require.NoError(t, err)
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = side.Exec(t.Context(), `SELECT 1 FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1 FOR UPDATE`)
+		require.NoError(t, err)
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = side.Exec(t.Context(),
+			`INSERT INTO `+p.tablePrefix+`hosts (host_id, host_address, host_last_health_check, host_feature_level) VALUES ($1, $2, now() AT TIME ZONE 'utc', 0)`,
+			uuid.NewV7().String(), "10.3.0.2:8080",
+		)
+		require.NoError(t, err)
+
+		// The recompute doesn't see the uncommitted host yet, so it takes the lock to raise the floor and has to wait
+		raised := make(chan components.FeatureLevel, 1)
+		raiseErr := make(chan error, 1)
+		go func() {
+			floor, rErr := p.RaiseFeatureFloor(t.Context())
+			raiseErr <- rErr
+			raised <- floor
+		}()
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			var blocked int
+			qErr := p.db.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, sidePID).Scan(&blocked)
+			assert.NoError(c, qErr)
+			assert.Equal(c, 1, blocked)
+		}, 10*time.Second, 10*time.Millisecond)
+
+		// Once the registration commits, the recompute must read the minimum with a fresh snapshot and keep the floor at the baseline
+		err = side.Commit(t.Context())
+		require.NoError(t, err)
+		err = <-raiseErr
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), <-raised)
+	})
+
+	t.Run("a registration that waits for a raise is checked against the raised floor", func(t *testing.T) {
+		err := p.Seed(t.Context(), comptesting.Spec{})
+		require.NoError(t, err)
+
+		// Model a recompute that raised the floor to the TrustPQ level and hasn't committed yet
+		side, err := p.db.Begin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = side.Rollback(context.WithoutCancel(t.Context())) }()
+		var sidePID int
+		err = side.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&sidePID)
+		require.NoError(t, err)
+		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+		_, err = side.Exec(t.Context(), `UPDATE `+p.tablePrefix+`cluster_config SET feature_floor = 1 WHERE cluster_config_id = 1`)
+		require.NoError(t, err)
+
+		// A baseline registration queues behind it on the cluster row
+		regErr := make(chan error, 1)
+		go func() {
+			_, rErr := p.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.3.1.1:8080", FeatureLevel: 0})
+			regErr <- rErr
+		}()
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			var blocked int
+			qErr := p.db.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, sidePID).Scan(&blocked)
+			assert.NoError(c, qErr)
+			assert.Equal(c, 1, blocked)
+		}, 10*time.Second, 10*time.Millisecond)
+
+		err = side.Commit(t.Context())
+		require.NoError(t, err)
+		err = <-regErr
+		require.ErrorIs(t, err, components.ErrFeatureLevelBelowFloor)
+	})
+
+	t.Run("the feature level functions are volatile", func(t *testing.T) {
+		// STABLE or IMMUTABLE functions would reuse the caller's snapshot from before waiting on the cluster_config lock
+		rows, err := p.db.Query(t.Context(),
+			`SELECT proname, provolatile FROM pg_proc WHERE proname IN ($1, $2, $3)`,
+			p.namePrefix+"raise_feature_floor_v1", p.namePrefix+"check_feature_level_v1", p.namePrefix+"feature_level_min_v1",
+		)
+		require.NoError(t, err)
+		defer rows.Close()
+
+		found := 0
+		for rows.Next() {
+			var (
+				name       string
+				volatility string
+			)
+			err = rows.Scan(&name, &volatility)
+			require.NoError(t, err)
+			assert.Equalf(t, "v", volatility, "function %s must be VOLATILE", name)
+			found++
+		}
+
+		err = rows.Err()
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, found, 3)
 	})
 }

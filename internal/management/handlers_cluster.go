@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/italypaleale/francis/builtin/workflow"
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/protocol"
 )
 
@@ -35,6 +37,19 @@ type clusterHostsJSON struct {
 	Unreachable int `json:"unreachable"`
 } //	@name	ClusterHosts
 
+// clusterFeatureLevelsJSON reports the cluster feature floor and the number of hosts at each feature level
+//
+//	@Description	The cluster feature floor and the number of hosts at each feature level.
+//	@Description	Each member reports the highest feature level it currently supports, and features for a level are enabled cluster-wide once the floor reaches that level.
+type clusterFeatureLevelsJSON struct {
+	// The cluster feature floor (the minimum feature level across live members)
+	Floor int `json:"floor" minimum:"0"`
+	// The highest feature level supported by the replica serving this request
+	Latest int `json:"latest" minimum:"0"`
+	// Number of hosts at each feature level, keyed by level (levels 0 through `latest` are always present)
+	HostLevels map[string]int `json:"hostLevels"`
+} //	@name	ClusterFeatureLevels
+
 type clusterActivationsJSON struct {
 	// The number of in-memory activations reported by the hosts that answered
 	Live int `json:"live"`
@@ -49,8 +64,9 @@ type clusterSummaryJSON struct {
 	// The holder of the cluster exclusive-access lease, `null` when none is held; while held, actions are refused
 	ExclusiveLease *exclusiveLeaseJSON `json:"exclusiveLease" extensions:"x-nullable"`
 	// The number of runtime replicas with a live membership, `null` in the local topology
-	Runtimes *int             `json:"runtimes" extensions:"x-nullable"`
-	Hosts    clusterHostsJSON `json:"hosts"`
+	Runtimes      *int                     `json:"runtimes" extensions:"x-nullable"`
+	Hosts         clusterHostsJSON         `json:"hosts"`
+	FeatureLevels clusterFeatureLevelsJSON `json:"featureLevels"`
 	// Total placements across all hosts, from the provider
 	Placements  int                    `json:"placements"`
 	Activations clusterActivationsJSON `json:"activations"`
@@ -67,7 +83,7 @@ type clusterSummaryJSON struct {
 //	@ID				getClusterSummary
 //	@Description	Requires scope `cluster:read`.
 //	@Description
-//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, placements, live activations, jobs by status, and workflow instances by status.
+//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, placements, live activations, jobs by status, and workflow instances by status.
 //	@Description		Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
 //	@Description		The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
 //	@Description		The counts are gathered from separate reads and are not transactionally consistent with each other.
@@ -90,6 +106,10 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 
 	res := clusterSummaryJSON{
 		Topology: string(s.backend.Topology()),
+		FeatureLevels: clusterFeatureLevelsJSON{
+			Latest:     int(featurelevels.Latest()),
+			HostLevels: make(map[string]int, int(featurelevels.Latest())+1),
+		},
 		Activations: clusterActivationsJSON{
 			Errors: []hostErrorJSON{},
 		},
@@ -103,6 +123,15 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 	}
 	if lease.IsHeld() {
 		res.ExclusiveLease = &exclusiveLeaseJSON{Owner: lease.Owner, ExpiresAt: lease.ExpiresAt.UTC()}
+	}
+
+	floor, err := provider.GetFeatureFloor(ctx)
+	if err != nil {
+		return s.fail(r, "failed to read the cluster feature floor", err)
+	}
+	res.FeatureLevels.Floor = int(floor.Normalize())
+	for l := components.FeatureLevel(0); l <= featurelevels.Latest(); l++ {
+		res.FeatureLevels.HostLevels[strconv.Itoa(int(l))] = 0
 	}
 
 	runtimes, err := s.backend.Runtimes(ctx)
@@ -136,6 +165,7 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 			res.Hosts.Unreachable++
 		}
 		res.Placements += item.PlacementCount
+		res.FeatureLevels.HostLevels[strconv.Itoa(item.FeatureLevel)]++
 		if item.State != HostStateUnreachable {
 			reachable = append(reachable, h)
 		}
@@ -237,4 +267,75 @@ func countWorkflowInstances(ctx context.Context, provider components.ManagementP
 	}
 
 	return counts, nil
+}
+
+// clusterCAJSON is the cluster CA that remote hosts pin
+//
+//	@Description	The root certificates of the cluster CA, which remote hosts pin with `remote.WithPinnedCA` to trust the runtimes on their first connection.
+//	@Description	They're derived from the runtime PSKs, and are the same roots `francis print-ca` prints.
+type clusterCAJSON struct {
+	// The PEM bundle to pin: every root that isn't retired, each preceded by a comment line with its algorithm and fingerprint, as `francis print-ca` prints them
+	Bundle string `json:"bundle"`
+	// Every root of the cluster CA, ML-DSA-87 first, in the order `francis print-ca` prints them
+	Roots []caRootJSON `json:"roots"`
+} //	@name	ClusterCA
+
+// caRootJSON is a root certificate of the cluster CA
+type caRootJSON struct {
+	// The root's signature algorithm
+	Algorithm string `json:"algorithm" enums:"ML-DSA-87,Ed25519"`
+	// SHA-256 fingerprint of the certificate, in the format `openssl x509 -fingerprint -sha256` prints
+	Fingerprint string `json:"fingerprint"`
+	// True for the root derived from the first runtime PSK, which issues new certificates of its algorithm
+	Primary bool `json:"primary"`
+	// True for an Ed25519 root once the cluster has retired Ed25519 at feature level 2, which remote hosts should stop pinning
+	Retired bool `json:"retired"`
+	// The PEM-encoded certificate
+	PEM string `json:"pem"`
+} //	@name	CARoot
+
+// handleClusterCA serves GET /api/v1/cluster/ca
+//
+//	@Summary			Get the cluster CA to pin
+//	@ID					getClusterCA
+//	@Description		Requires scope `cluster:read`.
+//	@Description
+//	@Description		Returns the root certificates that remote hosts pin with `remote.WithPinnedCA` to verify the runtime on their first connection, and `bundle`, the PEM bundle to pin.
+//	@Description		Anyone who can tamper with the response can make hosts trust a CA of their choosing, so only fetch it over HTTPS or from the same machine, or use `francis print-ca`, which derives the same roots from the runtime PSKs offline.
+//	@Description		In the local topology no host pins a root, and the endpoint returns `404 notApplicable`.
+//	@Tags				Cluster
+//	@Security			bearerAuth
+//	@x-required-scope	"cluster:read"
+//	@Produce			json
+//	@Success			200	{object}	clusterCAJSON		"The cluster CA"
+//	@Failure			401	{object}	apiError			"`unauthorized`: the bearer token is missing or unknown"
+//	@Failure			403	{object}	apiError			"`forbidden`: the token does not grant the scope the route requires"
+//	@Failure			404	{object}	apiError			"`notApplicable`: no host pins a root in the local topology"
+//	@Failure			500	{object}	apiError			"`internal`: an unexpected server error"
+//	@Failure			504	{object}	apiError			"`timeout`: the request timed out; retryable"
+//	@Header				all	{string}	X-Request-Id		"A unique ID assigned to the request, also returned as requestId in error bodies and recorded in audit logs"
+//	@Header				401	{string}	WWW-Authenticate	"Always Bearer realm="francis-management" when the token is missing or unknown"
+//	@Router				/api/v1/cluster/ca [get]
+func (s *Server) handleClusterCA(w http.ResponseWriter, r *http.Request) *apiError {
+	ca, err := s.backend.ClusterCA(r.Context())
+	if err != nil {
+		return s.fail(r, "failed to read the cluster CA", err)
+	}
+
+	res := clusterCAJSON{
+		Bundle: string(ca.Bundle),
+		Roots:  make([]caRootJSON, len(ca.Roots)),
+	}
+	for i, root := range ca.Roots {
+		res.Roots[i] = caRootJSON{
+			Algorithm:   root.Algorithm,
+			Fingerprint: root.Fingerprint,
+			Primary:     root.Primary,
+			Retired:     root.Retired,
+			PEM:         string(root.PEM),
+		}
+	}
+
+	writeJSON(w, http.StatusOK, res)
+	return nil
 }

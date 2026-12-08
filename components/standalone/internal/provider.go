@@ -12,6 +12,7 @@ import (
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/clusterstate"
+	"github.com/italypaleale/francis/internal/featurelevel"
 )
 
 // Provider is the internal core provider.
@@ -57,6 +58,14 @@ type Provider struct {
 	// Cluster is the single-row cluster-admission state (host limit and exclusive-access lease)
 	// It is guarded by Mu, like the rest of the host domain, so host registration reads it atomically with the host maps
 	Cluster clusterstate.State
+
+	// floorState tracks the cluster feature floor and any pending raise, guarded by Mu and mutated only under writeMu
+	// FeatureFloorStore persists Floor and Legacy and restores them via SetFeatureFloor
+	// Pending is not persisted and resets on restart
+	floorState featurelevel.FloorState
+
+	// floorDirty records that persisting a feature floor raise failed and must be retried on the next health check or membership renewal
+	floorDirty atomic.Bool
 }
 
 // DefaultCleanupInterval is the default interval at which the provider purges expired state.

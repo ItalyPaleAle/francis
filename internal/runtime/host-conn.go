@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"sync/atomic"
@@ -9,6 +10,8 @@ import (
 	"github.com/quic-go/webtransport-go"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/internal/tls/ca"
 	"github.com/italypaleale/francis/internal/tracing"
 	"github.com/italypaleale/francis/internal/wt"
 	"github.com/italypaleale/francis/protocol"
@@ -33,6 +36,13 @@ type hostConn struct {
 
 	protocolVersion uint16
 
+	// peerAlgorithm is the algorithm of the certificate the host presented on this connection, empty for a bootstrap that presented none
+	peerAlgorithm ca.Algorithm
+	// tlsGroup is the key exchange group the connection negotiated
+	tlsGroup tls.CurveID
+	// pinnedAlgorithms lists the algorithms of the roots the host reported it pins
+	pinnedAlgorithms []string
+
 	// actorTypes holds the host's advertised actor type configuration
 	// It is stored as an atomic pointer to an immutable slice
 	actorTypes atomic.Pointer[[]protocol.ActorHostType]
@@ -43,6 +53,10 @@ type hostConn struct {
 
 	// registered records that this connection entered HostManager, so dispatch rejects it once superseded or removed
 	registered atomic.Bool
+
+	// recordedLevel is the host's feature level last recorded with the provider for this session
+	// Health checks only send the level to the provider when it differs, since a changed level is the only time a health check can raise the floor
+	recordedLevel atomic.Int64
 
 	log *slog.Logger
 }
@@ -67,6 +81,16 @@ func (c *hostConn) setDraining() {
 	c.draining.Store(true)
 }
 
+// featureLevel returns the host's feature level last recorded with the provider for this session
+func (c *hostConn) featureLevel() components.FeatureLevel {
+	return components.FeatureLevel(c.recordedLevel.Load())
+}
+
+// setFeatureLevel records the host's feature level once the provider has stored it
+func (c *hostConn) setFeatureLevel(level components.FeatureLevel) {
+	c.recordedLevel.Store(int64(level))
+}
+
 // close terminates the host's WebTransport session with the given error code
 func (c *hostConn) close(code webtransport.SessionErrorCode, msg string) {
 	if c.session == nil {
@@ -74,6 +98,12 @@ func (c *hostConn) close(code webtransport.SessionErrorCode, msg string) {
 	}
 
 	_ = c.session.CloseWithError(code, msg)
+}
+
+// usesLegacyCredentials reports whether the session uses protocol v1 or an Ed25519 client certificate
+// Bootstrapped v2 sessions present no client certificate and receive an ML-DSA-87 workload certificate, so they remain open when Ed25519 is retired
+func (c *hostConn) usesLegacyCredentials() bool {
+	return c.protocolVersion < protocol.ProtocolVersionV2 || c.peerAlgorithm == ca.AlgorithmEd25519
 }
 
 // setActorTypes replaces the host's advertised actor type configuration with an immutable snapshot

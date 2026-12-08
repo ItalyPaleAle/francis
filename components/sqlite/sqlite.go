@@ -62,6 +62,9 @@ type SQLiteProvider struct {
 	// Fetch-upcoming-alarm queries, with the table prefix already applied, computed once at construction
 	fetchUpcomingAlarmsNoConstraintsQuery   string
 	fetchUpcomingAlarmsWithConstraintsQuery string
+
+	// floorDirty records that a post-write RaiseFeatureFloor failed and must be retried on the next health check or membership renewal
+	floorDirty atomic.Bool
 }
 
 func NewSQLiteProvider(log *slog.Logger, sqliteOpts SQLiteProviderOptions, providerConfig components.ProviderConfig) (*SQLiteProvider, error) {

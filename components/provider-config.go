@@ -19,6 +19,11 @@ type ProviderConfig struct {
 	// Batch size for pre-fetching alarms
 	AlarmsFetchAheadBatchSize int
 
+	// How long all live members must remain at or above a new feature level before the floor advances in clusters that have had a level 0 member
+	// Gives members disconnected past the health check deadline, such as during a single-replica runtime restart, time to reconnect before the floor advances past them
+	// Defaults to DefaultFeatureFloorSettleTime when 0
+	FeatureFloorSettleTime time.Duration
+
 	// Maximum number of hosts allowed to join the cluster at the same time
 	// A value of 0 (the default) means there is no limit
 	// The first host to join a cluster establishes the effective value, and a host configured with a different value is rejected (to change the limit, shut down the whole cluster first)
@@ -30,6 +35,14 @@ func (o *ProviderConfig) HealthCheckPolicy() *HealthCheckPolicy {
 	return NewHealthCheckPolicy(o.HostHealthCheckDeadline)
 }
 
+// FeatureFloorSettle returns FeatureFloorSettleTime, or DefaultFeatureFloorSettleTime if unset
+func (o *ProviderConfig) FeatureFloorSettle() time.Duration {
+	if o.FeatureFloorSettleTime <= 0 {
+		return DefaultFeatureFloorSettleTime
+	}
+	return o.FeatureFloorSettleTime
+}
+
 // NewProviderConfig returns a ProviderConfig with all default values
 func NewProviderConfig() ProviderConfig {
 	return ProviderConfig{
@@ -37,6 +50,7 @@ func NewProviderConfig() ProviderConfig {
 		AlarmsLeaseDuration:       DefaultAlarmsLeaseDuration,
 		AlarmsFetchAheadInterval:  DefaultAlarmsFetchAheadInterval,
 		AlarmsFetchAheadBatchSize: DefaultAlarmsFetchAheadBatchSize,
+		FeatureFloorSettleTime:    DefaultFeatureFloorSettleTime,
 	}
 }
 
@@ -53,6 +67,9 @@ func (o *ProviderConfig) Validate() error {
 	}
 	if o.AlarmsFetchAheadBatchSize <= 0 {
 		return errors.New("property AlarmsFetchAheadBatchSize is not valid: must be greater than 0")
+	}
+	if o.FeatureFloorSettleTime < 0 {
+		return errors.New("property FeatureFloorSettleTime is not valid: must be greater than or equal to 0")
 	}
 	if o.MaxHosts < 0 {
 		return errors.New("property MaxHosts is not valid: must be greater than or equal to 0")

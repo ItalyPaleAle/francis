@@ -42,11 +42,22 @@ export interface BoundedCount {
     truncated: boolean
 }
 
+// Cluster feature level reported by a host or runtime
+export type FeatureLevel = number
+
+export interface ClusterFeatureLevels {
+    floor: FeatureLevel
+    latest: FeatureLevel
+    hostLevels: Record<string, number>
+}
+
 export interface ClusterSummary {
     topology: 'remote' | 'local'
     exclusiveLease: { owner: string; expiresAt: string } | null
     runtimes: number | null
     hosts: { total: number; connected: number; draining: number; unreachable: number }
+    // Added in v0.4.0
+    featureLevels?: ClusterFeatureLevels
     placements: number
     activations: { live: number; partial: boolean; errors: HostError[] }
     jobs: Record<string, BoundedCount>
@@ -57,11 +68,31 @@ export interface ClusterSummary {
 export interface Runtime {
     runtimeId: string
     address: string
+    // Added in v0.4.0
+    featureLevel?: FeatureLevel
     self: boolean
     connectedHosts: number | null
     error?: string
     lastHeartbeat: string
     expiresAt: string
+}
+
+// The cluster CA that remote hosts pin to trust the runtimes, from GET /cluster/ca
+export interface ClusterCA {
+    // The PEM bundle to pin: every root that isn't retired, each preceded by a comment line, as print-ca prints them
+    bundle: string
+    roots: CARoot[]
+}
+
+export interface CARoot {
+    algorithm: 'ML-DSA-87' | 'Ed25519'
+    // SHA-256 fingerprint as uppercase hex pairs separated by colons, as openssl prints it
+    fingerprint: string
+    // The root derived from the first runtime PSK, which issues new certificates of its algorithm
+    primary: boolean
+    // An Ed25519 root the cluster no longer trusts, which remote hosts should stop pinning
+    retired: boolean
+    pem: string
 }
 
 export type HostState = 'connected' | 'draining' | 'unreachable'
@@ -75,6 +106,8 @@ export interface Host {
     lastHealthCheck: string
     actorTypeCount: number
     placementCount: number
+    // Added in v0.4.0
+    featureLevel?: FeatureLevel
 }
 
 export interface Capacity {

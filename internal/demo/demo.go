@@ -20,11 +20,13 @@ import (
 	"github.com/italypaleale/francis/builtin/cronjob"
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/host"
 	"github.com/italypaleale/francis/host/remote"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/providerfactory"
 	"github.com/italypaleale/francis/internal/runtime"
+	"github.com/italypaleale/francis/internal/tls/ca"
 )
 
 // The demo's credentials are fixed, so they're easy to paste into the dashboard
@@ -69,6 +71,8 @@ type cluster struct {
 	alpha atomic.Pointer[liveHost]
 	// firstReady is closed for each host once it first connects
 	firstReady map[string]chan struct{}
+	// unreachableHostID is the host ID registered to simulate an unreachable host
+	unreachableHostID string
 }
 
 // liveHost is a running instance of a demo host
@@ -150,6 +154,12 @@ func Run(ctx context.Context, opts Options) error {
 		log:        log,
 		provider:   provider,
 		firstReady: make(map[string]chan struct{}, len(specs)),
+	}
+
+	// Register the unreachable host before starting the runtime so its feature level holds the floor at 1 from startup
+	err = c.registerUnreachableHost(ctx)
+	if err != nil {
+		return err
 	}
 
 	// Every host connects to the runtime on its own schedule, and the seeding waits for all of them
@@ -288,7 +298,15 @@ func registerWorkflows(h *remote.Host) (*workflows, error) {
 }
 
 // runHost runs a demo host, and starts a replacement whenever the dashboard drains it, as an orchestrator would
-func (c *cluster) runHost(spec hostSpec, runtimeAddress string, caPEM [][]byte) func(ctx context.Context) error {
+func (c *cluster) runHost(spec hostSpec, runtimeAddress string, roots []runtime.LabeledRoot) func(ctx context.Context) error {
+	// Pin only the ML-DSA-87 roots on demo hosts
+	caPEM := make([][]byte, 0, len(roots))
+	for _, r := range roots {
+		if r.Algorithm == ca.AlgorithmMLDSA87 {
+			caPEM = append(caPEM, r.PEM)
+		}
+	}
+
 	return func(ctx context.Context) error {
 		var signalFirstReady sync.Once
 		for {
@@ -344,31 +362,38 @@ func (c *cluster) runHost(spec hostSpec, runtimeAddress string, caPEM [][]byte) 
 	}
 }
 
-// runUnreachableHost keeps a host registered in the provider without ever connecting it to the runtime, so the dashboard shows an unreachable host
-// It serves an actor type nobody calls, so nothing is ever placed on it
-func (c *cluster) runUnreachableHost(ctx context.Context) error {
+// registerUnreachableHost registers a host that never connects to the runtime so the dashboard displays an unreachable host
+// It advertises an unused actor type so nothing is placed on it, and reports TrustPQ (level 1) so the demo shows a mixed-level cluster with Ed25519 roots still active
+func (c *cluster) registerUnreachableHost(ctx context.Context) error {
 	res, err := c.provider.RegisterHost(ctx, components.RegisterHostReq{
 		Address: "10.0.4.17:7571",
 		ActorTypes: []components.ActorHostType{
 			{ActorType: ghostType, IdleTimeout: 10 * time.Minute},
 		},
+		FeatureLevel: featurelevels.TrustPQ(),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to register the unreachable host: %w", err)
 	}
 
+	c.unreachableHostID = res.HostID
+	return nil
+}
+
+// runUnreachableHost keeps the registration of the host that never connects alive until the demo stops
+func (c *cluster) runUnreachableHost(ctx context.Context) error {
 	// Health checks keep the registration alive, at a third of the deadline after which the provider would drop it
 	ticker := time.NewTicker(components.DefaultHostHealthCheckDeadline / 3)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			err = c.provider.UpdateActorHost(ctx, res.HostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
+			_, err := c.provider.UpdateActorHost(ctx, c.unreachableHostID, components.UpdateActorHostReq{UpdateLastHealthCheck: true})
 			if err != nil && ctx.Err() == nil {
 				c.log.WarnContext(ctx, "Failed to renew the unreachable host's registration", slog.Any("error", err))
 			}
 		case <-ctx.Done():
-			_ = c.provider.UnregisterHost(context.WithoutCancel(ctx), res.HostID, components.UnregisterHostOpts{})
+			_ = c.provider.UnregisterHost(context.WithoutCancel(ctx), c.unreachableHostID, components.UnregisterHostOpts{})
 			return nil
 		}
 	}

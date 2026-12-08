@@ -3,8 +3,6 @@ package peer
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"io"
@@ -13,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/italypaleale/francis/internal/featurelevel"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,12 +30,12 @@ var peerTestPSK = []byte("peer-test-psk-0123456789abcdefgh")
 // peerTLSPair builds matching server and client TLS configs for host-to-host mTLS, both signed by the same test CA
 func peerTLSPair(t *testing.T) (server *tls.Config, client *tls.Config) {
 	t.Helper()
-	cas, err := ca.CABundle([][]byte{peerTestPSK})
+	cas, err := ca.MLDSA87Bundle([][]byte{peerTestPSK})
 	require.NoError(t, err)
 	pool := ca.NewCertPool(cas)
 
-	server = hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"))
-	client = hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"))
+	server = hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"), featurelevel.NewFloor())
+	client = hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"), featurelevel.NewFloor())
 	return server, client
 }
 
@@ -43,10 +43,10 @@ func peerTLSPair(t *testing.T) (server *tls.Config, client *tls.Config) {
 func newHostHolder(t *testing.T, signer *ca.CA, pool *x509.CertPool, hostID string) *certholder.Holder {
 	t.Helper()
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := ca.GenerateKey(signer.Algorithm())
 	require.NoError(t, err)
 
-	der, err := signer.IssueWorkloadCert(ca.HostURI(hostID), pub, time.Hour)
+	der, err := signer.IssueWorkloadCert(ca.HostURI(hostID), priv.Public(), time.Hour)
 	require.NoError(t, err)
 
 	leaf, err := x509.ParseCertificate(der)
@@ -969,11 +969,11 @@ func TestPeerInvocationPinsHostIdentity(t *testing.T) {
 
 	// The peer's certificate identity is host-b, but it claims host-z at the application layer
 	// so the server's own TargetHostID check would accept host-z and only the client-side certificate pin can catch the mismatch
-	cas, err := ca.CABundle([][]byte{peerTestPSK})
+	cas, err := ca.MLDSA87Bundle([][]byte{peerTestPSK})
 	require.NoError(t, err)
 	pool := ca.NewCertPool(cas)
-	srvTLS := hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"))
-	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"))
+	srvTLS := hosttls.PeerServerTLSConfig(newHostHolder(t, cas[0], pool, "host-b"), featurelevel.NewFloor())
+	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-a"), featurelevel.NewFloor())
 
 	// The handler records whether any invocation payload ever reached the host
 	var invoked atomic.Bool
@@ -1312,12 +1312,12 @@ func TestPeerStreamInvocationMidStreamFailure(t *testing.T) {
 
 func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *testing.T) {
 	addr := freeUDPAddr(t)
-	cas, err := ca.CABundle([][]byte{peerTestPSK})
+	cas, err := ca.MLDSA87Bundle([][]byte{peerTestPSK})
 	require.NoError(t, err)
 	pool := ca.NewCertPool(cas)
 
 	srvHolder := newHostHolder(t, cas[0], pool, "host-old")
-	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-caller"))
+	cliTLS := hosttls.PeerClientTLSConfig(newHostHolder(t, cas[0], pool, "host-caller"), featurelevel.NewFloor())
 
 	var activeHostID atomic.Pointer[string]
 	oldID := "host-old"
@@ -1325,7 +1325,7 @@ func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *
 
 	ps := NewServer(ServerConfig{
 		Bind:          addr,
-		TLSConfig:     hosttls.PeerServerTLSConfig(srvHolder),
+		TLSConfig:     hosttls.PeerServerTLSConfig(srvHolder, featurelevel.NewFloor()),
 		HostID:        func() string { return *activeHostID.Load() },
 		Handler:       echoHandler,
 		StreamHandler: echoStreamHandler,
@@ -1384,4 +1384,90 @@ func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *
 		pc.sessionsMu.RUnlock()
 		return n == 0
 	}, 5*time.Second, 25*time.Millisecond)
+}
+
+func TestPeerClientRetireSessionsLetsInFlightCallsFinish(t *testing.T) {
+	// The "block" method holds the handler open until released, so the test can retire the session while the call is in flight
+	started := make(chan struct{})
+	release := make(chan struct{})
+	addr, pc := startTestPeerServer(t, ServerConfig{
+		Handler: func(_ context.Context, req protocol.InvokeActorRequest) (protocol.InvokeActorResponse, *protocol.Error) {
+			if req.Method == "block" {
+				close(started)
+				<-release
+			}
+			return protocol.InvokeActorResponse{Data: req.Data}, nil
+		},
+	})
+
+	baseReq := protocol.InvokeActorRequest{
+		TargetHostID: "host-b",
+		ActorType:    "T",
+		ActorID:      "a1",
+		Mode:         protocol.InvocationModeObject,
+	}
+
+	// Warm up with a quick echo, retrying until the server is accepting connections
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		req := baseReq
+		req.Method = "echo"
+		reqCtx, reqCancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer reqCancel()
+		_, perr := pc.InvokeObject(reqCtx, addr, req)
+		assert.Nil(c, perr)
+	}, 10*time.Second, 100*time.Millisecond)
+	pc.sessionsMu.RLock()
+	first := pc.sessions[addr]
+	pc.sessionsMu.RUnlock()
+	require.NotNil(t, first)
+
+	// Start a call that blocks in the handler on the pooled session
+	type result struct {
+		resp protocol.InvokeActorResponse
+		perr *protocol.Error
+	}
+	inflight := make(chan result, 1)
+	go func() {
+		req := baseReq
+		req.Method = "block"
+		req.Data = []byte("payload")
+		resp, perr := pc.InvokeObject(t.Context(), addr, req)
+		inflight <- result{resp: resp, perr: perr}
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight invocation did not start")
+	}
+
+	// Retiring the sessions makes the next call dial a fresh one
+	pc.RetireSessions()
+	req := baseReq
+	req.Method = "echo"
+	req.Data = []byte("fresh")
+	resp, perr := pc.InvokeObject(t.Context(), addr, req)
+	require.Nil(t, perr)
+	assert.Equal(t, []byte("fresh"), resp.Data)
+	pc.sessionsMu.RLock()
+	second := pc.sessions[addr]
+	pc.sessionsMu.RUnlock()
+	assert.NotSame(t, first, second)
+
+	// The call already running on the retired session still finishes normally
+	close(release)
+	select {
+	case res := <-inflight:
+		require.Nil(t, res.perr, "a call running on a retired session must finish normally")
+		assert.Equal(t, []byte("payload"), res.resp.Data)
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight invocation did not complete")
+	}
+
+	// Closing the client closes the retired session too
+	pc.Close()
+	select {
+	case <-first.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retired session was not closed with the client")
+	}
 }

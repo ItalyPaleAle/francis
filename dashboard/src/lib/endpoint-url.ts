@@ -46,3 +46,21 @@ export function endpointOrigin(address: string, defaultScheme: string): string |
         return null
     }
 }
+
+// plainHTTPToRemote reports whether origin is plain HTTP to a host other than this machine, where anyone on the network path can read and change the traffic
+// It returns false for an origin it can't parse
+export function plainHTTPToRemote(origin: string): boolean {
+    let u: URL
+    try {
+        u = new URL(origin)
+    } catch {
+        return false
+    }
+    return u.protocol === 'http:' && !isLoopbackHost(u.hostname)
+}
+
+// isLoopbackHost reports whether a URL's hostname names this machine, which browsers also treat as a secure origin
+function isLoopbackHost(hostname: string): boolean {
+    const host = hostname.toLowerCase()
+    return host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || /^127(\.\d{1,3}){3}$/.test(host)
+}

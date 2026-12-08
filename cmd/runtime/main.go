@@ -163,6 +163,7 @@ func run(ctx context.Context, cfg *config) error {
 		runtime.WithHostHealthCheckDeadline(healthCheckDeadline),
 		runtime.WithAlarmsPollInterval(alarmsPollInterval),
 		runtime.WithShutdownGracePeriod(shutdownGracePeriod),
+		runtime.WithForceLegacyCrypto(cfg.ForceLegacyCrypto),
 	}
 	if cfg.RuntimeID != "" {
 		opts = append(opts, runtime.WithRuntimeID(cfg.RuntimeID))

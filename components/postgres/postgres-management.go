@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -235,14 +236,14 @@ func (p *PostgresProvider) queryHostDetails(ctx context.Context, filterClause st
 	// #nosec G202 -- the only concatenated values are the static table prefix, static clauses, and placeholders, not user input
 	rows, err := p.db.Query(queryCtx,
 		`WITH h AS (
-			SELECT host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_draining
+			SELECT host_id, host_address, host_last_health_check, host_session_id, host_runtime_id, host_draining, coalesce(host_feature_level, 0) AS host_feature_level
 			FROM `+p.tablePrefix+`hosts
 			WHERE host_last_health_check >= ((now() AT TIME ZONE 'utc') - $1::interval)`+filterClause+`
 			ORDER BY host_id
 			LIMIT `+limitArg+`
 		)
 		SELECT
-			h.host_id, h.host_address, h.host_last_health_check, h.host_session_id, h.host_runtime_id, h.host_draining,
+			h.host_id, h.host_address, h.host_last_health_check, h.host_session_id, h.host_runtime_id, h.host_draining, h.host_feature_level,
 			hat.actor_type, hat.actor_idle_timeout, hat.actor_concurrency_limit,
 			hat.actor_completed_job_retention, hat.actor_dead_lettered_job_retention,
 			(
@@ -268,6 +269,7 @@ func (p *PostgresProvider) queryHostDetails(ctx context.Context, filterClause st
 			lastHealthCheck               time.Time
 			sessionID, runtimeID          *string
 			draining                      bool
+			featureLevel                  int
 			actorType                     *string
 			idleTimeout                   *time.Duration
 			concurrencyLimit              *int32
@@ -275,7 +277,7 @@ func (p *PostgresProvider) queryHostDetails(ctx context.Context, filterClause st
 			activeCount                   int
 		)
 		err = rows.Scan(
-			&hostID, &address, &lastHealthCheck, &sessionID, &runtimeID, &draining,
+			&hostID, &address, &lastHealthCheck, &sessionID, &runtimeID, &draining, &featureLevel,
 			&actorType, &idleTimeout, &concurrencyLimit, &completedRet, &deadLetteredRet, &activeCount,
 		)
 		if err != nil {
@@ -291,6 +293,7 @@ func (p *PostgresProvider) queryHostDetails(ctx context.Context, filterClause st
 				SessionID:       derefString(sessionID),
 				RuntimeID:       derefString(runtimeID),
 				Draining:        draining,
+				FeatureLevel:    components.FeatureLevel(featureLevel),
 				ActorTypes:      make([]components.HostActorTypeDetails, 0),
 			})
 		}
@@ -789,35 +792,66 @@ func (p *PostgresProvider) ListWorkflowEvents(ctx context.Context, req component
 	return res, nil
 }
 
-// RegisterRuntime records or renews the membership lease of a runtime replica
-func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) error {
+// RegisterRuntime records or renews the membership lease of a runtime replica and returns the cluster feature floor
+func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
 	// A single conditional upsert is race-free: an existing row is only taken over when it has the same address (a renewal) or its lease expired
 	// A row held by another address with a live lease leaves the statement with nothing to return
-	var ok bool
+	// The previous CTE sees the row as it was before the upsert, since every part of the statement shares one snapshot
+	// Renewing a live membership at the same address without increasing its level cannot advance the floor unless a recomputation is due
+	var (
+		renewal bool
+		floor   int
+		dirty   bool
+	)
 	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
 	err := p.db.QueryRow(queryCtx,
-		`INSERT INTO `+p.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at)
-		VALUES ($1, $2, `+nowMsExpr+`, `+nowMsExpr+` + $3::bigint)
+		`WITH previous AS (
+			SELECT runtime_address, runtime_expires_at, runtime_feature_level
+			FROM `+p.tablePrefix+`runtimes
+			WHERE runtime_id = $1
+		)
+		INSERT INTO `+p.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, runtime_feature_level)
+		VALUES ($1, $2, `+nowMsExpr+`, `+nowMsExpr+` + $3::bigint, $4)
 		ON CONFLICT (runtime_id) DO UPDATE SET
 			runtime_address = EXCLUDED.runtime_address,
 			runtime_last_heartbeat = EXCLUDED.runtime_last_heartbeat,
-			runtime_expires_at = EXCLUDED.runtime_expires_at
+			runtime_expires_at = EXCLUDED.runtime_expires_at,
+			runtime_feature_level = EXCLUDED.runtime_feature_level
 		WHERE
 			`+p.tablePrefix+`runtimes.runtime_address = EXCLUDED.runtime_address
 			OR `+p.tablePrefix+`runtimes.runtime_expires_at < `+nowMsExpr+`
-		RETURNING true`,
+		RETURNING
+			coalesce((
+				SELECT runtime_address = $2 AND runtime_expires_at >= `+nowMsExpr+` AND coalesce(runtime_feature_level, 0) >= $4
+				FROM previous
+			), false),
+			coalesce((SELECT feature_floor FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0),
+			`+p.featureFloorDueExpr("$5"),
 		req.RuntimeID, req.Address, req.TTL.Milliseconds(),
-	).Scan(&ok)
+		int(req.FeatureLevel.Normalize()), p.cfg.FeatureFloorSettle(),
+	).Scan(&renewal, &floor, &dirty)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return components.ErrRuntimeIDInUse
+		return components.RegisterRuntimeRes{}, components.ErrRuntimeIDInUse
 	} else if err != nil {
-		return fmt.Errorf("error registering runtime: %w", err)
+		return components.RegisterRuntimeRes{}, fmt.Errorf("error registering runtime: %w", mapFeatureLevelError(err))
+	}
+	res := components.RegisterRuntimeRes{FeatureFloor: components.FeatureLevel(floor)}
+	if renewal && !dirty && !p.floorDirty.Load() {
+		return res, nil
 	}
 
-	return nil
+	// A replica that joins, reports a higher level, or sees a pending recomputation may raise the floor
+	// The membership is already recorded, so a failed recompute is logged and retried on the next renewal or health check
+	raised, err := p.RaiseFeatureFloor(ctx)
+	if err != nil {
+		p.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after registering a runtime", slog.Any("error", err))
+		return res, nil
+	}
+	res.FeatureFloor = raised
+	return res, nil
 }
 
 // UnregisterRuntime removes the membership record of a runtime replica if it is still held by the given address
@@ -834,6 +868,12 @@ func (p *PostgresProvider) UnregisterRuntime(ctx context.Context, runtimeID stri
 		return fmt.Errorf("error unregistering runtime: %w", err)
 	}
 
+	// Recompute the cluster feature floor now that the runtime has been removed
+	_, err = p.RaiseFeatureFloor(ctx)
+	if err != nil {
+		p.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after unregistering a runtime", slog.Any("error", err))
+	}
+
 	return nil
 }
 
@@ -844,7 +884,7 @@ func (p *PostgresProvider) ListRuntimes(ctx context.Context) ([]components.Runti
 
 	// #nosec G202 -- the only concatenated values are the static table prefix and a static expression, not user input
 	rows, err := p.db.Query(queryCtx,
-		`SELECT runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at
+		`SELECT runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, coalesce(runtime_feature_level, 0)
 		FROM `+p.tablePrefix+`runtimes
 		WHERE runtime_expires_at >= `+nowMsExpr+`
 		ORDER BY runtime_id`,
@@ -860,7 +900,7 @@ func (p *PostgresProvider) ListRuntimes(ctx context.Context) ([]components.Runti
 			info                  components.RuntimeInfo
 			heartbeatMs, expiryMs int64
 		)
-		err = rows.Scan(&info.RuntimeID, &info.Address, &heartbeatMs, &expiryMs)
+		err = rows.Scan(&info.RuntimeID, &info.Address, &heartbeatMs, &expiryMs, &info.FeatureLevel)
 		if err != nil {
 			return nil, fmt.Errorf("error scanning runtime: %w", err)
 		}

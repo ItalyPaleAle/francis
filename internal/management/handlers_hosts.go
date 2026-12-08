@@ -30,6 +30,8 @@ type hostJSON struct {
 	ActorTypeCount int    `json:"actorTypeCount"`
 	// Total placements on the host across its actor types
 	PlacementCount int `json:"placementCount"`
+	// The host's feature level
+	FeatureLevel int `json:"featureLevel" minimum:"0"`
 } //	@name	Host
 
 type hostDetailJSON struct {
@@ -196,6 +198,7 @@ func newHost(h components.HostDetails, reach HostReachability) hostJSON {
 		LastHealthCheck: h.LastHealthCheck.UTC(),
 		OwnerRuntimeID:  reach.OwnerRuntimeID,
 		ActorTypeCount:  len(h.ActorTypes),
+		FeatureLevel:    int(h.FeatureLevel.Normalize()),
 	}
 	if res.OwnerRuntimeID == "" {
 		res.OwnerRuntimeID = h.RuntimeID
@@ -350,7 +353,10 @@ func (s *Server) getHost(r *http.Request) (components.HostDetails, *apiError) {
 
 type runtimeJSON struct {
 	RuntimeID string `json:"runtimeId"`
-	Address   string `json:"address"`
+	// Peer address other replicas dial to reach this replica (empty when the management API is disabled on that replica)
+	Address string `json:"address"`
+	// The replica's feature level
+	FeatureLevel int `json:"featureLevel" minimum:"0"`
 	// True for the replica serving this request
 	Self          bool      `json:"self"`
 	LastHeartbeat time.Time `json:"lastHeartbeat" format:"date-time"`
@@ -401,6 +407,7 @@ func (s *Server) handleListRuntimes(w http.ResponseWriter, r *http.Request) *api
 			ExpiresAt:      rt.ExpiresAt.UTC(),
 			ConnectedHosts: rt.ConnectedHosts,
 			Error:          rt.Error,
+			FeatureLevel:   int(rt.FeatureLevel.Normalize()),
 		}
 	}
 	slices.SortFunc(items, func(a, b runtimeJSON) int {

@@ -12,6 +12,16 @@ export function formatVersion(version: string): string {
     return /^\d/.test(version) ? `v${version}` : version
 }
 
+// Formats counts of hosts below the given feature level (e.g. "2 hosts at level 0, 1 at level 1"), or "" when none are below it
+export function formatHostsBelowLevel(hostLevels: Record<string, number>, level: number): string {
+    return Object.entries(hostLevels)
+        .map(([l, n]) => [Number(l), n] as const)
+        .filter(([l, n]) => l < level && n > 0)
+        .sort(([a], [b]) => a - b)
+        .map(([l, n], i) => `${formatCount(n)}${i === 0 ? (n === 1 ? ' host' : ' hosts') : ''} at level ${l}`)
+        .join(', ')
+}
+
 export function formatCount(n: number): string {
     return numberFormat.format(n)
 }

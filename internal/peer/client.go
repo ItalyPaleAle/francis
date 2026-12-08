@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/italypaleale/go-kit/utils"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 	"go.opentelemetry.io/otel/trace"
 
@@ -28,6 +29,9 @@ const defaultDialTimeout = 15 * time.Second
 // defaultIdleTimeout closes a pooled peer session after it has been idle this long
 // A session stays open across repeated calls and is reclaimed once it goes quiet
 const defaultIdleTimeout = 60 * time.Second
+
+// retiredSessionGrace is how long retired sessions remain open for in-flight calls to finish
+const retiredSessionGrace = 30 * time.Second
 
 // errClientClosed is returned by session acquisition once the client has been closed
 var errClientClosed = errors.New("peer client is closed")
@@ -47,6 +51,8 @@ type ClientConfig struct {
 	// PeerID returns the identity of a peer from its certificate, which defaults to the host identity
 	// Runtime replicas set it to the runtime identity to reach each other's peer endpoint
 	PeerID func(cert *x509.Certificate) (string, error)
+	// TLSPolicy, when set, adjusts the TLS configuration for each new connection at dial time
+	TLSPolicy func(*tls.Config) *tls.Config
 }
 
 // Client invokes actors on other hosts over WebTransport, pooling one session per peer address
@@ -61,6 +67,8 @@ type Client struct {
 
 	sessionsMu sync.RWMutex
 	sessions   map[string]*webtransport.Session
+	// retired tracks sessions removed from the pool by RetireSessions until their grace period expires
+	retired map[*webtransport.Session]struct{}
 }
 
 // NewClient returns a Client that dials peers using the given configuration
@@ -77,14 +85,23 @@ func NewClient(cfg ClientConfig) *Client {
 		cfg.PeerID = ca.HostIDFromCert
 	}
 
+	// The dialer's QUIC idle timeout reclaims a session once it stops carrying traffic, while an active stream keeps it alive
+	transport := wt.NewDialer(cfg.TLSConfig, wt.WithMaxIdleTimeout(cfg.IdleTimeout))
+	if cfg.TLSPolicy != nil {
+		policy := cfg.TLSPolicy
+		transport.DialAddr = func(ctx context.Context, addr string, tlsConf *tls.Config, quicConf *quic.Config) (*quic.Conn, error) {
+			return quic.DialAddrEarly(ctx, addr, policy(tlsConf), quicConf)
+		}
+	}
+
 	return &Client{
-		// The dialer's QUIC idle timeout reclaims a session once it stops carrying traffic, while an active stream keeps it alive
-		transport:   wt.NewDialer(cfg.TLSConfig, wt.WithMaxIdleTimeout(cfg.IdleTimeout)),
+		transport:   transport,
 		dialTimeout: cfg.DialTimeout,
 		connectPath: cfg.ConnectPath,
 		peerID:      cfg.PeerID,
 		log:         cfg.Log,
 		sessions:    make(map[string]*webtransport.Session),
+		retired:     make(map[*webtransport.Session]struct{}),
 	}
 }
 
@@ -465,6 +482,39 @@ func (c *Client) dial(ctx context.Context, address string) (*webtransport.Sessio
 	return session, nil
 }
 
+// RetireSessions removes all pooled peer sessions so subsequent calls dial fresh connections under the updated crypto policy
+// Retired sessions stay open for retiredSessionGrace (or until Close) so non-idempotent in-flight calls are not aborted
+func (c *Client) RetireSessions() {
+	c.sessionsMu.Lock()
+	toRetire := make([]*webtransport.Session, 0, len(c.sessions))
+	for address, session := range c.sessions {
+		delete(c.sessions, address)
+		if session != nil {
+			c.retired[session] = struct{}{}
+			toRetire = append(toRetire, session)
+		}
+	}
+	c.sessionsMu.Unlock()
+
+	for _, session := range toRetire {
+		time.AfterFunc(retiredSessionGrace, func() {
+			c.closeRetired(session)
+		})
+	}
+}
+
+// closeRetired closes a retired session if Close has not already done so
+func (c *Client) closeRetired(session *webtransport.Session) {
+	c.sessionsMu.Lock()
+	_, ok := c.retired[session]
+	delete(c.retired, session)
+	c.sessionsMu.Unlock()
+
+	if ok {
+		_ = session.CloseWithError(0, "crypto policy changed")
+	}
+}
+
 // Close tears down all pooled sessions and the dialer
 func (c *Client) Close() {
 	// Flag the client closed so session() pools nothing more
@@ -476,13 +526,18 @@ func (c *Client) Close() {
 		_ = c.transport.Close()
 	}
 
+	// Close the pooled sessions and the retired ones still in their grace period
 	c.sessionsMu.Lock()
-	toClose := make([]*webtransport.Session, 0, len(c.sessions))
+	toClose := make([]*webtransport.Session, 0, len(c.sessions)+len(c.retired))
 	for address, session := range c.sessions {
 		delete(c.sessions, address)
 		if session != nil {
 			toClose = append(toClose, session)
 		}
+	}
+	for session := range c.retired {
+		delete(c.retired, session)
+		toClose = append(toClose, session)
 	}
 	c.sessionsMu.Unlock()
 

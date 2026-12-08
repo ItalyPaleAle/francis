@@ -1081,6 +1081,66 @@ func (_c *MockActorProvider_GetExclusiveLease_Call) RunAndReturn(run func(ctx co
 	return _c
 }
 
+// GetFeatureFloor provides a mock function for the type MockActorProvider
+func (_mock *MockActorProvider) GetFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	ret := _mock.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetFeatureFloor")
+	}
+
+	var r0 components.FeatureLevel
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context) (components.FeatureLevel, error)); ok {
+		return returnFunc(ctx)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context) components.FeatureLevel); ok {
+		r0 = returnFunc(ctx)
+	} else {
+		r0 = ret.Get(0).(components.FeatureLevel)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = returnFunc(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockActorProvider_GetFeatureFloor_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetFeatureFloor'
+type MockActorProvider_GetFeatureFloor_Call struct {
+	*mock.Call
+}
+
+// GetFeatureFloor is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *MockActorProvider_Expecter) GetFeatureFloor(ctx any) *MockActorProvider_GetFeatureFloor_Call {
+	return &MockActorProvider_GetFeatureFloor_Call{Call: _e.mock.On("GetFeatureFloor", ctx)}
+}
+
+func (_c *MockActorProvider_GetFeatureFloor_Call) Run(run func(ctx context.Context)) *MockActorProvider_GetFeatureFloor_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockActorProvider_GetFeatureFloor_Call) Return(featureLevel components.FeatureLevel, err error) *MockActorProvider_GetFeatureFloor_Call {
+	_c.Call.Return(featureLevel, err)
+	return _c
+}
+
+func (_c *MockActorProvider_GetFeatureFloor_Call) RunAndReturn(run func(ctx context.Context) (components.FeatureLevel, error)) *MockActorProvider_GetFeatureFloor_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetHostDetails provides a mock function for the type MockActorProvider
 func (_mock *MockActorProvider) GetHostDetails(ctx context.Context, hostID string) (components.HostDetails, error) {
 	ret := _mock.Called(ctx, hostID)
@@ -2378,6 +2438,66 @@ func (_c *MockActorProvider_QueryJobs_Call) RunAndReturn(run func(ctx context.Co
 	return _c
 }
 
+// RaiseFeatureFloor provides a mock function for the type MockActorProvider
+func (_mock *MockActorProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	ret := _mock.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RaiseFeatureFloor")
+	}
+
+	var r0 components.FeatureLevel
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context) (components.FeatureLevel, error)); ok {
+		return returnFunc(ctx)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context) components.FeatureLevel); ok {
+		r0 = returnFunc(ctx)
+	} else {
+		r0 = ret.Get(0).(components.FeatureLevel)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = returnFunc(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockActorProvider_RaiseFeatureFloor_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RaiseFeatureFloor'
+type MockActorProvider_RaiseFeatureFloor_Call struct {
+	*mock.Call
+}
+
+// RaiseFeatureFloor is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *MockActorProvider_Expecter) RaiseFeatureFloor(ctx any) *MockActorProvider_RaiseFeatureFloor_Call {
+	return &MockActorProvider_RaiseFeatureFloor_Call{Call: _e.mock.On("RaiseFeatureFloor", ctx)}
+}
+
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) Run(run func(ctx context.Context)) *MockActorProvider_RaiseFeatureFloor_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) Return(featureLevel components.FeatureLevel, err error) *MockActorProvider_RaiseFeatureFloor_Call {
+	_c.Call.Return(featureLevel, err)
+	return _c
+}
+
+func (_c *MockActorProvider_RaiseFeatureFloor_Call) RunAndReturn(run func(ctx context.Context) (components.FeatureLevel, error)) *MockActorProvider_RaiseFeatureFloor_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RegisterHost provides a mock function for the type MockActorProvider
 func (_mock *MockActorProvider) RegisterHost(ctx context.Context, req components.RegisterHostReq) (components.RegisterHostRes, error) {
 	ret := _mock.Called(ctx, req)
@@ -2445,20 +2565,29 @@ func (_c *MockActorProvider_RegisterHost_Call) RunAndReturn(run func(ctx context
 }
 
 // RegisterRuntime provides a mock function for the type MockActorProvider
-func (_mock *MockActorProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) error {
+func (_mock *MockActorProvider) RegisterRuntime(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error) {
 	ret := _mock.Called(ctx, req)
 
 	if len(ret) == 0 {
 		panic("no return value specified for RegisterRuntime")
 	}
 
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, components.RegisterRuntimeReq) error); ok {
+	var r0 components.RegisterRuntimeRes
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error)); ok {
+		return returnFunc(ctx, req)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, components.RegisterRuntimeReq) components.RegisterRuntimeRes); ok {
 		r0 = returnFunc(ctx, req)
 	} else {
-		r0 = ret.Error(0)
+		r0 = ret.Get(0).(components.RegisterRuntimeRes)
 	}
-	return r0
+	if returnFunc, ok := ret.Get(1).(func(context.Context, components.RegisterRuntimeReq) error); ok {
+		r1 = returnFunc(ctx, req)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
 }
 
 // MockActorProvider_RegisterRuntime_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RegisterRuntime'
@@ -2491,12 +2620,12 @@ func (_c *MockActorProvider_RegisterRuntime_Call) Run(run func(ctx context.Conte
 	return _c
 }
 
-func (_c *MockActorProvider_RegisterRuntime_Call) Return(err error) *MockActorProvider_RegisterRuntime_Call {
-	_c.Call.Return(err)
+func (_c *MockActorProvider_RegisterRuntime_Call) Return(registerRuntimeRes components.RegisterRuntimeRes, err error) *MockActorProvider_RegisterRuntime_Call {
+	_c.Call.Return(registerRuntimeRes, err)
 	return _c
 }
 
-func (_c *MockActorProvider_RegisterRuntime_Call) RunAndReturn(run func(ctx context.Context, req components.RegisterRuntimeReq) error) *MockActorProvider_RegisterRuntime_Call {
+func (_c *MockActorProvider_RegisterRuntime_Call) RunAndReturn(run func(ctx context.Context, req components.RegisterRuntimeReq) (components.RegisterRuntimeRes, error)) *MockActorProvider_RegisterRuntime_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -3304,20 +3433,29 @@ func (_c *MockActorProvider_UnregisterRuntime_Call) RunAndReturn(run func(ctx co
 }
 
 // UpdateActorHost provides a mock function for the type MockActorProvider
-func (_mock *MockActorProvider) UpdateActorHost(ctx context.Context, hostID string, req components.UpdateActorHostReq) error {
+func (_mock *MockActorProvider) UpdateActorHost(ctx context.Context, hostID string, req components.UpdateActorHostReq) (components.UpdateActorHostRes, error) {
 	ret := _mock.Called(ctx, hostID, req)
 
 	if len(ret) == 0 {
 		panic("no return value specified for UpdateActorHost")
 	}
 
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, components.UpdateActorHostReq) error); ok {
+	var r0 components.UpdateActorHostRes
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, components.UpdateActorHostReq) (components.UpdateActorHostRes, error)); ok {
+		return returnFunc(ctx, hostID, req)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, components.UpdateActorHostReq) components.UpdateActorHostRes); ok {
 		r0 = returnFunc(ctx, hostID, req)
 	} else {
-		r0 = ret.Error(0)
+		r0 = ret.Get(0).(components.UpdateActorHostRes)
 	}
-	return r0
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, components.UpdateActorHostReq) error); ok {
+		r1 = returnFunc(ctx, hostID, req)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
 }
 
 // MockActorProvider_UpdateActorHost_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateActorHost'
@@ -3356,12 +3494,12 @@ func (_c *MockActorProvider_UpdateActorHost_Call) Run(run func(ctx context.Conte
 	return _c
 }
 
-func (_c *MockActorProvider_UpdateActorHost_Call) Return(err error) *MockActorProvider_UpdateActorHost_Call {
-	_c.Call.Return(err)
+func (_c *MockActorProvider_UpdateActorHost_Call) Return(updateActorHostRes components.UpdateActorHostRes, err error) *MockActorProvider_UpdateActorHost_Call {
+	_c.Call.Return(updateActorHostRes, err)
 	return _c
 }
 
-func (_c *MockActorProvider_UpdateActorHost_Call) RunAndReturn(run func(ctx context.Context, hostID string, req components.UpdateActorHostReq) error) *MockActorProvider_UpdateActorHost_Call {
+func (_c *MockActorProvider_UpdateActorHost_Call) RunAndReturn(run func(ctx context.Context, hostID string, req components.UpdateActorHostReq) (components.UpdateActorHostRes, error)) *MockActorProvider_UpdateActorHost_Call {
 	_c.Call.Return(run)
 	return _c
 }
