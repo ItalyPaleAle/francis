@@ -12,7 +12,7 @@
 # The OIDC policy only trusts tokens from this environment, preventing modified workflows on unmerged branches from deploying
 
 # To create the OIDC policy:
-#    vercel oidc-policies create --scope [TEAM_SLUG] --name [PROJECT_NAME]-deploy --issuer https://token.actions.githubusercontent.com --claim aud=https://github.com/ItalyPaleAle --claim repository=ItalyPaleAle/francis --claim sub=repo:ItalyPaleAle/francis:environment:vercel --claim workflow="Deploy dashboard" --command deploy --project [PROJECT_NAME]
+#    vercel oidc-policies create --scope [TEAM_SLUG] --name [PROJECT_NAME]-deploy --issuer https://token.actions.githubusercontent.com --claim aud=https://github.com/ItalyPaleAle --claim sub=repo:ItalyPaleAle/francis:environment:vercel --claim workflow="Deploy dashboard" --command deploy --project [PROJECT_NAME]
 
 name: Deploy dashboard
 
