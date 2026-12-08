@@ -1,4 +1,5 @@
 # Enforce 7 day minimum release age
 minimumReleaseAge: 10080
 minimumReleaseAgeStrict: true
-minimumReleaseAgeExclude: []
+minimumReleaseAgeExclude: 
+  - svelte@5.60.2
