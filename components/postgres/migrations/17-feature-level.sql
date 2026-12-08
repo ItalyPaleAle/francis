@@ -1,5 +1,6 @@
--- Minimum feature level across live hosts and runtimes
+-- Minimum feature level across live hosts and runtimes, and whether a legacy member deletion or failed recompute still needs a floor check
 ALTER TABLE %scluster_config ADD COLUMN feature_floor integer NOT NULL DEFAULT 0 CHECK (feature_floor >= 0);
+ALTER TABLE %scluster_config ADD COLUMN feature_floor_dirty boolean NOT NULL DEFAULT false;
 
 -- Feature level reported by each host and runtime
 -- Left nullable without a default so writes from older releases (which omit the column) can be detected by triggers and counted as the baseline level 0
@@ -23,30 +24,34 @@ RETURNS integer AS $$
 $$ LANGUAGE sql;
 
 -- Recomputes and returns the cluster feature floor
--- Must remain VOLATILE so statements after SELECT ... FOR UPDATE take a fresh snapshot under READ COMMITTED and include concurrent registrations
+-- Crashed members whose leases expire without unregistering keep holding the stored floor until another member joins, leaves, or changes its level
+-- Must remain VOLATILE
 CREATE OR REPLACE FUNCTION %sraise_feature_floor_v1(
     p_host_health_check_deadline interval
 )
 RETURNS integer AS $$
 DECLARE
     v_floor integer;
+    v_dirty boolean;
     v_min integer;
 BEGIN
-    -- Fast path without locking when the floor cannot increase
-    SELECT feature_floor INTO v_floor
+    -- Fast path without locking when the floor cannot increase and it's not in a dirty state
+    SELECT feature_floor, feature_floor_dirty INTO v_floor, v_dirty
     FROM %scluster_config
     WHERE cluster_config_id = 1;
     IF NOT FOUND THEN
         RETURN 0;
     END IF;
 
-    v_min := %sfeature_level_min_v1(p_host_health_check_deadline);
-    IF v_min IS NULL OR v_min <= v_floor THEN
-        RETURN v_floor;
+    IF NOT v_dirty THEN
+        v_min := %sfeature_level_min_v1(p_host_health_check_deadline);
+        IF v_min IS NULL OR v_min <= v_floor THEN
+            RETURN v_floor;
+        END IF;
     END IF;
 
-    -- Lock the cluster_config row to serialize with concurrent registrations and re-check with a fresh snapshot
-    SELECT feature_floor INTO v_floor
+    -- Lock the cluster_config row to serialize with concurrent registrations and legacy deletes, then re-check with a fresh snapshot
+    SELECT feature_floor, feature_floor_dirty INTO v_floor, v_dirty
     FROM %scluster_config
     WHERE cluster_config_id = 1
     FOR UPDATE;
@@ -54,9 +59,13 @@ BEGIN
     v_min := %sfeature_level_min_v1(p_host_health_check_deadline);
     IF v_min IS NOT NULL AND v_min > v_floor THEN
         UPDATE %scluster_config
-        SET feature_floor = v_min
+        SET feature_floor = v_min, feature_floor_dirty = false
         WHERE cluster_config_id = 1;
         v_floor := v_min;
+    ELSIF v_dirty THEN
+        UPDATE %scluster_config
+        SET feature_floor_dirty = false
+        WHERE cluster_config_id = 1;
     END IF;
 
     RETURN v_floor;
@@ -115,3 +124,27 @@ BEFORE INSERT OR UPDATE ON %sruntimes
 FOR EACH ROW
 WHEN (NEW.runtime_feature_level IS NULL)
 EXECUTE FUNCTION %srequire_feature_level_fn();
+
+-- Marks the cluster feature floor for recomputation when a member from a release before feature levels unregisters cleanly
+-- Upgraded binaries call RaiseFeatureFloor themselves after deleting a member, while older binaries only delete their row
+CREATE OR REPLACE FUNCTION %smark_feature_floor_dirty_fn()
+RETURNS trigger AS $$
+BEGIN
+    UPDATE %scluster_config
+    SET feature_floor_dirty = true
+    WHERE cluster_config_id = 1;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER %phosts_legacy_delete_mark_floor_dirty
+AFTER DELETE ON %shosts
+FOR EACH ROW
+WHEN (OLD.host_feature_level IS NULL)
+EXECUTE FUNCTION %smark_feature_floor_dirty_fn();
+
+CREATE TRIGGER %pruntimes_legacy_delete_mark_floor_dirty
+AFTER DELETE ON %sruntimes
+FOR EACH ROW
+WHEN (OLD.runtime_feature_level IS NULL)
+EXECUTE FUNCTION %smark_feature_floor_dirty_fn();

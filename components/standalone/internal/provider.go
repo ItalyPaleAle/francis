@@ -61,6 +61,9 @@ type Provider struct {
 	// featureFloor is the cluster feature floor, guarded by Mu and raised only while holding writeMu
 	// Backing stores that implement FeatureFloorStore persist it, and load it back with SetFeatureFloor
 	featureFloor components.FeatureLevel
+
+	// floorDirty records that persisting a feature floor raise failed and must be retried on the next health check or membership renewal
+	floorDirty atomic.Bool
 }
 
 // DefaultCleanupInterval is the default interval at which the provider purges expired state.

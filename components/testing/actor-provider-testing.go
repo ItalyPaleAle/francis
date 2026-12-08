@@ -46,4 +46,10 @@ type LegacyReleaseWriter interface {
 
 	// UpsertLegacyRuntime upserts a runtime membership with a NULL feature level
 	UpsertLegacyRuntime(ctx context.Context, runtimeID string, address string, ttl time.Duration) error
+
+	// DeleteLegacyHost deletes a host row directly, the way releases before feature levels unregistered cleanly without calling RaiseFeatureFloor
+	DeleteLegacyHost(ctx context.Context, hostID string) error
+
+	// DeleteLegacyRuntime deletes a runtime membership row directly, the way releases before feature levels unregistered cleanly without calling RaiseFeatureFloor
+	DeleteLegacyRuntime(ctx context.Context, runtimeID string, address string) error
 }

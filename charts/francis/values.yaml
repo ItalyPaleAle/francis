@@ -75,7 +75,8 @@ database:
 runtimePSKs: []
 
 # Keep the runtime on Ed25519 credentials, holding the cluster at feature level 0 while the runtime is running
-# Use only during an upgrade when all nodes restart at once or an older remote worker is offline, then unset it
+# Enable it during an upgrade while older nodes are offline or untracked, then unset it once all nodes are upgraded
+# See https://gofrancis.dev/docs/security#post-quantum-credentials for when this is needed
 # The runtime refuses to start if this is set after the cluster has switched to feature level 1 (ML-DSA-87)
 # Will be removed in a future release
 forceLegacyCrypto: false

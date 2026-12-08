@@ -72,6 +72,7 @@ func (p *Provider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLev
 }
 
 // raiseFeatureFloorLocked recomputes and persists the cluster feature floor
+// Crashed members whose leases expire without unregistering keep holding the stored floor until another member joins, leaves, or changes its level
 // Caller must hold writeMu
 func (p *Provider) raiseFeatureFloorLocked(ctx context.Context) (components.FeatureLevel, error) {
 	p.Mu.RLock()
@@ -80,6 +81,7 @@ func (p *Provider) raiseFeatureFloorLocked(ctx context.Context) (components.Feat
 	p.Mu.RUnlock()
 
 	if !ok || minLevel <= floor {
+		p.floorDirty.Store(false)
 		return floor, nil
 	}
 
@@ -87,6 +89,7 @@ func (p *Provider) raiseFeatureFloorLocked(ctx context.Context) (components.Feat
 	if hasStore {
 		err := store.SaveFeatureFloor(ctx, minLevel)
 		if err != nil {
+			p.floorDirty.Store(true)
 			return floor, fmt.Errorf("failed to persist the cluster feature floor: %w", err)
 		}
 	}
@@ -94,6 +97,7 @@ func (p *Provider) raiseFeatureFloorLocked(ctx context.Context) (components.Feat
 	p.Mu.Lock()
 	p.featureFloor = minLevel
 	p.Mu.Unlock()
+	p.floorDirty.Store(false)
 
 	return minLevel, nil
 }
@@ -113,6 +117,7 @@ func (p *Provider) checkFeatureLevel(level components.FeatureLevel) error {
 // Caller must hold the Mu write lock
 func (p *Provider) ResetFeatureFloorLocked() {
 	p.featureFloor = 0
+	p.floorDirty.Store(false)
 
 	p.runtimesMu.Lock()
 	clear(p.runtimes)

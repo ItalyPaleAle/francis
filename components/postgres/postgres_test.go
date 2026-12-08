@@ -327,10 +327,11 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 
 		// Reset the cluster feature floor before inserting hosts
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-		_, err = tx.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET feature_floor = 0 WHERE cluster_config_id = 1")
+		_, err = tx.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET feature_floor = 0, feature_floor_dirty = false WHERE cluster_config_id = 1")
 		if err != nil {
 			return z, fmt.Errorf("reset feature floor: %w", err)
 		}
+		p.floorDirty.Store(false)
 
 		// Hosts
 		if len(spec.Hosts) > 0 {
@@ -1115,6 +1116,20 @@ func (p *PostgresProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID st
 		runtimeID, address, ttl.Milliseconds(),
 	)
 	return mapFeatureLevelError(err)
+}
+
+// DeleteLegacyHost implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) DeleteLegacyHost(ctx context.Context, hostID string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx, `DELETE FROM `+p.tablePrefix+`hosts WHERE host_id = $1`, hostID)
+	return err
+}
+
+// DeleteLegacyRuntime implements comptesting.LegacyReleaseWriter
+func (p *PostgresProvider) DeleteLegacyRuntime(ctx context.Context, runtimeID string, address string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := p.db.Exec(ctx, `DELETE FROM `+p.tablePrefix+`runtimes WHERE runtime_id = $1 AND runtime_address = $2`, runtimeID, address)
+	return err
 }
 
 func TestPostgresFeatureFloorRace(t *testing.T) {

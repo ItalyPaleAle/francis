@@ -26,6 +26,7 @@ import (
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/components/standalone/internal"
 	comptesting "github.com/italypaleale/francis/components/testing"
+	"github.com/italypaleale/francis/featurelevels"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/internal/testutil"
 )
@@ -2476,4 +2477,65 @@ func TestStandaloneRestoreRefusesWhileExternalRuntimeActive(t *testing.T) {
 
 	err = s2.Restore(t.Context(), bytes.NewReader(snap.Bytes()))
 	require.NoError(t, err)
+}
+
+type failingFeatureFloorStore struct {
+	internal.NoopPersistHook
+
+	fail  bool
+	saved components.FeatureLevel
+}
+
+func (f *failingFeatureFloorStore) SaveFeatureFloor(_ context.Context, floor components.FeatureLevel) error {
+	if f.fail {
+		return errors.New("simulated persist failure")
+	}
+	f.saved = floor
+	return nil
+}
+
+func TestStandaloneFeatureFloorRetriesFailedPersist(t *testing.T) {
+	hook := &failingFeatureFloorStore{}
+	p, err := internal.NewProvider(slog.New(slog.DiscardHandler), internal.ProviderOptions{
+		CleanupInterval: -1,
+		PersistHook:     hook,
+	}, components.NewProviderConfig())
+	require.NoError(t, err)
+	err = p.Init(t.Context())
+	require.NoError(t, err)
+
+	// Register a baseline host and a PQ host so the floor stays at 0
+	blocker, err := p.RegisterHost(t.Context(), components.RegisterHostReq{
+		Address:      "10.1.0.1:8080",
+		FeatureLevel: 0,
+	})
+	require.NoError(t, err)
+	survivor, err := p.RegisterHost(t.Context(), components.RegisterHostReq{
+		Address:      "10.1.0.2:8080",
+		FeatureLevel: featurelevels.PQ(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, components.FeatureLevel(0), survivor.FeatureFloor)
+
+	// Fail SaveFeatureFloor while unregistering the baseline host: UnregisterHost succeeds, and the floor stays at 0 until the retry succeeds
+	hook.fail = true
+	err = p.UnregisterHost(t.Context(), blocker.HostID, components.UnregisterHostOpts{})
+	require.NoError(t, err)
+
+	res, err := p.UpdateActorHost(t.Context(), survivor.HostID, components.UpdateActorHostReq{
+		UpdateLastHealthCheck: true,
+		ReturnFeatureFloor:    true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, components.FeatureLevel(0), res.FeatureFloor)
+
+	// Once persistence recovers, the next plain health check retries the failed raise and advances the floor
+	hook.fail = false
+	res, err = p.UpdateActorHost(t.Context(), survivor.HostID, components.UpdateActorHostReq{
+		UpdateLastHealthCheck: true,
+		ReturnFeatureFloor:    true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, featurelevels.PQ(), res.FeatureFloor)
+	require.Equal(t, featurelevels.PQ(), hook.saved)
 }

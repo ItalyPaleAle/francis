@@ -1,6 +1,7 @@
 package comptesting
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -410,5 +411,51 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 			FeatureLevel: featurelevels.PQ(),
 		})
 		require.NoError(t, err)
+	})
+
+	t.Run("clean shutdowns from older releases and failed post-write recomputations advance on the next check", func(t *testing.T) {
+		err := s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+
+		// A legacy host and legacy runtime are running when an upgraded host and upgraded runtime join
+		err = legacy.InsertLegacyHost(t.Context(), SpecHostH1, "10.9.0.1:1000")
+		require.NoError(t, err)
+		err = legacy.UpsertLegacyRuntime(t.Context(), "rt-legacy", "10.9.1.9:7000", 10*time.Minute)
+		require.NoError(t, err)
+
+		upgradedHost, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.2:1000", featurelevels.TrustPQ()))
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), upgradedHost.FeatureFloor)
+		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-upgraded", featurelevels.TrustPQ(), 10*time.Minute))
+
+		// The legacy host shuts down cleanly (deleting only its row): the legacy runtime still holds the floor, and the dirty flag is cleared once checked
+		err = legacy.DeleteLegacyHost(t.Context(), SpecHostH1)
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), healthCheck(t, upgradedHost.HostID, 0))
+
+		// Once the legacy runtime also deletes its row on shutdown, the next plain runtime renewal recomputes and raises the floor
+		err = legacy.DeleteLegacyRuntime(t.Context(), "rt-legacy", "10.9.1.9:7000")
+		require.NoError(t, err)
+		assert.Equal(t, featurelevels.TrustPQ(), renewRuntime(t, "rt-upgraded", featurelevels.TrustPQ(), 10*time.Minute))
+		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, upgradedHost.HostID, 0))
+
+		// If RaiseFeatureFloor fails after a level-changing write (simulated here with an already-canceled context on UnregisterHost), a later plain health check retries the recompute
+		err = s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+		blocker, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", 0))
+		require.NoError(t, err)
+		survivor, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.2:1000", featurelevels.PQ()))
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), survivor.FeatureFloor)
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = s.p.RaiseFeatureFloor(canceledCtx)
+		require.Error(t, err)
+
+		// Delete the blocker via the legacy path so only the failed RaiseFeatureFloor retry flag triggers the recompute on the next plain health check
+		err = legacy.DeleteLegacyHost(t.Context(), blocker.HostID)
+		require.NoError(t, err)
+		assert.Equal(t, featurelevels.PQ(), healthCheck(t, survivor.HostID, 0))
 	})
 }

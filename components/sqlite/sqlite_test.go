@@ -179,10 +179,11 @@ func (s *SQLiteProvider) Seed(ctx context.Context, spec comptesting.Spec) error 
 
 		// Reset the cluster feature floor before inserting hosts
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-		_, err = tx.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET feature_floor = 0 WHERE cluster_config_id = 1")
+		_, err = tx.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET feature_floor = 0, feature_floor_dirty = 0 WHERE cluster_config_id = 1")
 		if err != nil {
 			return z, fmt.Errorf("reset feature floor: %w", err)
 		}
+		s.floorDirty.Store(false)
 
 		// Hosts
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
@@ -1088,4 +1089,18 @@ func (s *SQLiteProvider) UpsertLegacyRuntime(ctx context.Context, runtimeID stri
 		runtimeID, address, now.UnixMilli(), now.Add(ttl).UnixMilli(),
 	)
 	return mapFeatureLevelError(err)
+}
+
+// DeleteLegacyHost implements comptesting.LegacyReleaseWriter
+func (s *SQLiteProvider) DeleteLegacyHost(ctx context.Context, hostID string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := s.db.ExecContext(ctx, `DELETE FROM `+s.tablePrefix+`hosts WHERE host_id = ?`, hostID)
+	return err
+}
+
+// DeleteLegacyRuntime implements comptesting.LegacyReleaseWriter
+func (s *SQLiteProvider) DeleteLegacyRuntime(ctx context.Context, runtimeID string, address string) error {
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, err := s.db.ExecContext(ctx, `DELETE FROM `+s.tablePrefix+`runtimes WHERE runtime_id = ? AND runtime_address = ?`, runtimeID, address)
+	return err
 }

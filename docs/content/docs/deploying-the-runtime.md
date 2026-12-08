@@ -198,7 +198,7 @@ The `dashboard` subcommand, which serves the [standalone dashboard](/docs/dashbo
 | `alarmsPollInterval` | How often the runtime polls for due alarms. Default `1500ms`. |
 | `alarmsLeaseDuration` | How long an alarm lease is held while executing. Default `20s`. |
 | `shutdownGracePeriod` | Grace period for a clean shutdown. Default `30s`. |
-| `forceLegacyCrypto` | Keep this runtime on Ed25519 credentials, holding the cluster at feature level 0 while the runtime is running. Use only during an upgrade when all nodes restart at once or an older remote worker is offline, then unset it. The runtime refuses to start once the cluster has switched to ML-DSA-87. Will be deprecated in a future release. See [Post-quantum credentials](/docs/security#post-quantum-credentials). Default `false`. |
+| `forceLegacyCrypto` | Keep this runtime on Ed25519 credentials, holding the cluster at feature level 0 while the runtime is running. Enable it during an upgrade while older nodes are offline or untracked, then unset it once all nodes are upgraded. The runtime refuses to start once the cluster has switched to ML-DSA-87. Will be deprecated in a future release. See [Post-quantum credentials](/docs/security#post-quantum-credentials) for when this is needed. Default `false`. |
 | `log.level` | `debug`, `info`, `warn`, or `error`. |
 | `log.json` | Log in structured JSON instead of text. Default `false`. |
 | `management.enabled` | Serve the [management REST API](/docs/management-api) and its [dashboard](/docs/dashboard). Default `false`, in which case no TCP port is opened. |
@@ -325,7 +325,7 @@ The [dashboard](/docs/dashboard) and [management API](/docs/management-api) repo
 | 1 | Trusts ML-DSA-87 roots. Once the floor reaches 1, members begin presenting ML-DSA-87 certificates. |
 | 2 | Presents ML-DSA-87 certificates. Once the floor reaches 2, Ed25519 credentials are retired. |
 
-See [Post-quantum credentials](/docs/security#post-quantum-credentials) for remote worker pinning requirements and how to hold the cluster at level 0 during an upgrade.
+See [Post-quantum credentials](/docs/security#post-quantum-credentials) for remote worker pinning requirements and when to hold the cluster at level 0 with `forceLegacyCrypto` during an upgrade.
 
 Downgrading after the floor has increased is not supported. Older runtimes and local hosts refuse to start when the floor exceeds the levels they support, and database writes from releases that predate feature levels are rejected once the floor is above 0.
 

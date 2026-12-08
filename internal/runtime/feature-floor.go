@@ -58,6 +58,8 @@ func (rt *Runtime) raiseFeatureFloor(ctx context.Context) (components.FeatureLev
 }
 
 // initFeatureFloor registers this replica's membership and synchronizes with the cluster feature floor before serving traffic
+// Every runtime registers membership regardless of whether the management API is enabled so its feature level counts toward the floor
+// Releases before feature levels only registered membership when management was enabled, so multi-replica upgrades with management disabled use forceLegacyCrypto until all older replicas are replaced
 func (rt *Runtime) initFeatureFloor(ctx context.Context) error {
 	address := rt.advertisedAddress(ctx)
 	reported := rt.featureLevel()

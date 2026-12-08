@@ -361,7 +361,7 @@ func (rc *runtimeClient) connectAndServe(ctx context.Context, addr string) (bool
 	// Halting can take longer than the health check deadline, and a registration that expired meanwhile would let other hosts activate actors that are still halting here
 	healthCtx, stopHealthChecks := context.WithCancel(session.Context())
 	defer stopHealthChecks()
-	go rc.runHealthChecks(healthCtx, session, healthDeadline)
+	go rc.runHealthChecks(healthCtx, serveCtx, session, healthDeadline)
 
 	// Renew the workload certificate before it expires, while the session is alive
 	go rc.runCertRenewal(serveCtx, rc.certNotAfter(resp.CertNotAfterMs))
@@ -918,6 +918,12 @@ func (rc *runtimeClient) runCertRenewal(ctx context.Context, notAfter time.Time)
 			continue
 		}
 		notAfter = newNotAfter
+
+		// Convert to ML-DSA-87 if the renewal response revealed that the cluster reached the TrustPQ level
+		session, _, _, _, _ := rc.sessionSnapshot()
+		if session != nil && rc.shouldConvert() {
+			rc.maybeConvert(ctx, session)
+		}
 	}
 }
 
@@ -985,12 +991,17 @@ func (rc *runtimeClient) followFeatureFloor(ctx context.Context, session *webtra
 	rc.maybeConvert(ctx, session)
 }
 
+// shouldConvert reports whether the host still holds an Ed25519 certificate and can convert it to ML-DSA-87 at the observed floor
+func (rc *runtimeClient) shouldConvert() bool {
+	if rc.cfg.forceLegacyCrypto || rc.cfg.floor.Get() < featurelevels.TrustPQ() {
+		return false
+	}
+	return rc.certAlgorithm() == ca.AlgorithmEd25519 && rc.cfg.trust.trustsMLDSA87()
+}
+
 // maybeConvert renews the host's Ed25519 certificate with an ML-DSA-87 key over the current v1 session once the cluster floor reaches the TrustPQ level, then reconnects with it
 func (rc *runtimeClient) maybeConvert(ctx context.Context, session *webtransport.Session) {
-	if rc.cfg.forceLegacyCrypto || rc.cfg.floor.Get() < featurelevels.TrustPQ() {
-		return
-	}
-	if rc.certAlgorithm() != ca.AlgorithmEd25519 || !rc.cfg.trust.trustsMLDSA87() {
+	if !rc.shouldConvert() {
 		return
 	}
 	if !rc.converting.CompareAndSwap(false, true) {
@@ -1012,7 +1023,8 @@ func (rc *runtimeClient) maybeConvert(ctx context.Context, session *webtransport
 }
 
 // runHealthChecks sends periodic health checks and closes the session after the retry policy is exhausted
-func (rc *runtimeClient) runHealthChecks(ctx context.Context, session *webtransport.Session, deadline time.Duration) {
+// convertCtx is canceled once the session starts draining or shutting down, so conversion never closes a draining session
+func (rc *runtimeClient) runHealthChecks(ctx context.Context, convertCtx context.Context, session *webtransport.Session, deadline time.Duration) {
 	// A missing deadline can only come from an incompatible runtime, so retain a safe fallback while reconnecting
 	if deadline <= time.Second {
 		deadline = components.DefaultHostHealthCheckDeadline
@@ -1054,6 +1066,9 @@ func (rc *runtimeClient) runHealthChecks(ctx context.Context, session *webtransp
 
 			if err == nil {
 				rc.noteHealthCheck()
+				if rc.shouldConvert() && convertCtx.Err() == nil {
+					go rc.maybeConvert(convertCtx, session)
+				}
 				continue
 			}
 

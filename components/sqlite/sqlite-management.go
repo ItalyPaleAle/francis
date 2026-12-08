@@ -810,12 +810,13 @@ func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.Reg
 	type registration struct {
 		renewal bool
 		floor   components.FeatureLevel
+		dirty   bool
 	}
 	reg, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (r registration, rErr error) {
 		queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
 
-		// A plain renewal of a live membership at the same address and a level no higher than before can't raise the floor
+		// A plain renewal of a live membership at the same address and a level no higher than before can't raise the floor unless a recomputation was already pending
 		// SQLite's RETURNING only sees the new row, so the previous one is read first
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		rErr = tx.QueryRowContext(queryCtx,
@@ -830,7 +831,10 @@ func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.Reg
 
 		// A single conditional upsert is race-free: SQLite serializes writers, and an existing row is only taken over when it has the same address (a renewal) or its lease expired
 		// A row held by another address with a live lease leaves the statement with no returned row
-		var floor int
+		var (
+			floor int
+			dirty int
+		)
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		rErr = tx.QueryRowContext(queryCtx,
 			`INSERT INTO `+s.tablePrefix+`runtimes (runtime_id, runtime_address, runtime_last_heartbeat, runtime_expires_at, runtime_feature_level)
@@ -843,15 +847,19 @@ func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.Reg
 			WHERE
 				runtime_address = excluded.runtime_address
 				OR runtime_expires_at < ?
-			RETURNING coalesce((SELECT feature_floor FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0)`,
+			RETURNING
+				coalesce((SELECT feature_floor FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0),
+				coalesce((SELECT feature_floor_dirty FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0)`,
 			req.RuntimeID, req.Address, now.UnixMilli(), now.Add(req.TTL).UnixMilli(), level, now.UnixMilli(),
-		).Scan(&floor)
+		).Scan(&floor, &dirty)
 		if errors.Is(rErr, sql.ErrNoRows) {
 			return r, components.ErrRuntimeIDInUse
 		} else if rErr != nil {
 			return r, fmt.Errorf("error registering runtime: %w", mapFeatureLevelError(rErr))
 		}
+
 		r.floor = components.FeatureLevel(floor)
+		r.dirty = dirty != 0
 
 		return r, nil
 	})
@@ -859,12 +867,12 @@ func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.Reg
 		return components.RegisterRuntimeRes{}, err
 	}
 	res := components.RegisterRuntimeRes{FeatureFloor: reg.floor}
-	if reg.renewal {
+	if reg.renewal && !reg.dirty && !s.floorDirty.Load() {
 		return res, nil
 	}
 
-	// A replica that joins or reports a higher level may raise the floor, for example as the first member of an empty cluster
-	// The membership is already recorded, so a failed recompute is only logged and the floor read with the write is returned
+	// A replica that joins, reports a higher level, or sees a pending recomputation may raise the floor
+	// The membership is already recorded, so a failed recompute is logged and retried on the next renewal or health check
 	floor, err := s.RaiseFeatureFloor(ctx)
 	if err != nil {
 		s.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after registering a runtime", slog.Any("error", err))

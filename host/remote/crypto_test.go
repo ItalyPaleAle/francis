@@ -208,6 +208,51 @@ func TestRemoteHostConvertsByRenewal(t *testing.T) {
 	assert.Equal(t, ca.AlgorithmMLDSA87, runtimeAlg)
 }
 
+func TestRemoteHostConvertsOnHealthCheckWhileRuntimeStaysUp(t *testing.T) {
+	prov := newTestProvider(t)
+	addrLegacy := freeUDPAddr(t)
+	addrUpgraded := freeUDPAddr(t)
+
+	// Start the legacy-held runtime first so the cluster floor stays at 0 when the upgraded runtime joins
+	stopLegacy := startCryptoRuntime(t, prov, addrLegacy, runtime.WithForceLegacyCrypto(true))
+	startCryptoRuntime(t, prov, addrUpgraded)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		runtimes, lErr := prov.ListRuntimes(t.Context())
+		assert.NoError(c, lErr)
+		assert.Len(c, runtimes, 2)
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// Connect the host only to the upgraded runtime, which presents Ed25519 while the floor is 0 and stays running for the whole test
+	rc := newPinnedClient(t, []string{addrUpgraded}, rootsPEM(t, ca.AlgorithmMLDSA87, ca.AlgorithmEd25519), false)
+	go func() {
+		_ = rc.Run(t.Context())
+	}()
+	select {
+	case <-rc.Ready():
+	case <-time.After(15 * time.Second):
+		t.Fatal("host did not connect to the runtime")
+	}
+	hostID := rc.HostID()
+	assert.Equal(t, ca.AlgorithmEd25519, rc.certAlgorithm())
+	assert.Equal(t, featurelevels.TrustPQ(), rc.featureLevel())
+	assert.Equal(t, featurelevels.TrustPQ(), hostLevel(t, prov, hostID))
+
+	// Stop the unrelated legacy runtime so the floor advances to 1 without dropping the host's connection to addrUpgraded
+	stopLegacy()
+
+	// The host must learn the new floor from its health check, convert its certificate by renewal, reconnect to addrUpgraded, and advance the cluster floor to 2
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, ca.AlgorithmMLDSA87, rc.certAlgorithm())
+		assert.Equal(c, hostID, rc.HostID())
+		assert.Equal(c, featurelevels.PQ(), hostLevel(t, prov, hostID))
+		assert.True(c, rc.cfg.trust.legacyRetired())
+	}, 20*time.Second, 50*time.Millisecond)
+
+	_, _, _, version, runtimeAlg := rc.sessionSnapshot()
+	assert.Equal(t, protocol.ProtocolVersionV2, version)
+	assert.Equal(t, ca.AlgorithmMLDSA87, runtimeAlg)
+}
+
 func TestRemoteHostLevels(t *testing.T) {
 	prov := newTestProvider(t)
 	addr := freeUDPAddr(t)

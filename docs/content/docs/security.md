@@ -83,8 +83,11 @@ A newly-created cluster has no legacy members, so it reaches level 2 as soon as 
 3. **Verify the migration.** The floor stays at 0 until all previous-release nodes, remote hosts without the ML-DSA-87 pin, and nodes with `forceLegacyCrypto` are gone. Once all live members are at level 1 or higher, the floor advances to 1, members switch their certificates, and the floor reaches 2.
 4. **Remove legacy configuration.** Remove the Ed25519 roots from remote hosts' pinned CA bundles and unset `forceLegacyCrypto` if used.
 
-Because the floor advances as soon as all live members are ready, any node that is offline during the migration must be upgraded (and pin the ML-DSA-87 root) before rejoining.  
-If you restart the entire cluster at once or have older remote workers that are temporarily offline, set `forceLegacyCrypto` on runtimes ([configuration](/docs/deploying-the-runtime#configuration-reference)) or local hosts (`local.WithForceLegacyCrypto(true)`) during the rollout, or `remote.WithForceLegacyCrypto(true)` on remote hosts.  
+Because the floor advances as soon as all live tracked members are ready, enable `forceLegacyCrypto` during the rollout whenever older nodes are offline or untracked, then unset it once all of them are upgraded:
+
+- **Multiple runtime replicas with `management.enabled: false` (the default):** Earlier releases only recorded runtime membership when the management API was enabled. Set `forceLegacyCrypto: true` on runtimes ([configuration](/docs/deploying-the-runtime#configuration-reference)) while rolling out the new runtime image so the floor stays at 0 until all previous-release replicas are replaced, then unset `forceLegacyCrypto` and roll the runtimes again.
+- **Full-cluster restarts or offline legacy workers:** Set `forceLegacyCrypto` on runtimes, local hosts (`local.WithForceLegacyCrypto(true)`), or remote hosts (`remote.WithForceLegacyCrypto(true)`) until every node is back online, upgraded, and pins the ML-DSA-87 root.
+
 Once the floor has reached 1, `forceLegacyCrypto` cannot roll it back: runtimes with it set refuse to start and hosts with it set are rejected. This option will be deprecated in a future release.
 
 ### After the switch

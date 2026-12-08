@@ -250,21 +250,39 @@ func (p *PostgresProvider) checkFeatureLevel(ctx context.Context, tx pgx.Tx, lev
 	return components.FeatureLevel(floor), nil
 }
 
-// readFeatureFloor reads the cluster feature floor without recomputing it, defaulting to the baseline level 0 if no row exists
-func (p *PostgresProvider) readFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+// readFeatureFloor reads the cluster feature floor and whether a recomputation is pending, defaulting to the baseline level 0 if no row exists
+func (p *PostgresProvider) readFeatureFloor(ctx context.Context) (components.FeatureLevel, bool, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
-	var floor int
+	var (
+		floor int
+		dirty bool
+	)
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	err := p.db.QueryRow(queryCtx,
-		`SELECT coalesce((SELECT feature_floor FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0)`,
-	).Scan(&floor)
-	if err != nil {
-		return 0, fmt.Errorf("error reading the cluster feature floor: %w", err)
+		`SELECT feature_floor, feature_floor_dirty
+		FROM `+p.tablePrefix+`cluster_config
+		WHERE cluster_config_id = 1`,
+	).Scan(&floor, &dirty)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	} else if err != nil {
+		return 0, false, fmt.Errorf("error reading the cluster feature floor: %w", err)
 	}
 
-	return components.FeatureLevel(floor), nil
+	return components.FeatureLevel(floor), dirty, nil
+}
+
+// markFeatureFloorDirty persists that a floor recomputation is pending so another replica or health check retries it if this process exits
+func (p *PostgresProvider) markFeatureFloorDirty(ctx context.Context) {
+	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.timeout)
+	defer cancel()
+
+	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	_, _ = p.db.Exec(queryCtx,
+		`UPDATE `+p.tablePrefix+`cluster_config SET feature_floor_dirty = true WHERE cluster_config_id = 1`,
+	)
 }
 
 // RaiseFeatureFloor recomputes and returns the cluster feature floor
@@ -279,8 +297,12 @@ func (p *PostgresProvider) RaiseFeatureFloor(ctx context.Context) (components.Fe
 		p.cfg.HostHealthCheckDeadline,
 	).Scan(&floor)
 	if err != nil {
+		p.floorDirty.Store(true)
+		p.markFeatureFloorDirty(ctx)
 		return 0, fmt.Errorf("error raising the cluster feature floor: %w", err)
 	}
+
+	p.floorDirty.Store(false)
 	return components.FeatureLevel(floor), nil
 }
 

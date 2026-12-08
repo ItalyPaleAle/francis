@@ -105,6 +105,7 @@ func (s *SQLiteProvider) RegisterHost(ctx context.Context, req components.Regist
 	if oErr != nil {
 		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", oErr)
 	}
+	s.floorDirty.Store(false)
 
 	return components.RegisterHostRes{
 		HostID:       hostID,
@@ -231,6 +232,7 @@ func (s *SQLiteProvider) reattachHost(ctx context.Context, req components.Regist
 	if oErr != nil {
 		return components.RegisterHostRes{}, fmt.Errorf("failed to register host: %w", oErr)
 	}
+	s.floorDirty.Store(false)
 
 	return components.RegisterHostRes{
 		HostID:       hostID,
@@ -266,32 +268,37 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 				s.log.WarnContext(ctx, "Failed to check whether the last health check is recent, retrying the update", slog.Any("error", err))
 			case ok && req.ReturnFeatureFloor:
 				// A recent committed health check makes another write unnecessary, but the caller still needs the floor
-				res.FeatureFloor, err = s.readFeatureFloor(ctx, s.db)
+				var dirty bool
+				res.FeatureFloor, dirty, err = s.readFeatureFloor(ctx, s.db)
 				if err != nil {
 					return res, fmt.Errorf("failed to read the cluster feature floor: %w", err)
 				}
-				return res, nil
+				return s.raiseFeatureFloorAfterHealthCheck(ctx, req, dirty, res), nil
 			case ok:
 				// A recent committed health check makes another write unnecessary
-				return res, nil
+				return s.raiseFeatureFloorAfterHealthCheck(ctx, req, false, res), nil
 			}
 		}
 
-		floor, err := s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, req.ReturnFeatureFloor, s.db)
+		floor, dirty, err := s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, req.ReturnFeatureFloor, s.db)
 		if err != nil {
 			return res, fmt.Errorf("failed to update last health check: %w", err)
 		}
 		res.FeatureFloor = floor
 
-		return s.raiseFeatureFloorAfterHealthCheck(ctx, req, res), nil
+		return s.raiseFeatureFloorAfterHealthCheck(ctx, req, dirty, res), nil
 	}
 
-	floor, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (floor components.FeatureLevel, rErr error) {
+	type healthCheckState struct {
+		floor components.FeatureLevel
+		dirty bool
+	}
+	hc, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (hc healthCheckState, rErr error) {
 		// Update the last health check if needed
 		if req.UpdateLastHealthCheck {
-			floor, rErr = s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, req.ReturnFeatureFloor, tx)
+			hc.floor, hc.dirty, rErr = s.updateActorHostLastHealthCheck(ctx, hostID, req.SessionID, req.FeatureLevel, req.ReturnFeatureFloor, tx)
 			if rErr != nil {
-				return 0, fmt.Errorf("failed to update last health check: %w", rErr)
+				return hc, fmt.Errorf("failed to update last health check: %w", rErr)
 			}
 		}
 
@@ -299,7 +306,7 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 		if req.Draining {
 			rErr = s.setActorHostDraining(ctx, hostID, req.SessionID, tx)
 			if rErr != nil {
-				return 0, fmt.Errorf("failed to mark host draining: %w", rErr)
+				return hc, fmt.Errorf("failed to mark host draining: %w", rErr)
 			}
 		}
 
@@ -327,48 +334,49 @@ func (s *SQLiteProvider) UpdateActorHost(ctx context.Context, hostID string, req
 					now-s.cfg.HostHealthCheckDeadline.Milliseconds(),
 				).Scan(&ok)
 				if rErr != nil {
-					return 0, fmt.Errorf("error checking host health: %w", rErr)
+					return hc, fmt.Errorf("error checking host health: %w", rErr)
 				}
 				if !ok {
 					if req.SessionID != "" {
-						return 0, s.updateHostMissError(ctx, tx, hostID, req.SessionID, now)
+						return hc, s.updateHostMissError(ctx, tx, hostID, req.SessionID, now)
 					}
 
 					// Host doesn't exist, or exists but is un-healthy
-					return 0, components.ErrHostUnregistered
+					return hc, components.ErrHostUnregistered
 				}
 			}
 
 			// Replace all supported actor types for the host
 			rErr = s.insertHostActorTypes(ctx, tx, hostID, req.ActorTypes, true)
 			if rErr != nil {
-				return 0, fmt.Errorf("error inserting supported actor types: %w", rErr)
+				return hc, fmt.Errorf("error inserting supported actor types: %w", rErr)
 			}
 		}
 
-		return floor, nil
+		return hc, nil
 	})
 	if err != nil {
 		return res, fmt.Errorf("failed to update host: %w", err)
 	}
-	res.FeatureFloor = floor
+	res.FeatureFloor = hc.floor
 
 	if !req.UpdateLastHealthCheck {
 		return res, nil
 	}
-	return s.raiseFeatureFloorAfterHealthCheck(ctx, req, res), nil
+	return s.raiseFeatureFloorAfterHealthCheck(ctx, req, hc.dirty, res), nil
 }
 
-// raiseFeatureFloorAfterHealthCheck recomputes the cluster feature floor after a committed health check that changed the host's level, which is the only time a health check can raise it
-// The health check already succeeded, so a failed recompute is only logged: the next registration, unregistration, or level change recomputes the floor again
-func (s *SQLiteProvider) raiseFeatureFloorAfterHealthCheck(ctx context.Context, req components.UpdateActorHostReq, res components.UpdateActorHostRes) components.UpdateActorHostRes {
-	if req.FeatureLevel <= 0 {
+// raiseFeatureFloorAfterHealthCheck recomputes the cluster feature floor after a committed health check that changed the host's level or saw a pending recomputation
+// Crashed members whose leases expire without unregistering are not polled here: they hold the stored floor until a member joins, unregisters, or reports a higher level
+// The health check already succeeded, so a failed recompute is logged and marked for retry on the next health check or membership renewal
+func (s *SQLiteProvider) raiseFeatureFloorAfterHealthCheck(ctx context.Context, req components.UpdateActorHostReq, dirty bool, res components.UpdateActorHostRes) components.UpdateActorHostRes {
+	if req.FeatureLevel <= 0 && !dirty && !s.floorDirty.Load() {
 		return res
 	}
 
 	floor, err := s.RaiseFeatureFloor(ctx)
 	if err != nil {
-		s.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after a host's feature level changed", slog.Any("error", err))
+		s.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after a host health check", slog.Any("error", err))
 		return res
 	}
 	if req.ReturnFeatureFloor {
@@ -414,8 +422,8 @@ func (s *SQLiteProvider) actorHostHealthCheckedWithin(ctx context.Context, hostI
 }
 
 // updateActorHostLastHealthCheck updates a host's health check timestamp and, when level is above the baseline level 0, its feature level
-// When returnFloor is true, the same statement also reads the cluster feature floor and returns it
-func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, level components.FeatureLevel, returnFloor bool, db querier) (components.FeatureLevel, error) {
+// When returnFloor is true, the same statement also reads the cluster feature floor and whether a recomputation is pending
+func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hostID string, sessionID string, level components.FeatureLevel, returnFloor bool, db querier) (components.FeatureLevel, bool, error) {
 	now := s.clock.Now().UnixMilli()
 
 	var levelArg sql.NullInt64
@@ -424,14 +432,17 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 	}
 
 	// Read the floor only when the caller asked for it, so callers already at the latest level don't pay for the lookup
-	floorExpr := "0"
+	returningExpr := "0, 0"
 	if returnFloor {
-		floorExpr = `coalesce((SELECT feature_floor FROM ` + s.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0)`
+		returningExpr = `coalesce((SELECT feature_floor FROM ` + s.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0), coalesce((SELECT feature_floor_dirty FROM ` + s.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0)`
 	}
 
 	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	var floor int
+	var (
+		floor int
+		dirty int
+	)
 	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
 	err := db.
 		QueryRowContext(queryCtx,
@@ -448,7 +459,7 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 				WHERE cluster_config_id = 1
 					AND exclusive_expires_at >= ?
 			)
-		RETURNING `+floorExpr,
+		RETURNING `+returningExpr,
 			now,
 			levelArg,
 			hostID,
@@ -457,22 +468,22 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 			now-s.cfg.HostHealthCheckDeadline.Milliseconds(),
 			now,
 		).
-		Scan(&floor)
+		Scan(&floor, &dirty)
 
 	// No returned row means no row was updated
 	// Because we added a check for the last health check, if the host hadn't been updated in too long, it may have been considered unhealthy already
 	// A live exclusive-access lease also blocks the update, which is how a locked cluster evicts running hosts: the failed health check surfaces as ErrHostUnregistered and the host shuts down
 	if errors.Is(err, sql.ErrNoRows) {
 		if sessionID != "" {
-			return 0, s.updateHostMissError(ctx, db, hostID, sessionID, now)
+			return 0, false, s.updateHostMissError(ctx, db, hostID, sessionID, now)
 		}
 
-		return 0, components.ErrHostUnregistered
+		return 0, false, components.ErrHostUnregistered
 	} else if err != nil {
-		return 0, fmt.Errorf("error executing query: %w", mapFeatureLevelError(err))
+		return 0, false, fmt.Errorf("error executing query: %w", mapFeatureLevelError(err))
 	}
 
-	return components.FeatureLevel(floor), nil
+	return components.FeatureLevel(floor), dirty != 0, nil
 }
 
 // setActorHostDraining marks a registered, healthy host as draining

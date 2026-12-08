@@ -800,10 +800,11 @@ func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.R
 	// A single conditional upsert is race-free: an existing row is only taken over when it has the same address (a renewal) or its lease expired
 	// A row held by another address with a live lease leaves the statement with nothing to return
 	// The previous CTE sees the row as it was before the upsert, since every part of the statement shares one snapshot
-	// A plain renewal of a live membership at the same address and a level no higher than before can't raise the floor
+	// A plain renewal of a live membership at the same address and a level no higher than before can't raise the floor unless a recomputation was already pending
 	var (
 		renewal bool
 		floor   int
+		dirty   bool
 	)
 	// #nosec G202 -- the only concatenated values are the static table prefix and static expressions, not user input
 	err := p.db.QueryRow(queryCtx,
@@ -827,21 +828,22 @@ func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.R
 				SELECT runtime_address = $2 AND runtime_expires_at >= `+nowMsExpr+` AND coalesce(runtime_feature_level, 0) >= $4
 				FROM previous
 			), false),
-			coalesce((SELECT feature_floor FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0)`,
+			coalesce((SELECT feature_floor FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0),
+			coalesce((SELECT feature_floor_dirty FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), false)`,
 		req.RuntimeID, req.Address, req.TTL.Milliseconds(), int(req.FeatureLevel.Normalize()),
-	).Scan(&renewal, &floor)
+	).Scan(&renewal, &floor, &dirty)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return components.RegisterRuntimeRes{}, components.ErrRuntimeIDInUse
 	} else if err != nil {
 		return components.RegisterRuntimeRes{}, fmt.Errorf("error registering runtime: %w", mapFeatureLevelError(err))
 	}
 	res := components.RegisterRuntimeRes{FeatureFloor: components.FeatureLevel(floor)}
-	if renewal {
+	if renewal && !dirty && !p.floorDirty.Load() {
 		return res, nil
 	}
 
-	// A replica that joins or reports a higher level may raise the floor, for example as the first member of an empty cluster
-	// The membership is already recorded, so a failed recompute is only logged and the floor read with the write is returned
+	// A replica that joins, reports a higher level, or sees a pending recomputation may raise the floor
+	// The membership is already recorded, so a failed recompute is logged and retried on the next renewal or health check
 	raised, err := p.RaiseFeatureFloor(ctx)
 	if err != nil {
 		p.log.WarnContext(ctx, "Failed to recompute the cluster feature floor after registering a runtime", slog.Any("error", err))
