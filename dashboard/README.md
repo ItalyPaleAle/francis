@@ -42,6 +42,10 @@ The runtime serves the same build in both modes: at `/` on the management listen
 
 The hosted dashboard at [my.gofrancis.dev](https://my.gofrancis.dev) is the standalone dashboard, built as a PWA and deployed on Vercel. The browser connects to the runtimes directly, so each runtime must list `https://my.gofrancis.dev` in its `management.allowedOrigins` setting.
 
+The [Deploy dashboard](../.github/workflows/dashboard.yaml) workflow deploys to production when a release tag is pushed (excluding pre-releases), keeping the hosted dashboard in sync with released runtime APIs.
+
+For manual deployments, run the workflow from `main` in the Actions tab and select the target ref and Vercel environment (`production` for `main` only, `preview`, or a custom environment).
+
 ```sh
 # Build into dist-hosted/, which the runtime never embeds
 pnpm run build:hosted

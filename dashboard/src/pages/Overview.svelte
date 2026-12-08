@@ -70,11 +70,14 @@ const workflowNames = $derived(Object.keys(summary.data?.workflows ?? {}).sort()
             {:else}
                 <Stat label="Runtime replicas" value="—">Hosts embed the provider</Stat>
             {/if}
-            {@const below = formatHostsBelowLevel(s.featureLevels.hostLevels, s.featureLevels.latest)}
-            {#if below}
-                <Stat label="Feature floor" value={String(s.featureLevels.floor)}>{below}</Stat>
-            {:else}
-                <Stat label="Feature floor" value={String(s.featureLevels.floor)} />
+            <!-- Omitted by runtimes released before v0.4.0 -->
+            {#if s.featureLevels}
+                {@const below = formatHostsBelowLevel(s.featureLevels.hostLevels, s.featureLevels.latest)}
+                {#if below}
+                    <Stat label="Feature floor" value={String(s.featureLevels.floor)}>{below}</Stat>
+                {:else}
+                    <Stat label="Feature floor" value={String(s.featureLevels.floor)} />
+                {/if}
             {/if}
             <Stat label="Placements" value={formatCount(s.placements)} href={links.placements()} />
             <Stat

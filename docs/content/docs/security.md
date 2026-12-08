@@ -74,16 +74,16 @@ When the floor reaches **1**, every member trusts ML-DSA-87 and begins presentin
 
 Once all live members present ML-DSA-87, the floor reaches **2** and Ed25519 is retired: members drop the Ed25519 roots from their trust pools, close any remaining Ed25519 sessions, and reject Ed25519 certificates. Only level 2 members can join from that point on.
 
-A newly-created cluster has no legacy members, so it reaches level 2 as soon as its first runtime or local host starts.
+A new cluster has no legacy members and reaches level 2 immediately; clusters that have had a level 0 member wait 1 minute at each step before raising the floor.
 
 ### Upgrading a cluster
 
 1. **Generate the new pin.** Run `print-ca` and distribute the ML-DSA-87 root certificate along with the existing Ed25519 root.
 2. **Roll out the upgrade.** Upgrade runtimes, local and remote hosts, and healthcheck probes, and include the ML-DSA-87 root in every remote host's pinned CA. Runtimes, local hosts, and `francis healthcheck` derive both roots from the PSKs automatically.
-3. **Verify the migration.** The floor stays at 0 until all previous-release nodes, remote hosts without the ML-DSA-87 pin, and nodes with `forceLegacyCrypto` are gone. Once all live members are at level 1 or higher, the floor advances to 1, members switch their certificates, and the floor reaches 2.
+3. **Verify the migration.** The floor stays at 0 until all previous-release nodes, remote hosts without the ML-DSA-87 pin, and nodes with `forceLegacyCrypto` are gone. Once all live members remain at level 1 or higher for 1 minute, the floor advances to 1, members switch certificates, and 1 minute later the floor reaches 2.
 4. **Remove legacy configuration.** Remove the Ed25519 roots from remote hosts' pinned CA bundles and unset `forceLegacyCrypto` if used.
 
-Because the floor advances as soon as all live tracked members are ready, enable `forceLegacyCrypto` during the rollout whenever older nodes are offline or untracked, then unset it once all of them are upgraded:
+Because the floor advances 1 minute after all live tracked members are ready, enable `forceLegacyCrypto` during the rollout whenever older nodes are offline for longer than a minute or untracked, then unset it once all of them are upgraded:
 
 - **Multiple runtime replicas with `management.enabled: false` (the default):** Earlier releases only recorded runtime membership when the management API was enabled. Set `forceLegacyCrypto: true` on runtimes ([configuration](/docs/deploying-the-runtime#configuration-reference)) while rolling out the new runtime image so the floor stays at 0 until all previous-release replicas are replaced, then unset `forceLegacyCrypto` and roll the runtimes again.
 - **Full-cluster restarts or offline legacy workers:** Set `forceLegacyCrypto` on runtimes, local hosts (`local.WithForceLegacyCrypto(true)`), or remote hosts (`remote.WithForceLegacyCrypto(true)`) until every node is back online, upgraded, and pins the ML-DSA-87 root.

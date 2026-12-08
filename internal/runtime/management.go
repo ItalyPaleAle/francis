@@ -46,7 +46,7 @@ func (rt *Runtime) membershipAddress(ctx context.Context) string {
 	address, err := advertiseFromBind(rt.bind, netutils.GetHostAddress)
 	if err != nil {
 		rt.log.WarnContext(ctx,
-			"Failed to detect the address to advertise to other runtime replicas; falling back to the bind address",
+			"Failed to detect the address to advertise to other runtime replicas - falling back to the bind address",
 			slog.String("bind", rt.bind),
 			slog.Any("error", err),
 		)
@@ -123,14 +123,26 @@ func isUnspecifiedAddress(address string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
-// advertisedAddress returns the address this replica records with its membership
-// A replica without the management API doesn't serve the peer endpoint, so it records no address and other replicas know they can't reach its hosts through it
+// unroutableAddressPrefix marks membership addresses of replicas with the management API disabled
+// Including a per-process suffix prevents two replicas configured with the same runtime ID from sharing a membership lease
+const unroutableAddressPrefix = "unroutable:"
+
+// advertisedAddress returns the address recorded in this replica's membership lease
+// Replicas without the management API record unroutableAddress because they do not serve a peer endpoint
 func (rt *Runtime) advertisedAddress(ctx context.Context) string {
 	if rt.management == nil {
-		return ""
+		return rt.unroutableAddress
 	}
 
 	return rt.membershipAddress(ctx)
+}
+
+// peerAddress returns the dialable peer endpoint for a membership address, or empty if unroutable
+func peerAddress(membershipAddress string) string {
+	if strings.HasPrefix(membershipAddress, unroutableAddressPrefix) {
+		return ""
+	}
+	return membershipAddress
 }
 
 // registerMembership records or renews this replica's membership lease, with the feature level it currently reports, and returns the cluster feature floor
@@ -154,12 +166,12 @@ func (rt *Runtime) registerMembership(ctx context.Context, address string) (comp
 // A runtime ID held by another live replica is logged and retried rather than stopping the runtime, since the other replica may be a previous process that has not expired yet
 func (rt *Runtime) runMembership(ctx context.Context) error {
 	address := rt.advertisedAddress(ctx)
-	if address != "" {
+	if peerAddress(address) != "" {
 		rt.log.InfoContext(ctx, "Advertising runtime address to other replicas", slog.String("address", address))
 	}
 
 	// An unspecified address only matters once another replica needs to reach this one, so it is reported once another replica is seen
-	warnUnreachable := address != "" && isUnspecifiedAddress(address)
+	warnUnreachable := peerAddress(address) != "" && isUnspecifiedAddress(address)
 
 	register := func() {
 		floor, err := rt.registerMembership(ctx, address)
@@ -170,7 +182,7 @@ func (rt *Runtime) runMembership(ctx context.Context) error {
 		switch {
 		case errors.Is(err, components.ErrRuntimeIDInUse):
 			rt.log.ErrorContext(ctx,
-				"Runtime ID is in use by another replica with a different address; every replica must have a unique runtime ID",
+				"Runtime ID is in use by another replica, or by a previous process of this one until its membership expires - every replica must have a unique runtime ID",
 				slog.String("runtimeId", rt.runtimeID),
 				slog.String("address", address),
 			)
@@ -182,7 +194,7 @@ func (rt *Runtime) runMembership(ctx context.Context) error {
 			runtimes, lErr := rt.provider.ListRuntimes(lCtx)
 			cancel()
 			if lErr == nil && len(runtimes) > 1 {
-				rt.log.WarnContext(ctx, "Other runtime replicas can't reach this one at the address it advertises, so management requests for its hosts fail on them; set the advertise address to an address they can dial", slog.String("address", address))
+				rt.log.WarnContext(ctx, "Other runtime replicas can't reach this one at the address it advertises, so management requests for its hosts fail on them - set the advertise address to an address they can dial", slog.String("address", address))
 				warnUnreachable = false
 			}
 		}

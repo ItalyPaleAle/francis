@@ -154,7 +154,7 @@ func (b *managementBackend) runtimeAddresses(ctx context.Context) (map[string]st
 
 	res := make(map[string]string, len(runtimes))
 	for _, r := range runtimes {
-		res[r.RuntimeID] = r.Address
+		res[r.RuntimeID] = peerAddress(r.Address)
 	}
 	return res, nil
 }
@@ -272,6 +272,7 @@ func (b *managementBackend) Runtimes(ctx context.Context) ([]management.RuntimeS
 	res := make([]management.RuntimeStatus, len(runtimes))
 	var wg sync.WaitGroup
 	for i, r := range runtimes {
+		r.Address = peerAddress(r.Address)
 		res[i].RuntimeInfo = r
 
 		// This replica counts its own sessions
@@ -282,7 +283,7 @@ func (b *managementBackend) Runtimes(ctx context.Context) ([]management.RuntimeS
 			continue
 		}
 
-		// A replica without the management API registers no address, so it can't be asked about its sessions
+		// A replica without the management API has no peer address, so it can't be asked about its sessions
 		if r.Address == "" {
 			res[i].Error = "the replica doesn't serve the management API, so its host sessions can't be listed"
 			continue

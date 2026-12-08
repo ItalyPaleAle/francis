@@ -28,7 +28,7 @@ func TestClusterSummaryCounts(t *testing.T) {
 	// expectEmptyCluster sets up a cluster with no lease, runtimes, or hosts, so only the counts are read
 	expectEmptyCluster := func(ts *testServer) {
 		ts.provider.EXPECT().GetExclusiveLease(mock.Anything).Return(components.ExclusiveLeaseInfo{}, nil)
-		ts.provider.EXPECT().RaiseFeatureFloor(mock.Anything).Return(featurelevels.TrustPQ(), nil)
+		ts.provider.EXPECT().GetFeatureFloor(mock.Anything).Return(featurelevels.TrustPQ(), nil)
 		ts.provider.EXPECT().ListHostDetails(mock.Anything, mock.Anything).Return(components.ListHostDetailsRes{}, nil)
 	}
 

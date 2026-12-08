@@ -62,6 +62,8 @@ type Runtime struct {
 	serverCertNotAfter atomic.Int64
 	// runtimeID identifies this runtime in its server certificate
 	runtimeID string
+	// unroutableAddress is the unique per-process membership token used when the management API is disabled, preventing duplicate runtime IDs from sharing a lease
+	unroutableAddress string
 	// workloadCertTTL is the lifetime of issued host workload certificates
 	workloadCertTTL time.Duration
 	// bootstrapMethod is the cluster-wide host bootstrap method, either "psk" or "jwt"
@@ -206,6 +208,7 @@ func NewRuntime(provider components.ActorProvider, opts ...RuntimeOption) (*Runt
 		membershipNow:           make(chan struct{}, 1),
 		certHolder:              certHolder,
 		runtimeID:               runtimeID,
+		unroutableAddress:       unroutableAddressPrefix + runtimeID + ":" + uuid.NewV4().String(),
 		workloadCertTTL:         options.workloadCertTTL,
 		bootstrapMethod:         bootstrapMethod,
 		bootstrapPSK:            bootstrapPSK,

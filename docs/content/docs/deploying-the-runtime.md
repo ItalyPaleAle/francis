@@ -304,7 +304,7 @@ The [Helm chart](#kubernetes-helm) does this for you, using each pod's DNS name 
 For forwarding to work:
 
 - Make sure replicas can reach each other on that address over UDP. If you use Kubernetes NetworkPolicies or firewall rules, allow traffic between the runtime pods on the runtime's UDP port.
-- If you set `runtimeId`, give each replica a distinct one, for example with `FRANCIS_RUNTIME_ID`. A replica can't register with a runtime ID that another live replica holds with a different advertised address. Without a `runtimeId`, each replica picks a random one on every start.
+- If you set `runtimeId`, give each replica a unique value (for example with `FRANCIS_RUNTIME_ID`). A replica cannot register an ID already held by another live replica and logs errors until that lease expires. If unset, each replica generates a random ID on startup.
 
 ## Upgrading and feature levels
 
@@ -312,6 +312,7 @@ Changes that require support from every node in the cluster, such as a new certi
 
 - Every runtime and host reports the highest feature level it currently supports. Nodes from releases before feature levels were introduced count as level 0.
 - The cluster tracks the lowest level among live members as its _feature floor_. The floor only increases.
+- In clusters that have had a level 0 member (such as clusters upgraded from an earlier release), the floor advances only after all live members have reported the new level for at least 1 minute. New clusters advance immediately.
 - Once the floor reaches level `N`, features for that level are enabled cluster-wide and nodes below level `N` can no longer join.
 
 The floor advances automatically once all live members report a higher level.  

@@ -100,6 +100,12 @@ func (c *hostConn) close(code webtransport.SessionErrorCode, msg string) {
 	_ = c.session.CloseWithError(code, msg)
 }
 
+// usesLegacyCredentials reports whether the session uses protocol v1 or an Ed25519 client certificate
+// Bootstrapped v2 sessions present no client certificate and receive an ML-DSA-87 workload certificate, so they remain open when Ed25519 is retired
+func (c *hostConn) usesLegacyCredentials() bool {
+	return c.protocolVersion < protocol.ProtocolVersionV2 || c.peerAlgorithm == ca.AlgorithmEd25519
+}
+
 // setActorTypes replaces the host's advertised actor type configuration with an immutable snapshot
 func (c *hostConn) setActorTypes(types []protocol.ActorHostType) {
 	c.actorTypes.Store(&types)

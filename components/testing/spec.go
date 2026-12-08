@@ -264,6 +264,7 @@ func GetProviderConfig() components.ProviderConfig {
 		AlarmsLeaseDuration:       1 * time.Minute,
 		AlarmsFetchAheadInterval:  30 * time.Second,
 		AlarmsFetchAheadBatchSize: 24,
+		FeatureFloorSettleTime:    10 * time.Second,
 	}
 }
 

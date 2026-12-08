@@ -125,8 +125,7 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 		res.ExclusiveLease = &exclusiveLeaseJSON{Owner: lease.Owner, ExpiresAt: lease.ExpiresAt.UTC()}
 	}
 
-	// Read the feature floor, which recomputing never lowers
-	floor, err := provider.RaiseFeatureFloor(ctx)
+	floor, err := provider.GetFeatureFloor(ctx)
 	if err != nil {
 		return s.fail(r, "failed to read the cluster feature floor", err)
 	}

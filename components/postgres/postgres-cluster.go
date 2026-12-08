@@ -240,9 +240,10 @@ func (p *PostgresProvider) checkFeatureLevel(ctx context.Context, tx pgx.Tx, lev
 	var floor int
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	err := tx.QueryRow(queryCtx,
-		`SELECT `+p.tablePrefix+`check_feature_level_v1($1, $2::interval)`,
+		`SELECT `+p.tablePrefix+`check_feature_level_v1($1, $2::interval, $3::interval)`,
 		int(level.Normalize()),
 		p.cfg.HostHealthCheckDeadline,
+		p.cfg.FeatureFloorSettle(),
 	).Scan(&floor)
 	if err != nil {
 		return 0, mapFeatureLevelError(err)
@@ -250,7 +251,7 @@ func (p *PostgresProvider) checkFeatureLevel(ctx context.Context, tx pgx.Tx, lev
 	return components.FeatureLevel(floor), nil
 }
 
-// readFeatureFloor reads the cluster feature floor and whether a recomputation is pending, defaulting to the baseline level 0 if no row exists
+// readFeatureFloor reads the cluster feature floor and whether a recomputation is due, defaulting to level 0 if no row exists
 func (p *PostgresProvider) readFeatureFloor(ctx context.Context) (components.FeatureLevel, bool, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
@@ -259,11 +260,12 @@ func (p *PostgresProvider) readFeatureFloor(ctx context.Context) (components.Fea
 		floor int
 		dirty bool
 	)
-	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
+	// #nosec G202 -- the only concatenated values are the static table prefix and a static expression, not user input
 	err := p.db.QueryRow(queryCtx,
-		`SELECT feature_floor, feature_floor_dirty
+		`SELECT feature_floor, `+featureFloorDueCondition("$1")+`
 		FROM `+p.tablePrefix+`cluster_config
 		WHERE cluster_config_id = 1`,
+		p.cfg.FeatureFloorSettle(),
 	).Scan(&floor, &dirty)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
@@ -272,6 +274,16 @@ func (p *PostgresProvider) readFeatureFloor(ctx context.Context) (components.Fea
 	}
 
 	return components.FeatureLevel(floor), dirty, nil
+}
+
+// featureFloorDueCondition returns a SQL predicate that is true when the floor is dirty or a pending raise has settled
+func featureFloorDueCondition(settleParam string) string {
+	return `(feature_floor_dirty OR (feature_floor_pending > feature_floor AND feature_floor_pending_since <= (now() AT TIME ZONE 'utc') - ` + settleParam + `::interval))`
+}
+
+// featureFloorDueExpr wraps featureFloorDueCondition as a scalar subquery for RETURNING clauses
+func (p *PostgresProvider) featureFloorDueExpr(settleParam string) string {
+	return `coalesce((SELECT ` + featureFloorDueCondition(settleParam) + ` FROM ` + p.tablePrefix + `cluster_config WHERE cluster_config_id = 1), false)`
 }
 
 // markFeatureFloorDirty persists that a floor recomputation is pending so another replica or health check retries it if this process exits
@@ -285,6 +297,12 @@ func (p *PostgresProvider) markFeatureFloorDirty(ctx context.Context) {
 	)
 }
 
+// GetFeatureFloor implements components.ManagementProvider
+func (p *PostgresProvider) GetFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	floor, _, err := p.readFeatureFloor(ctx)
+	return floor, err
+}
+
 // RaiseFeatureFloor recomputes and returns the cluster feature floor
 func (p *PostgresProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -293,8 +311,9 @@ func (p *PostgresProvider) RaiseFeatureFloor(ctx context.Context) (components.Fe
 	var floor int
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	err := p.db.QueryRow(queryCtx,
-		`SELECT `+p.tablePrefix+`raise_feature_floor_v1($1::interval)`,
+		`SELECT `+p.tablePrefix+`raise_feature_floor_v1($1::interval, $2::interval)`,
 		p.cfg.HostHealthCheckDeadline,
+		p.cfg.FeatureFloorSettle(),
 	).Scan(&floor)
 	if err != nil {
 		p.floorDirty.Store(true)

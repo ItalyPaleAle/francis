@@ -56,7 +56,8 @@ export interface ClusterSummary {
     exclusiveLease: { owner: string; expiresAt: string } | null
     runtimes: number | null
     hosts: { total: number; connected: number; draining: number; unreachable: number }
-    featureLevels: ClusterFeatureLevels
+    // Added in v0.4.0
+    featureLevels?: ClusterFeatureLevels
     placements: number
     activations: { live: number; partial: boolean; errors: HostError[] }
     jobs: Record<string, BoundedCount>
@@ -67,7 +68,8 @@ export interface ClusterSummary {
 export interface Runtime {
     runtimeId: string
     address: string
-    featureLevel: FeatureLevel
+    // Added in v0.4.0
+    featureLevel?: FeatureLevel
     self: boolean
     connectedHosts: number | null
     error?: string
@@ -104,7 +106,8 @@ export interface Host {
     lastHealthCheck: string
     actorTypeCount: number
     placementCount: number
-    featureLevel: FeatureLevel
+    // Added in v0.4.0
+    featureLevel?: FeatureLevel
 }
 
 export interface Capacity {

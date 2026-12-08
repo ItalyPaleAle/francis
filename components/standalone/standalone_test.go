@@ -2482,15 +2482,17 @@ func TestStandaloneRestoreRefusesWhileExternalRuntimeActive(t *testing.T) {
 type failingFeatureFloorStore struct {
 	internal.NoopPersistHook
 
-	fail  bool
-	saved components.FeatureLevel
+	fail        bool
+	saved       components.FeatureLevel
+	savedLegacy bool
 }
 
-func (f *failingFeatureFloorStore) SaveFeatureFloor(_ context.Context, floor components.FeatureLevel) error {
+func (f *failingFeatureFloorStore) SaveFeatureFloor(_ context.Context, floor components.FeatureLevel, legacy bool) error {
 	if f.fail {
 		return errors.New("simulated persist failure")
 	}
 	f.saved = floor
+	f.savedLegacy = legacy
 	return nil
 }
 
@@ -2504,10 +2506,11 @@ func TestStandaloneFeatureFloorRetriesFailedPersist(t *testing.T) {
 	err = p.Init(t.Context())
 	require.NoError(t, err)
 
-	// Register a baseline host and a PQ host so the floor stays at 0
+	// Register a TrustPQ host and a PQ host so the floor stays at 1
+	// Neither is at level 0, so raises aren't held for the settle time
 	blocker, err := p.RegisterHost(t.Context(), components.RegisterHostReq{
 		Address:      "10.1.0.1:8080",
-		FeatureLevel: 0,
+		FeatureLevel: featurelevels.TrustPQ(),
 	})
 	require.NoError(t, err)
 	survivor, err := p.RegisterHost(t.Context(), components.RegisterHostReq{
@@ -2515,9 +2518,9 @@ func TestStandaloneFeatureFloorRetriesFailedPersist(t *testing.T) {
 		FeatureLevel: featurelevels.PQ(),
 	})
 	require.NoError(t, err)
-	require.Equal(t, components.FeatureLevel(0), survivor.FeatureFloor)
+	require.Equal(t, featurelevels.TrustPQ(), survivor.FeatureFloor)
 
-	// Fail SaveFeatureFloor while unregistering the baseline host: UnregisterHost succeeds, and the floor stays at 0 until the retry succeeds
+	// Fail SaveFeatureFloor while unregistering the TrustPQ host: UnregisterHost succeeds, and the floor stays at 1 until the retry succeeds
 	hook.fail = true
 	err = p.UnregisterHost(t.Context(), blocker.HostID, components.UnregisterHostOpts{})
 	require.NoError(t, err)
@@ -2527,7 +2530,7 @@ func TestStandaloneFeatureFloorRetriesFailedPersist(t *testing.T) {
 		ReturnFeatureFloor:    true,
 	})
 	require.NoError(t, err)
-	require.Equal(t, components.FeatureLevel(0), res.FeatureFloor)
+	require.Equal(t, featurelevels.TrustPQ(), res.FeatureFloor)
 
 	// Once persistence recovers, the next plain health check retries the failed raise and advances the floor
 	hook.fail = false
@@ -2538,4 +2541,32 @@ func TestStandaloneFeatureFloorRetriesFailedPersist(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, featurelevels.PQ(), res.FeatureFloor)
 	require.Equal(t, featurelevels.PQ(), hook.saved)
+	require.False(t, hook.savedLegacy)
+}
+
+func TestStandaloneFeatureFloorPersistsLegacyFlag(t *testing.T) {
+	hook := &failingFeatureFloorStore{}
+	p, err := internal.NewProvider(slog.New(slog.DiscardHandler), internal.ProviderOptions{
+		CleanupInterval: -1,
+		PersistHook:     hook,
+	}, components.NewProviderConfig())
+	require.NoError(t, err)
+	err = p.Init(t.Context())
+	require.NoError(t, err)
+
+	// Registering a level 0 host immediately persists the legacy flag
+	_, err = p.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.1.0.1:8080", FeatureLevel: 0})
+	require.NoError(t, err)
+	require.True(t, hook.savedLegacy)
+	require.Equal(t, components.FeatureLevel(0), hook.saved)
+
+	// Restoring the legacy flag holds raises for the settle time even with no live level 0 member
+	restarted, err := internal.NewProvider(slog.New(slog.DiscardHandler), internal.ProviderOptions{CleanupInterval: -1}, components.NewProviderConfig())
+	require.NoError(t, err)
+	err = restarted.Init(t.Context())
+	require.NoError(t, err)
+	restarted.SetFeatureFloor(hook.saved, hook.savedLegacy)
+	res, err := restarted.RegisterHost(t.Context(), components.RegisterHostReq{Address: "10.1.0.2:8080", FeatureLevel: featurelevels.PQ()})
+	require.NoError(t, err)
+	require.Equal(t, components.FeatureLevel(0), res.FeatureFloor)
 }

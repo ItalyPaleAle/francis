@@ -17,6 +17,7 @@ const (
 	DefaultAlarmsLeaseDuration       = 20 * time.Second
 	DefaultAlarmsFetchAheadInterval  = 2500 * time.Millisecond
 	DefaultAlarmsFetchAheadBatchSize = 25
+	DefaultFeatureFloorSettleTime    = time.Minute
 
 	// DefaultListStatesLimit is the number of actor states returned by ListStates when the request does not specify a limit
 	DefaultListStatesLimit = 100
@@ -46,14 +47,14 @@ type ActorProvider interface {
 	RegisterHost(ctx context.Context, req RegisterHostReq) (RegisterHostRes, error)
 
 	// UpdateActorHost updates the properties for an actor host
-	// If the host doesn't exist, returns ErrHostUnregistered.
-	// A health check that changes the host's feature level also recomputes the cluster feature floor
+	// If the host doesn't exist, returns ErrHostUnregistered
+	// A health check also recomputes the cluster feature floor when it changes the host's feature level or when ReturnFeatureFloor is set and a pending raise has settled
 	UpdateActorHost(ctx context.Context, hostID string, req UpdateActorHostReq) (UpdateActorHostRes, error)
 
-	// RaiseFeatureFloor recomputes and returns the cluster feature floor.
-	// The floor is raised to the minimum feature level across live hosts and runtimes
-	// It never decreases
-	// Providers also recompute it on their own when a member registers, unregisters, or reports a higher level
+	// RaiseFeatureFloor recomputes and returns the cluster feature floor
+	// The floor is raised to the minimum feature level across live hosts and runtimes and never decreases
+	// Once the cluster has had a level 0 member, raises require all live members to remain at or above the new level for ProviderConfig.FeatureFloorSettleTime before taking effect
+	// Providers also recompute the floor when a member registers, unregisters, or reports a higher level
 	// A member that stops without unregistering, such as after a crash, holds the floor back until the next of those events
 	RaiseFeatureFloor(ctx context.Context) (FeatureLevel, error)
 

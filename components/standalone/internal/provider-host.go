@@ -538,9 +538,9 @@ func (p *Provider) UpdateActorHost(ctx context.Context, hostID string, req compo
 		return res, nil
 	}
 
-	// Recompute when the health check changed the host's level or an earlier floor persist failed
+	// Recompute when the host's level changed, an earlier persist failed, or a pending raise has settled
 	// Crashed members whose leases expire without unregistering are not polled here: they hold the stored floor until a member joins, unregisters, or reports a higher level
-	if req.FeatureLevel > 0 || p.floorDirty.Load() {
+	if req.FeatureLevel > 0 || p.floorDirty.Load() || p.featureFloorDue() {
 		_, err := p.raiseFeatureFloorLocked(ctx)
 		if err != nil {
 			p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after a host health check", slog.Any("error", err))

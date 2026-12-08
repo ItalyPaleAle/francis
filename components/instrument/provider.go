@@ -544,6 +544,15 @@ func (w *providerWrapper) GetExclusiveLease(ctx context.Context) (res components
 	return res, err
 }
 
+// GetFeatureFloor implements components.ManagementProvider
+func (w *providerWrapper) GetFeatureFloor(ctx context.Context) (res components.FeatureLevel, err error) {
+	spanCtx, span, start := w.beginOp(ctx, "GetFeatureFloor")
+	res, err = w.base.GetFeatureFloor(spanCtx)
+	w.finishOp(spanCtx, span, "GetFeatureFloor", start, err)
+
+	return res, err
+}
+
 // ListHostDetails implements components.ManagementProvider
 func (w *providerWrapper) ListHostDetails(ctx context.Context, req components.ListHostDetailsReq) (res components.ListHostDetailsRes, err error) {
 	spanCtx, span, start := w.beginOp(ctx, "ListHostDetails")

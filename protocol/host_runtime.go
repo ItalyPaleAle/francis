@@ -137,7 +137,7 @@ type RegisterHostResponse struct {
 type CryptoBundles struct {
 	// PQCABundlePEM carries the ML-DSA-87 roots on a v1 session
 	PQCABundlePEM [][]byte `msgpack:"pqcabundle,omitempty"`
-	// LegacyCABundlePEM carries the Ed25519 roots on a v2 session while the cluster feature floor is below 3
+	// LegacyCABundlePEM carries the Ed25519 roots on a v2 session while the cluster feature floor is below 2
 	LegacyCABundlePEM [][]byte `msgpack:"edcabundle,omitempty"`
 	// RetireLegacy instructs the host to drop its Ed25519 roots once the cluster has retired Ed25519
 	RetireLegacy bool `msgpack:"retireEd,omitempty"`

@@ -30,6 +30,9 @@ const defaultDialTimeout = 15 * time.Second
 // A session stays open across repeated calls and is reclaimed once it goes quiet
 const defaultIdleTimeout = 60 * time.Second
 
+// retiredSessionGrace is how long retired sessions remain open for in-flight calls to finish
+const retiredSessionGrace = 30 * time.Second
+
 // errClientClosed is returned by session acquisition once the client has been closed
 var errClientClosed = errors.New("peer client is closed")
 
@@ -64,6 +67,8 @@ type Client struct {
 
 	sessionsMu sync.RWMutex
 	sessions   map[string]*webtransport.Session
+	// retired tracks sessions removed from the pool by RetireSessions until their grace period expires
+	retired map[*webtransport.Session]struct{}
 }
 
 // NewClient returns a Client that dials peers using the given configuration
@@ -96,6 +101,7 @@ func NewClient(cfg ClientConfig) *Client {
 		peerID:      cfg.PeerID,
 		log:         cfg.Log,
 		sessions:    make(map[string]*webtransport.Session),
+		retired:     make(map[*webtransport.Session]struct{}),
 	}
 }
 
@@ -476,19 +482,35 @@ func (c *Client) dial(ctx context.Context, address string) (*webtransport.Sessio
 	return session, nil
 }
 
-// DropSessions closes all pooled peer sessions so subsequent calls dial fresh connections
-func (c *Client) DropSessions() {
+// RetireSessions removes all pooled peer sessions so subsequent calls dial fresh connections under the updated crypto policy
+// Retired sessions stay open for retiredSessionGrace (or until Close) so non-idempotent in-flight calls are not aborted
+func (c *Client) RetireSessions() {
 	c.sessionsMu.Lock()
-	toClose := make([]*webtransport.Session, 0, len(c.sessions))
+	toRetire := make([]*webtransport.Session, 0, len(c.sessions))
 	for address, session := range c.sessions {
 		delete(c.sessions, address)
 		if session != nil {
-			toClose = append(toClose, session)
+			c.retired[session] = struct{}{}
+			toRetire = append(toRetire, session)
 		}
 	}
 	c.sessionsMu.Unlock()
 
-	for _, session := range toClose {
+	for _, session := range toRetire {
+		time.AfterFunc(retiredSessionGrace, func() {
+			c.closeRetired(session)
+		})
+	}
+}
+
+// closeRetired closes a retired session if Close has not already done so
+func (c *Client) closeRetired(session *webtransport.Session) {
+	c.sessionsMu.Lock()
+	_, ok := c.retired[session]
+	delete(c.retired, session)
+	c.sessionsMu.Unlock()
+
+	if ok {
 		_ = session.CloseWithError(0, "crypto policy changed")
 	}
 }
@@ -504,13 +526,18 @@ func (c *Client) Close() {
 		_ = c.transport.Close()
 	}
 
+	// Close the pooled sessions and the retired ones still in their grace period
 	c.sessionsMu.Lock()
-	toClose := make([]*webtransport.Session, 0, len(c.sessions))
+	toClose := make([]*webtransport.Session, 0, len(c.sessions)+len(c.retired))
 	for address, session := range c.sessions {
 		delete(c.sessions, address)
 		if session != nil {
 			toClose = append(toClose, session)
 		}
+	}
+	for session := range c.retired {
+		delete(c.retired, session)
+		toClose = append(toClose, session)
 	}
 	c.sessionsMu.Unlock()
 

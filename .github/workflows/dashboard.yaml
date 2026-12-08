@@ -1,13 +1,18 @@
 # Deploys the hosted dashboard at my.gofrancis.dev to Vercel
-# The Vercel project is not connected to the Git repository, so the dashboard changes only when a release tag is pushed or this workflow is run by hand
-# Releasing it with the runtime keeps it from calling management API routes that no released runtime serves yet
+# The Vercel project is not connected to Git, so it updates only through this workflow:
+# - Pushing a release tag (excluding pre-releases like v1.2.0-rc.1) deploys to production, keeping the dashboard in sync with released runtime APIs
+# - Manual runs from main deploy the selected ref to production (main only), preview, or a custom Vercel environment
 
 # Required repository variables:
 # - VERCEL_ORG_ID: the Vercel team ID (team_…)
 # - VERCEL_DASHBOARD_PROJECT_ID: the hosted dashboard project's ID (prj_…)
 
+# Required GitHub environment (shared with the docs workflow):
+# - vercel: restrict "Deployment branches and tags" to main and tags matching v*
+# The OIDC policy only trusts tokens from this environment, preventing modified workflows on unmerged branches from deploying
+
 # To create the OIDC policy:
-#    vercel oidc-policies create --scope [TEAM_SLUG] --name [PROJECT_NAME]-deploy --issuer https://token.actions.githubusercontent.com --claim aud=https://github.com/ItalyPaleAle --claim repository=ItalyPaleAle/francis --claim workflow="Deploy dashboard" --command deploy --project [PROJECT_NAME]
+#    vercel oidc-policies create --scope [TEAM_SLUG] --name [PROJECT_NAME]-deploy --issuer https://token.actions.githubusercontent.com --claim aud=https://github.com/ItalyPaleAle --claim repository=ItalyPaleAle/francis --claim sub=repo:ItalyPaleAle/francis:environment:vercel --claim workflow="Deploy dashboard" --command deploy --project [PROJECT_NAME]
 
 name: Deploy dashboard
 
@@ -16,9 +21,19 @@ on:
     tags:
       # Push to tags matching v*
       - 'v*'
-  # Allow manual deploys for any branch or tag
-  # Runs from main or a tag deploy to production, and runs from any other branch make a preview deployment
+  # Run from main to deploy any branch or tag
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or tag to deploy
+        type: string
+        required: true
+        default: main
+      environment:
+        description: Target Vercel environment (production for main only, preview, or a custom environment slug)
+        type: string
+        required: true
+        default: preview
 
 permissions:
   contents: read
@@ -28,29 +43,47 @@ jobs:
   deploy:
     name: Deploy dashboard to Vercel
     runs-on: ubuntu-26.04
+    # Skip pre-release tags (containing a hyphen) on tag push
+    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
+
+    environment:
+      name: vercel
+      url: ${{ steps.deploy.outputs.url }}
 
     permissions:
       contents: read
       # Needed to request the GitHub OIDC token that is exchanged for a short-lived Vercel token
       id-token: write
 
-    # Push events only fire for tags, so a branch other than main can only come from a manual run
-    # Each preview branch gets its own group
+    # Serialize deployments per target environment
     concurrency:
-      group: deploy-dashboard-${{ (startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main') && github.ref || 'production' }}
+      group: deploy-dashboard-${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'production' }}
       cancel-in-progress: false
 
     env:
       VERCEL_CLI_VERSION: "68.0.0"
       VERCEL_PROJECT_ID: ${{ vars.VERCEL_DASHBOARD_PROJECT_ID }}
-      # Same condition as the concurrency group above
-      VERCEL_TARGET: ${{ (startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main') && 'preview' || 'production' }}
 
     steps:
 
-      - name: Check out code
+      # Check out the workflow ref first so vercel-deploy-target.sh runs from main or the release tag, not an untrusted target ref
+      - name: Check out workflow ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - name: Resolve deployment target
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+        run: ./scripts/vercel-deploy-target.sh
+
+      - name: Check out target ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.ref }}
           # The working tree is uploaded to Vercel, and nothing here needs Git credentials
           persist-credentials: false
 
@@ -68,38 +101,42 @@ jobs:
 
       # Vercel builds the dashboard using the project's settings and dashboard/vercel.json
       # The project's root directory is dashboard, so the CLI must run from the repository root
-      - name: Deploy to ${{ env.VERCEL_TARGET }}
+      - name: Deploy to ${{ steps.target.outputs.environment }}
+        id: deploy
+        env:
+          DEPLOY_REF: ${{ steps.target.outputs.ref }}
+          VERCEL_ENVIRONMENT: ${{ steps.target.outputs.environment }}
         run: |
-          # The footer shows the version, named the way the release workflow names the runtime: the tag without its "v", or "edge" from main
-          # A preview from any other branch sets none, and the build then names the default, canary
-          case "${GITHUB_REF}" in
-            refs/tags/v*)
-              version="${GITHUB_REF_NAME#v}"
-              ;;
+          # Match runtime version naming for the footer: strip "v" from release tags, use "edge" for main, and leave empty (defaulting to "canary") otherwise
+          version=""
+          case "${DEPLOY_REF}" in
             refs/heads/main)
               version="edge"
               ;;
-            *)
-              version=""
+            refs/tags/v*)
+              version="${DEPLOY_REF#refs/tags/v}"
+              ;;
+            v*)
+              # Manual runs may pass a tag name without refs/tags/, so verify it resolves to a tag
+              if git show-ref --verify --quiet "refs/tags/${DEPLOY_REF}"; then
+                version="${DEPLOY_REF#v}"
+              fi
               ;;
           esac
 
-          # Without --prod, the CLI makes a preview deployment
-          deploy_args=(--yes)
-          if [[ "${VERCEL_TARGET}" == "production" ]]; then
-            deploy_args+=(--prod)
-          fi
+          deploy_args=(--yes --environment="${VERCEL_ENVIRONMENT}")
           if [[ -n "${version}" ]]; then
             deploy_args+=(--build-env "FRANCIS_VERSION=${version}")
           fi
 
           url=$(vercel deploy "${deploy_args[@]}")
 
-          echo "Deployed to ${VERCEL_TARGET}: ${url}"
+          echo "Deployed ${DEPLOY_REF} to ${VERCEL_ENVIRONMENT}: ${url}"
+          echo "url=${url}" >> "${GITHUB_OUTPUT}"
           {
-            echo "## Dashboard deployed to ${VERCEL_TARGET}"
+            echo "## Dashboard deployed to ${VERCEL_ENVIRONMENT}"
             echo
-            echo "Ref: \`${GITHUB_REF_NAME}\`"
+            echo "Ref: \`${DEPLOY_REF}\`"
             echo
             echo "Version: \`${version:-canary}\`"
             echo

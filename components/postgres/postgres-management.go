@@ -800,7 +800,7 @@ func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.R
 	// A single conditional upsert is race-free: an existing row is only taken over when it has the same address (a renewal) or its lease expired
 	// A row held by another address with a live lease leaves the statement with nothing to return
 	// The previous CTE sees the row as it was before the upsert, since every part of the statement shares one snapshot
-	// A plain renewal of a live membership at the same address and a level no higher than before can't raise the floor unless a recomputation was already pending
+	// Renewing a live membership at the same address without increasing its level cannot advance the floor unless a recomputation is due
 	var (
 		renewal bool
 		floor   int
@@ -829,8 +829,9 @@ func (p *PostgresProvider) RegisterRuntime(ctx context.Context, req components.R
 				FROM previous
 			), false),
 			coalesce((SELECT feature_floor FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0),
-			coalesce((SELECT feature_floor_dirty FROM `+p.tablePrefix+`cluster_config WHERE cluster_config_id = 1), false)`,
-		req.RuntimeID, req.Address, req.TTL.Milliseconds(), int(req.FeatureLevel.Normalize()),
+			`+p.featureFloorDueExpr("$5"),
+		req.RuntimeID, req.Address, req.TTL.Milliseconds(),
+		int(req.FeatureLevel.Normalize()), p.cfg.FeatureFloorSettle(),
 	).Scan(&renewal, &floor, &dirty)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return components.RegisterRuntimeRes{}, components.ErrRuntimeIDInUse

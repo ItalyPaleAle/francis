@@ -44,10 +44,10 @@ func (h *Host) applyCryptoFloor(floor components.FeatureLevel) {
 		}
 	}
 
-	// Once the floor reaches PQ, stop trusting Ed25519 roots and drop pooled peer sessions
+	// Once the floor reaches PQ, stop trusting Ed25519 roots and retire pooled peer sessions that may use Ed25519
 	if floor >= featurelevels.PQ() {
 		h.holder.SetRoots(h.roots.Pool(floor))
-		h.peerClient.DropSessions()
+		h.peerClient.RetireSessions()
 		log.Info("Ed25519 credentials retired")
 	}
 }

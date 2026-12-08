@@ -123,14 +123,21 @@ func testLogger() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
 }
 
-// newTestProvider returns an in-memory provider with a short health check deadline, so hosts learn the floor within a second
+// newTestProvider returns an in-memory provider with short health check and floor settle windows
 func newTestProvider(t *testing.T) *standalone.StandaloneMemory {
+	t.Helper()
+	return newTestProviderWithSettle(t, 500*time.Millisecond)
+}
+
+// newTestProviderWithSettle returns an in-memory provider with a custom feature floor settle time
+func newTestProviderWithSettle(t *testing.T, settle time.Duration) *standalone.StandaloneMemory {
 	t.Helper()
 	prov, err := standalone.NewStandaloneMemory(slog.New(slog.DiscardHandler), standalone.StandaloneMemoryOptions{}, components.ProviderConfig{
 		HostHealthCheckDeadline:   2 * time.Second,
 		AlarmsLeaseDuration:       20 * time.Second,
 		AlarmsFetchAheadInterval:  2500 * time.Millisecond,
 		AlarmsFetchAheadBatchSize: 25,
+		FeatureFloorSettleTime:    settle,
 	})
 	require.NoError(t, err)
 	err = prov.Init(t.Context())
@@ -251,6 +258,94 @@ func TestRemoteHostConvertsOnHealthCheckWhileRuntimeStaysUp(t *testing.T) {
 	_, _, _, version, runtimeAlg := rc.sessionSnapshot()
 	assert.Equal(t, protocol.ProtocolVersionV2, version)
 	assert.Equal(t, ca.AlgorithmMLDSA87, runtimeAlg)
+}
+
+func TestRemoteHostKeepsLegacyHostConnectedAcrossRuntimeRestart(t *testing.T) {
+	prov := newTestProviderWithSettle(t, 5*time.Second)
+	addr := freeUDPAddr(t)
+
+	// Start a legacy-crypto runtime to hold the floor at 0
+	stopOld := startCryptoRuntime(t, prov, addr, runtime.WithForceLegacyCrypto(true))
+
+	// Connect a host that pins only the Ed25519 root
+	rc := newPinnedClient(t, []string{addr}, rootsPEM(t, ca.AlgorithmEd25519), false)
+	go func() {
+		_ = rc.Run(t.Context())
+	}()
+	select {
+	case <-rc.Ready():
+	case <-time.After(15 * time.Second):
+		t.Fatal("host did not connect to the runtime")
+	}
+	require.Equal(t, components.FeatureLevel(0), hostLevel(t, prov, rc.HostID()))
+
+	// Replace the runtime after the health check deadline expires so the host appears dead when the upgraded runtime joins
+	stopOld()
+	time.Sleep(3 * time.Second)
+	startCryptoRuntime(t, prov, addr)
+
+	// Reconnecting within the settle window re-registers the host at level 0 and cancels the pending raise
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		hosts, err := prov.ListHosts(t.Context())
+		assert.NoError(c, err)
+		assert.Len(c, hosts, 1)
+	}, 10*time.Second, 50*time.Millisecond)
+
+	// Verify the floor remains 0 and the host stays connected past the settle window
+	time.Sleep(6 * time.Second)
+	floor, err := prov.RaiseFeatureFloor(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, components.FeatureLevel(0), floor)
+	hosts, err := prov.ListHosts(t.Context())
+	require.NoError(t, err)
+	require.Len(t, hosts, 1)
+	assert.Equal(t, components.FeatureLevel(0), hosts[0].FeatureLevel)
+	_, _, _, version, runtimeAlg := rc.sessionSnapshot()
+	assert.Equal(t, protocol.ProtocolVersionV1, version)
+	assert.Equal(t, ca.AlgorithmEd25519, runtimeAlg)
+}
+
+func TestRemoteHostKeepsBootstrappedSessionWhenEd25519IsRetired(t *testing.T) {
+	prov := newTestProvider(t)
+	addr := freeUDPAddr(t)
+
+	// Hold the floor at TrustPQ (1) so the runtime presents ML-DSA-87 without retiring Ed25519 yet
+	_, err := prov.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{
+		RuntimeID:    "held",
+		Address:      "10.9.0.1:7000",
+		TTL:          time.Hour,
+		FeatureLevel: featurelevels.TrustPQ(),
+	})
+	require.NoError(t, err)
+	startCryptoRuntime(t, prov, addr)
+
+	// Bootstrap a v2 host, which presents no client certificate on the initial session and receives an ML-DSA-87 workload certificate
+	rc := newPinnedClient(t, []string{addr}, rootsPEM(t, ca.AlgorithmMLDSA87, ca.AlgorithmEd25519), false)
+	go func() {
+		_ = rc.Run(t.Context())
+	}()
+	select {
+	case <-rc.Ready():
+	case <-time.After(15 * time.Second):
+		t.Fatal("host did not connect to the runtime")
+	}
+	session, _, _, version, runtimeAlg := rc.sessionSnapshot()
+	require.Equal(t, protocol.ProtocolVersionV2, version)
+	require.Equal(t, ca.AlgorithmMLDSA87, runtimeAlg)
+	require.Equal(t, ca.AlgorithmMLDSA87, rc.certAlgorithm())
+
+	// Once the membership goes away the floor reaches PQ and the cluster retires Ed25519
+	err = prov.UnregisterRuntime(t.Context(), "held", "10.9.0.1:7000")
+	require.NoError(t, err)
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.True(c, rc.cfg.trust.legacyRetired())
+	}, 20*time.Second, 50*time.Millisecond)
+
+	// The bootstrapped session uses no Ed25519 credential, so the runtime keeps it open
+	assert.Never(t, func() bool {
+		current, _, _, _, _ := rc.sessionSnapshot()
+		return current != session
+	}, 2*time.Second, 50*time.Millisecond, "the runtime closed a v2 session that bootstrapped")
 }
 
 func TestRemoteHostLevels(t *testing.T) {

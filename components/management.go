@@ -21,6 +21,9 @@ type ManagementProvider interface {
 	// It returns a zero ExclusiveLeaseInfo (with an empty Owner) when no live lease is held
 	GetExclusiveLease(ctx context.Context) (ExclusiveLeaseInfo, error)
 
+	// GetFeatureFloor returns the stored cluster feature floor without recomputing it
+	GetFeatureFloor(ctx context.Context) (FeatureLevel, error)
+
 	// ListHostDetails returns a page of the hosts with a live registration, ordered by host ID
 	// Unlike ListHosts, each entry carries the host's session and owner runtime, its draining flag, and its per-type placement usage and settings
 	ListHostDetails(ctx context.Context, req ListHostDetailsReq) (ListHostDetailsRes, error)

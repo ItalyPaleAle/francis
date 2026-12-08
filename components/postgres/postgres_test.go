@@ -327,7 +327,7 @@ func (p *PostgresProvider) Seed(ctx context.Context, spec comptesting.Spec) erro
 
 		// Reset the cluster feature floor before inserting hosts
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-		_, err = tx.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET feature_floor = 0, feature_floor_dirty = false WHERE cluster_config_id = 1")
+		_, err = tx.Exec(ctx, "UPDATE "+p.tablePrefix+"cluster_config SET feature_floor = 0, feature_floor_dirty = false, feature_floor_legacy = false, feature_floor_pending = 0, feature_floor_pending_since = NULL WHERE cluster_config_id = 1")
 		if err != nil {
 			return z, fmt.Errorf("reset feature floor: %w", err)
 		}
@@ -1238,7 +1238,9 @@ func TestPostgresFeatureFloorRace(t *testing.T) {
 			assert.Equalf(t, "v", volatility, "function %s must be VOLATILE", name)
 			found++
 		}
-		require.NoError(t, rows.Err())
+
+		err = rows.Err()
+		require.NoError(t, err)
 		assert.GreaterOrEqual(t, found, 3)
 	})
 }

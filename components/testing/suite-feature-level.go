@@ -43,6 +43,13 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		return res.FeatureFloor
 	}
 
+	// settle advances the clock by FeatureFloorSettleTime (shorter than the health check deadline so hosts stay live)
+	settle := func(t *testing.T) {
+		t.Helper()
+		err := s.p.AdvanceClock(GetProviderConfig().FeatureFloorSettleTime)
+		require.NoError(t, err)
+	}
+
 	// renewRuntime records or renews a runtime membership and returns the floor the registration reports
 	renewRuntime := func(t *testing.T, runtimeID string, level components.FeatureLevel, ttl time.Duration) components.FeatureLevel {
 		t.Helper()
@@ -76,8 +83,12 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		assert.Equal(t, components.FeatureLevel(0), b.FeatureFloor)
 		assert.Equal(t, components.FeatureLevel(0), raise(t))
 
-		// Once the first host reports the TrustPQ level with its health check, the health check raises the floor and returns it
-		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, a.HostID, featurelevels.TrustPQ()))
+		// Once the first host reaches TrustPQ, all live hosts support it, but the raise waits for the settle time because the cluster had a level 0 host
+		assert.Equal(t, components.FeatureLevel(0), healthCheck(t, a.HostID, featurelevels.TrustPQ()))
+		settle(t)
+
+		// The first health check after the settle time commits the raise
+		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, b.HostID, 0))
 
 		// Hosts list their recorded level
 		hosts, err := s.p.ListHosts(t.Context())
@@ -87,9 +98,11 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 			assert.Equal(t, featurelevels.TrustPQ(), h.FeatureLevel)
 		}
 
-		// The PQ level needs both hosts too
+		// Advancing to PQ also requires both hosts and a settle window
 		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, a.HostID, featurelevels.PQ()))
-		assert.Equal(t, featurelevels.PQ(), healthCheck(t, b.HostID, featurelevels.PQ()))
+		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, b.HostID, featurelevels.PQ()))
+		settle(t)
+		assert.Equal(t, featurelevels.PQ(), healthCheck(t, a.HostID, 0))
 		assert.Equal(t, featurelevels.PQ(), raise(t))
 
 		details, err := s.p.GetHostDetails(t.Context(), a.HostID)
@@ -232,10 +245,12 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		require.Len(t, runtimes, 1)
 		assert.Equal(t, components.FeatureLevel(0), runtimes[0].FeatureLevel)
 
-		// Once the runtime's lease expires, it no longer counts when the floor is recomputed
+		// Once the runtime's lease expires, it no longer counts when the floor is recomputed, which starts the wait for the settle time
 		err = s.p.AdvanceClock(15 * time.Second)
 		require.NoError(t, err)
 		assert.Equal(t, components.FeatureLevel(0), healthCheck(t, a.HostID, 0), "a health check without a level change doesn't recompute the floor")
+		assert.Equal(t, components.FeatureLevel(0), raise(t))
+		settle(t)
 		assert.Equal(t, featurelevels.TrustPQ(), raise(t))
 
 		// A runtime that unregisters stops counting right away, and unregistering recomputes the floor
@@ -249,6 +264,7 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		healthCheck(t, a.HostID, featurelevels.PQ())
 		err = s.p.UnregisterRuntime(t.Context(), "rt-new", "10.9.1.2:7000")
 		require.NoError(t, err)
+		settle(t)
 		assert.Equal(t, featurelevels.PQ(), raise(t))
 	})
 
@@ -291,11 +307,39 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 			assert.Equal(t, components.FeatureLevel(0), healthCheck(t, b.HostID, 0))
 		}
 
-		// The next member to join recomputes the floor, which no longer counts the expired members
+		// The next member to join recomputes the floor, which no longer counts the expired members, and the raise waits for the settle time
 		c, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.3:1000", featurelevels.PQ()))
 		require.NoError(t, err)
-		assert.Equal(t, featurelevels.PQ(), c.FeatureFloor)
+		assert.Equal(t, components.FeatureLevel(0), c.FeatureFloor)
+		settle(t)
 		assert.Equal(t, featurelevels.PQ(), healthCheck(t, b.HostID, 0))
+	})
+
+	t.Run("reading the floor never recomputes it", func(t *testing.T) {
+		err := s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+
+		// A runtime at the TrustPQ level holds the floor below the host's level, then crashes and its lease expires
+		_, err = s.p.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "rt-1", Address: "10.9.1.2:7000", TTL: 10 * time.Second, FeatureLevel: featurelevels.TrustPQ()})
+		require.NoError(t, err)
+		_, err = s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", featurelevels.PQ()))
+		require.NoError(t, err)
+		err = s.p.AdvanceClock(15 * time.Second)
+		require.NoError(t, err)
+
+		// Reading returns the stored floor, even though a recompute would now raise it
+		floor, err := s.p.GetFeatureFloor(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, featurelevels.TrustPQ(), floor)
+		floor, err = s.p.GetFeatureFloor(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, featurelevels.TrustPQ(), floor)
+
+		// Once recomputed, the read returns the raised floor
+		assert.Equal(t, featurelevels.PQ(), raise(t))
+		floor, err = s.p.GetFeatureFloor(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, featurelevels.PQ(), floor)
 	})
 
 	t.Run("a runtime registration recomputes the floor only when the runtime joins or reports a higher level", func(t *testing.T) {
@@ -319,8 +363,64 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-1", featurelevels.TrustPQ(), 10*time.Minute))
 
-		// A renewal that reports a higher level recomputes it
+		// Reporting a higher level on renewal starts the settle window
+		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-1", featurelevels.PQ(), 10*time.Minute))
+
+		// Once settled, a plain renewal commits the raise
+		settle(t)
 		assert.Equal(t, featurelevels.PQ(), renewRuntime(t, "rt-1", featurelevels.PQ(), 10*time.Minute))
+	})
+
+	t.Run("a cluster without level-0 history advances immediately", func(t *testing.T) {
+		err := s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+
+		// Without any level 0 history, each step up applies immediately
+		assert.Equal(t, featurelevels.TrustPQ(), renewRuntime(t, "rt-1", featurelevels.TrustPQ(), time.Minute))
+		a, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", featurelevels.TrustPQ()))
+		require.NoError(t, err)
+		assert.Equal(t, featurelevels.TrustPQ(), a.FeatureFloor)
+		assert.Equal(t, featurelevels.TrustPQ(), renewRuntime(t, "rt-1", featurelevels.PQ(), time.Minute))
+		assert.Equal(t, featurelevels.PQ(), healthCheck(t, a.HostID, featurelevels.PQ()))
+	})
+
+	t.Run("after an outage, a level-0 member that reconnects within the settle time keeps the floor", func(t *testing.T) {
+		err := s.p.Seed(t.Context(), Spec{})
+		require.NoError(t, err)
+
+		// Connect a level 0 host to the sole runtime replica
+		old, err := s.p.RegisterHost(t.Context(), leveledRegisterReq("10.9.0.1:1000", 0))
+		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-1", 0, time.Minute))
+
+		// Simulate a runtime restart longer than the health check deadline so the host registration expires
+		err = s.p.UnregisterRuntime(t.Context(), "rt-1", "10.9.1.1:7000")
+		require.NoError(t, err)
+		err = s.p.AdvanceClock(70 * time.Second)
+		require.NoError(t, err)
+
+		// The upgraded runtime joins while the host appears dead, starting the settle timer instead of raising the floor immediately
+		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-2", featurelevels.TrustPQ(), time.Minute))
+		assert.Equal(t, components.FeatureLevel(0), raise(t))
+
+		// Re-registering the level 0 host before the settle time expires cancels the pending raise
+		req := leveledRegisterReq("10.9.0.1:1000", 0)
+		req.ExistingHostID = old.HostID
+		res, err := s.p.RegisterHost(t.Context(), req)
+		require.NoError(t, err)
+		assert.False(t, res.Reattached)
+		assert.Equal(t, components.FeatureLevel(0), res.FeatureFloor)
+
+		// The floor stays at level 0 once the settle time has passed
+		settle(t)
+		assert.Equal(t, components.FeatureLevel(0), healthCheck(t, res.HostID, 0))
+		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-2", featurelevels.TrustPQ(), time.Minute))
+		assert.Equal(t, components.FeatureLevel(0), raise(t))
+
+		// Once the host is upgraded, the floor rises after the settle time
+		assert.Equal(t, components.FeatureLevel(0), healthCheck(t, res.HostID, featurelevels.TrustPQ()))
+		settle(t)
+		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, res.HostID, 0))
 	})
 
 	t.Run("rows without a level count as the baseline level 0", func(t *testing.T) {
@@ -433,10 +533,11 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, components.FeatureLevel(0), healthCheck(t, upgradedHost.HostID, 0))
 
-		// Once the legacy runtime also deletes its row on shutdown, the next plain runtime renewal recomputes and raises the floor
+		// Once the legacy runtime also deletes its row on shutdown, the next plain runtime renewal recomputes the floor, and the raise waits for the settle time
 		err = legacy.DeleteLegacyRuntime(t.Context(), "rt-legacy", "10.9.1.9:7000")
 		require.NoError(t, err)
-		assert.Equal(t, featurelevels.TrustPQ(), renewRuntime(t, "rt-upgraded", featurelevels.TrustPQ(), 10*time.Minute))
+		assert.Equal(t, components.FeatureLevel(0), renewRuntime(t, "rt-upgraded", featurelevels.TrustPQ(), 10*time.Minute))
+		settle(t)
 		assert.Equal(t, featurelevels.TrustPQ(), healthCheck(t, upgradedHost.HostID, 0))
 
 		// If RaiseFeatureFloor fails after a level-changing write (simulated here with an already-canceled context on UnregisterHost), a later plain health check retries the recompute
@@ -454,8 +555,11 @@ func (s Suite) TestFeatureFloor(t *testing.T) {
 		require.Error(t, err)
 
 		// Delete the blocker via the legacy path so only the failed RaiseFeatureFloor retry flag triggers the recompute on the next plain health check
+		// That recompute starts the wait for the settle time, and the first health check after it commits the raise
 		err = legacy.DeleteLegacyHost(t.Context(), blocker.HostID)
 		require.NoError(t, err)
+		assert.Equal(t, components.FeatureLevel(0), healthCheck(t, survivor.HostID, 0))
+		settle(t)
 		assert.Equal(t, featurelevels.PQ(), healthCheck(t, survivor.HostID, 0))
 	})
 }

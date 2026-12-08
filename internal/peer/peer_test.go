@@ -1385,3 +1385,89 @@ func TestPeerClientEvictsStaleSessionOnHostIDMismatchAndPrunesClosedSessions(t *
 		return n == 0
 	}, 5*time.Second, 25*time.Millisecond)
 }
+
+func TestPeerClientRetireSessionsLetsInFlightCallsFinish(t *testing.T) {
+	// The "block" method holds the handler open until released, so the test can retire the session while the call is in flight
+	started := make(chan struct{})
+	release := make(chan struct{})
+	addr, pc := startTestPeerServer(t, ServerConfig{
+		Handler: func(_ context.Context, req protocol.InvokeActorRequest) (protocol.InvokeActorResponse, *protocol.Error) {
+			if req.Method == "block" {
+				close(started)
+				<-release
+			}
+			return protocol.InvokeActorResponse{Data: req.Data}, nil
+		},
+	})
+
+	baseReq := protocol.InvokeActorRequest{
+		TargetHostID: "host-b",
+		ActorType:    "T",
+		ActorID:      "a1",
+		Mode:         protocol.InvocationModeObject,
+	}
+
+	// Warm up with a quick echo, retrying until the server is accepting connections
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		req := baseReq
+		req.Method = "echo"
+		reqCtx, reqCancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer reqCancel()
+		_, perr := pc.InvokeObject(reqCtx, addr, req)
+		assert.Nil(c, perr)
+	}, 10*time.Second, 100*time.Millisecond)
+	pc.sessionsMu.RLock()
+	first := pc.sessions[addr]
+	pc.sessionsMu.RUnlock()
+	require.NotNil(t, first)
+
+	// Start a call that blocks in the handler on the pooled session
+	type result struct {
+		resp protocol.InvokeActorResponse
+		perr *protocol.Error
+	}
+	inflight := make(chan result, 1)
+	go func() {
+		req := baseReq
+		req.Method = "block"
+		req.Data = []byte("payload")
+		resp, perr := pc.InvokeObject(t.Context(), addr, req)
+		inflight <- result{resp: resp, perr: perr}
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight invocation did not start")
+	}
+
+	// Retiring the sessions makes the next call dial a fresh one
+	pc.RetireSessions()
+	req := baseReq
+	req.Method = "echo"
+	req.Data = []byte("fresh")
+	resp, perr := pc.InvokeObject(t.Context(), addr, req)
+	require.Nil(t, perr)
+	assert.Equal(t, []byte("fresh"), resp.Data)
+	pc.sessionsMu.RLock()
+	second := pc.sessions[addr]
+	pc.sessionsMu.RUnlock()
+	assert.NotSame(t, first, second)
+
+	// The call already running on the retired session still finishes normally
+	close(release)
+	select {
+	case res := <-inflight:
+		require.Nil(t, res.perr, "a call running on a retired session must finish normally")
+		assert.Equal(t, []byte("payload"), res.resp.Data)
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight invocation did not complete")
+	}
+
+	// Closing the client closes the retired session too
+	pc.Close()
+	select {
+	case <-first.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retired session was not closed with the client")
+	}
+}

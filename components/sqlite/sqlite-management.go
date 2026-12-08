@@ -816,7 +816,7 @@ func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.Reg
 		queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
 
-		// A plain renewal of a live membership at the same address and a level no higher than before can't raise the floor unless a recomputation was already pending
+		// Renewing a live membership at the same address without increasing its level cannot advance the floor unless a recomputation is due
 		// SQLite's RETURNING only sees the new row, so the previous one is read first
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 		rErr = tx.QueryRowContext(queryCtx,
@@ -849,8 +849,8 @@ func (s *SQLiteProvider) RegisterRuntime(ctx context.Context, req components.Reg
 				OR runtime_expires_at < ?
 			RETURNING
 				coalesce((SELECT feature_floor FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0),
-				coalesce((SELECT feature_floor_dirty FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1), 0)`,
-			req.RuntimeID, req.Address, now.UnixMilli(), now.Add(req.TTL).UnixMilli(), level, now.UnixMilli(),
+				`+s.featureFloorDueExpr(),
+			req.RuntimeID, req.Address, now.UnixMilli(), now.Add(req.TTL).UnixMilli(), level, now.UnixMilli(), s.featureFloorDueCutoff(now.UnixMilli()),
 		).Scan(&floor, &dirty)
 		if errors.Is(rErr, sql.ErrNoRows) {
 			return r, components.ErrRuntimeIDInUse

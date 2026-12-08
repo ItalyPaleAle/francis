@@ -501,9 +501,9 @@ func (p *Provider) RegisterRuntime(ctx context.Context, req components.RegisterR
 	}
 	p.runtimesMu.Unlock()
 
-	// A replica that joins, reports a higher level, or retries a failed floor persist may raise the floor
+	// Recompute on new registrations, level increases, failed-persist retries, or settled pending raises
 	// The membership is already recorded, so a failed recompute is logged and retried on the next renewal or health check
-	if !renewal || p.floorDirty.Load() {
+	if !renewal || p.floorDirty.Load() || p.featureFloorDue() {
 		_, err := p.RaiseFeatureFloor(ctx)
 		if err != nil {
 			p.Log.WarnContext(ctx, "Failed to recompute the cluster feature floor after registering a runtime", slog.Any("error", err))

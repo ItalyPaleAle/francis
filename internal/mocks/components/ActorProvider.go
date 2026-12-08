@@ -1081,6 +1081,66 @@ func (_c *MockActorProvider_GetExclusiveLease_Call) RunAndReturn(run func(ctx co
 	return _c
 }
 
+// GetFeatureFloor provides a mock function for the type MockActorProvider
+func (_mock *MockActorProvider) GetFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	ret := _mock.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetFeatureFloor")
+	}
+
+	var r0 components.FeatureLevel
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context) (components.FeatureLevel, error)); ok {
+		return returnFunc(ctx)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context) components.FeatureLevel); ok {
+		r0 = returnFunc(ctx)
+	} else {
+		r0 = ret.Get(0).(components.FeatureLevel)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = returnFunc(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockActorProvider_GetFeatureFloor_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetFeatureFloor'
+type MockActorProvider_GetFeatureFloor_Call struct {
+	*mock.Call
+}
+
+// GetFeatureFloor is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *MockActorProvider_Expecter) GetFeatureFloor(ctx any) *MockActorProvider_GetFeatureFloor_Call {
+	return &MockActorProvider_GetFeatureFloor_Call{Call: _e.mock.On("GetFeatureFloor", ctx)}
+}
+
+func (_c *MockActorProvider_GetFeatureFloor_Call) Run(run func(ctx context.Context)) *MockActorProvider_GetFeatureFloor_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockActorProvider_GetFeatureFloor_Call) Return(featureLevel components.FeatureLevel, err error) *MockActorProvider_GetFeatureFloor_Call {
+	_c.Call.Return(featureLevel, err)
+	return _c
+}
+
+func (_c *MockActorProvider_GetFeatureFloor_Call) RunAndReturn(run func(ctx context.Context) (components.FeatureLevel, error)) *MockActorProvider_GetFeatureFloor_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetHostDetails provides a mock function for the type MockActorProvider
 func (_mock *MockActorProvider) GetHostDetails(ctx context.Context, hostID string) (components.HostDetails, error) {
 	ret := _mock.Called(ctx, hostID)

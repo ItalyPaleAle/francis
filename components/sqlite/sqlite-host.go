@@ -432,9 +432,12 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 	}
 
 	// Read the floor only when the caller asked for it, so callers already at the latest level don't pay for the lookup
+	// The second column reports whether the floor is dirty or has a settled pending raise to commit
 	returningExpr := "0, 0"
+	returningArgs := []any{}
 	if returnFloor {
-		returningExpr = `coalesce((SELECT feature_floor FROM ` + s.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0), coalesce((SELECT feature_floor_dirty FROM ` + s.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0)`
+		returningExpr = `coalesce((SELECT feature_floor FROM ` + s.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0), ` + s.featureFloorDueExpr()
+		returningArgs = append(returningArgs, s.featureFloorDueCutoff(now))
 	}
 
 	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -460,13 +463,15 @@ func (s *SQLiteProvider) updateActorHostLastHealthCheck(ctx context.Context, hos
 					AND exclusive_expires_at >= ?
 			)
 		RETURNING `+returningExpr,
-			now,
-			levelArg,
-			hostID,
-			sessionID,
-			sessionID,
-			now-s.cfg.HostHealthCheckDeadline.Milliseconds(),
-			now,
+			append([]any{
+				now,
+				levelArg,
+				hostID,
+				sessionID,
+				sessionID,
+				now - s.cfg.HostHealthCheckDeadline.Milliseconds(),
+				now,
+			}, returningArgs...)...,
 		).
 		Scan(&floor, &dirty)
 

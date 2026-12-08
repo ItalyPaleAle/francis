@@ -226,10 +226,10 @@ func newHost(options *newHostOptions) (*Host, error) {
 		Log:         options.Logger,
 	})
 
-	// Once the cluster retires Ed25519, drop the pooled peer connections that may still be authenticated with it
+	// Once the cluster retires Ed25519, retire pooled peer sessions that may use Ed25519
 	floor.Subscribe(func(level components.FeatureLevel) {
 		if level >= featurelevels.PQ() {
-			h.peerClient.DropSessions()
+			h.peerClient.RetireSessions()
 		}
 	})
 

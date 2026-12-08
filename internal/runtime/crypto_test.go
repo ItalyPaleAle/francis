@@ -103,7 +103,7 @@ func TestNewClusterSwitchesToMLDSA87(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runtimes, 1)
 	assert.Equal(t, featurelevels.PQ(), runtimes[0].FeatureLevel)
-	assert.Empty(t, runtimes[0].Address, "a replica without the management API registers no address")
+	assert.Empty(t, peerAddress(runtimes[0].Address), "a replica without the management API advertises no peer address")
 
 	t.Run("bootstraps a host with protocol v2", func(t *testing.T) {
 		_, spki := newSPKIKey(t)

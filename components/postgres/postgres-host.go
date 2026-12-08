@@ -404,9 +404,17 @@ func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, h
 	}
 
 	// Read the floor only when the caller asked for it, so callers already at the latest level don't pay for the lookup
+	// The second column reports whether the floor is dirty or has a settled pending raise to commit
 	returningExpr := "0, false"
+	args := []any{
+		hostID,
+		p.cfg.HostHealthCheckDeadline,
+		sessionID,
+		levelArg,
+	}
 	if returnFloor {
-		returningExpr = `coalesce((SELECT feature_floor FROM ` + p.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0), coalesce((SELECT feature_floor_dirty FROM ` + p.tablePrefix + `cluster_config WHERE cluster_config_id = 1), false)`
+		returningExpr = `coalesce((SELECT feature_floor FROM ` + p.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0), ` + p.featureFloorDueExpr("$5")
+		args = append(args, p.cfg.FeatureFloorSettle())
 	}
 
 	queryCtx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -432,10 +440,7 @@ func (p *PostgresProvider) updateActorHostLastHealthCheck(ctx context.Context, h
 					AND exclusive_expires_at >= `+nowMsExpr+`
 			)
 		RETURNING `+returningExpr,
-			hostID,
-			p.cfg.HostHealthCheckDeadline,
-			sessionID,
-			levelArg,
+			args...,
 		).
 		Scan(&floor, &dirty)
 

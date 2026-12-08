@@ -12,6 +12,7 @@ import (
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/internal/clusterstate"
+	"github.com/italypaleale/francis/internal/featurelevel"
 )
 
 // readClusterState reads the singleton cluster_config row using the given transaction
@@ -260,26 +261,61 @@ func mapFeatureLevelError(err error) error {
 	return components.ErrFeatureLevelBelowFloor
 }
 
-// readFeatureFloor reads the cluster feature floor and whether a recomputation is pending, defaulting to the baseline level 0 if no row exists
-func (s *SQLiteProvider) readFeatureFloor(ctx context.Context, db querier) (components.FeatureLevel, bool, error) {
+// readFeatureFloorState reads the stored cluster feature floor state and whether a recomputation is pending, defaulting to the baseline level 0 if no row exists
+func (s *SQLiteProvider) readFeatureFloorState(ctx context.Context, db querier) (featurelevel.FloorState, bool, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
 	var (
-		floor int
-		dirty int
+		floor        int
+		dirty        int
+		legacy       int
+		pending      int
+		pendingSince int64
 	)
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-	err := db.QueryRowContext(queryCtx,
-		`SELECT feature_floor, feature_floor_dirty FROM `+s.tablePrefix+`cluster_config WHERE cluster_config_id = 1`,
-	).Scan(&floor, &dirty)
+	err := db.
+		QueryRowContext(queryCtx,
+			`SELECT
+				feature_floor, feature_floor_dirty, feature_floor_legacy, feature_floor_pending, feature_floor_pending_since
+			FROM `+s.tablePrefix+`cluster_config
+			WHERE cluster_config_id = 1`,
+		).
+		Scan(&floor, &dirty, &legacy, &pending, &pendingSince)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
+		return featurelevel.FloorState{}, false, nil
 	} else if err != nil {
-		return 0, false, fmt.Errorf("error reading the cluster feature floor: %w", err)
+		return featurelevel.FloorState{}, false, fmt.Errorf("error reading the cluster feature floor: %w", err)
 	}
 
-	return components.FeatureLevel(floor), dirty != 0, nil
+	st := featurelevel.FloorState{
+		Floor:   components.FeatureLevel(floor),
+		Legacy:  legacy != 0,
+		Pending: components.FeatureLevel(pending),
+	}
+	if pendingSince > 0 {
+		st.PendingSince = time.UnixMilli(pendingSince)
+	}
+	return st, dirty != 0, nil
+}
+
+// readFeatureFloor reads the cluster feature floor and whether a recomputation is due
+func (s *SQLiteProvider) readFeatureFloor(ctx context.Context, db querier) (components.FeatureLevel, bool, error) {
+	st, dirty, err := s.readFeatureFloorState(ctx, db)
+	if err != nil {
+		return 0, false, err
+	}
+	return st.Floor, dirty || st.Due(s.clock.Now(), s.cfg.FeatureFloorSettle()), nil
+}
+
+// featureFloorDueExpr returns a scalar subquery that is non-zero when the floor is dirty or a pending raise started at or before the placeholder timestamp
+func (s *SQLiteProvider) featureFloorDueExpr() string {
+	return `coalesce((SELECT feature_floor_dirty OR (feature_floor_pending > feature_floor AND feature_floor_pending_since <= ?) FROM ` + s.tablePrefix + `cluster_config WHERE cluster_config_id = 1), 0)`
+}
+
+// featureFloorDueCutoff returns the argument for the placeholder of featureFloorDueExpr
+func (s *SQLiteProvider) featureFloorDueCutoff(nowMs int64) int64 {
+	return nowMs - s.cfg.FeatureFloorSettle().Milliseconds()
 }
 
 // markFeatureFloorDirty persists that a floor recomputation is pending so another process or health check retries it if this one exits
@@ -326,7 +362,7 @@ func (s *SQLiteProvider) minLiveFeatureLevel(ctx context.Context, db querier, no
 // raiseFeatureFloorTx recomputes and updates the cluster feature floor inside an immediate write transaction
 // Crashed members whose leases expire without unregistering keep holding the stored floor until another member joins, leaves, or changes its level
 func (s *SQLiteProvider) raiseFeatureFloorTx(ctx context.Context, tx querier, nowMs int64) (components.FeatureLevel, error) {
-	floor, dirty, err := s.readFeatureFloor(ctx, tx)
+	st, dirty, err := s.readFeatureFloorState(ctx, tx)
 	if err != nil {
 		return 0, err
 	}
@@ -335,34 +371,36 @@ func (s *SQLiteProvider) raiseFeatureFloorTx(ctx context.Context, tx querier, no
 	if err != nil {
 		return 0, err
 	}
-	if !ok || minLevel <= floor {
-		if dirty {
-			queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
-			defer cancel()
-			// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-			_, err = tx.ExecContext(queryCtx,
-				`UPDATE `+s.tablePrefix+`cluster_config SET feature_floor_dirty = 0 WHERE cluster_config_id = 1`,
-			)
-			if err != nil {
-				return 0, fmt.Errorf("error clearing the cluster feature floor dirty flag: %w", err)
-			}
-		}
 
-		return floor, nil
+	// Skip the write if the state is unchanged and not dirty
+	next := st.Next(minLevel, ok, time.UnixMilli(nowMs), s.cfg.FeatureFloorSettle())
+	if !dirty && next.Equal(st) {
+		return st.Floor, nil
+	}
+
+	var pendingSince int64
+	if next.Pending > 0 {
+		pendingSince = next.PendingSince.UnixMilli()
 	}
 
 	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
 	_, err = tx.ExecContext(queryCtx,
-		`UPDATE `+s.tablePrefix+`cluster_config SET feature_floor = ?, feature_floor_dirty = 0 WHERE cluster_config_id = 1`,
-		int(minLevel),
+		`UPDATE `+s.tablePrefix+`cluster_config
+		SET
+			feature_floor = ?,
+			feature_floor_dirty = 0,
+			feature_floor_pending = ?,
+			feature_floor_pending_since = ?
+		WHERE cluster_config_id = 1`,
+		int(next.Floor), int(next.Pending), pendingSince,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("error raising the cluster feature floor: %w", err)
+		return 0, fmt.Errorf("error updating the cluster feature floor: %w", err)
 	}
 
-	return minLevel, nil
+	return next.Floor, nil
 }
 
 // checkFeatureLevel recomputes the cluster feature floor inside a registration transaction and rejects the registration if level is below the floor
@@ -380,12 +418,18 @@ func (s *SQLiteProvider) checkFeatureLevel(ctx context.Context, tx querier, leve
 	return floor, nil
 }
 
+// GetFeatureFloor implements components.ManagementProvider
+func (s *SQLiteProvider) GetFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
+	floor, _, err := s.readFeatureFloor(ctx, s.db)
+	return floor, err
+}
+
 // RaiseFeatureFloor recomputes and returns the cluster feature floor
 func (s *SQLiteProvider) RaiseFeatureFloor(ctx context.Context) (components.FeatureLevel, error) {
 	nowMs := s.clock.Now().UnixMilli()
 
-	// Fast path without acquiring the write lock when no recomputation is pending and the floor cannot increase
-	floor, dirty, err := s.readFeatureFloor(ctx, s.db)
+	// Fast path without acquiring the write lock when not dirty and the state would not change
+	st, dirty, err := s.readFeatureFloorState(ctx, s.db)
 	if err != nil {
 		s.floorDirty.Store(true)
 		return 0, err
@@ -397,12 +441,12 @@ func (s *SQLiteProvider) RaiseFeatureFloor(ctx context.Context) (components.Feat
 			return 0, err
 		}
 
-		if !ok || minLevel <= floor {
-			return floor, nil
+		if st.Next(minLevel, ok, time.UnixMilli(nowMs), s.cfg.FeatureFloorSettle()).Equal(st) {
+			return st.Floor, nil
 		}
 	}
 
-	floor, err = sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (components.FeatureLevel, error) {
+	floor, err := sqltransactions.ExecuteInTransaction(ctx, s.log, s.db, func(ctx context.Context, tx *sql.Tx) (components.FeatureLevel, error) {
 		return s.raiseFeatureFloorTx(ctx, tx, s.clock.Now().UnixMilli())
 	})
 	if err != nil {

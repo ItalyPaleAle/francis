@@ -21,6 +21,20 @@ test('the overview summarizes the cluster', async ({ page }) => {
     await expect(heading(page)).toHaveText('checkout')
 })
 
+test('the overview leaves out the feature floor when the runtime predates feature levels', async ({ page }) => {
+    // Hosted dashboards can connect to older runtimes that omit featureLevels
+    await page.route('**/api/v1/cluster/summary', async (route) => {
+        const response = await route.fetch()
+        const { featureLevels, ...summary } = await response.json()
+        expect(featureLevels).toBeDefined()
+        await route.fulfill({ response, json: summary })
+    })
+
+    await page.goto('/')
+    await expect(page.getByText('Runtime replicas', { exact: true })).toBeVisible()
+    await expect(page.getByText('Feature floor', { exact: true })).toBeHidden()
+})
+
 test('the overview links each job status to the filtered list', async ({ page }) => {
     await page.goto('/')
     await page.getByText('Dead', { exact: true }).locator('..').getByRole('link').click()

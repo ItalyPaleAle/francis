@@ -74,7 +74,7 @@ function downloadBundle(bundle: string) {
                                     </td>
                                     <td class="font-mono">{rt.address || '—'}</td>
                                     <td class="num">{rt.connectedHosts === null ? '—' : formatCount(rt.connectedHosts)}</td>
-                                    <td>{rt.featureLevel}</td>
+                                    <td>{rt.featureLevel ?? '—'}</td>
                                     <td><Time value={rt.lastHeartbeat} /></td>
                                     <td><Time value={rt.expiresAt} /></td>
                                 </tr>

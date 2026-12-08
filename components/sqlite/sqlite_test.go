@@ -179,7 +179,14 @@ func (s *SQLiteProvider) Seed(ctx context.Context, spec comptesting.Spec) error 
 
 		// Reset the cluster feature floor before inserting hosts
 		// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-		_, err = tx.ExecContext(ctx, "UPDATE "+s.tablePrefix+"cluster_config SET feature_floor = 0, feature_floor_dirty = 0 WHERE cluster_config_id = 1")
+		_, err = tx.ExecContext(ctx, `UPDATE `+s.tablePrefix+`cluster_config
+		SET
+			feature_floor = 0,
+			feature_floor_dirty = 0,
+			feature_floor_legacy = 0,
+			feature_floor_pending = 0,
+			feature_floor_pending_since = 0
+		WHERE cluster_config_id = 1`)
 		if err != nil {
 			return z, fmt.Errorf("reset feature floor: %w", err)
 		}

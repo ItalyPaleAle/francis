@@ -2,10 +2,14 @@ package runtime
 
 import (
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/italypaleale/francis/components"
 )
 
 func TestAdvertiseFromBind(t *testing.T) {
@@ -81,4 +85,26 @@ func TestAdvertiseWithBindPort(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestReplicasWithoutManagementCantShareRuntimeID(t *testing.T) {
+	a, prov := newTestRuntime(t, WithRuntimeID("replica"))
+	b, _ := newTestRuntime(t, WithRuntimeID("replica"))
+
+	// Each process records an address of its own, which isn't a peer endpoint
+	addrA := a.advertisedAddress(t.Context())
+	addrB := b.advertisedAddress(t.Context())
+	assert.NotEqual(t, addrA, addrB)
+	assert.True(t, strings.HasPrefix(addrA, "unroutable:replica:"), "the address names the runtime ID: %s", addrA)
+	assert.Empty(t, peerAddress(addrA), "a replica without the management API has no peer address")
+
+	// The first process holds the membership, so a second process configured with the same runtime ID can't take it over
+	_, err := prov.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "replica", Address: addrA, TTL: time.Minute})
+	require.NoError(t, err)
+	_, err = prov.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "replica", Address: addrB, TTL: time.Minute})
+	require.ErrorIs(t, err, components.ErrRuntimeIDInUse)
+
+	// The first process still renews it
+	_, err = prov.RegisterRuntime(t.Context(), components.RegisterRuntimeReq{RuntimeID: "replica", Address: addrA, TTL: time.Minute})
+	require.NoError(t, err)
 }

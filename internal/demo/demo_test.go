@@ -55,6 +55,10 @@ func TestRun(t *testing.T) {
 				Live    int  `json:"live"`
 				Partial bool `json:"partial"`
 			} `json:"activations"`
+			FeatureLevels struct {
+				Floor      int            `json:"floor"`
+				HostLevels map[string]int `json:"hostLevels"`
+			} `json:"featureLevels"`
 			Jobs      map[string]struct{ Count int }            `json:"jobs"`
 			Workflows map[string]map[string]struct{ Count int } `json:"workflows"`
 		}
@@ -64,6 +68,10 @@ func TestRun(t *testing.T) {
 		assert.Equal(c, 3, summary.Hosts.Connected)
 		assert.Equal(c, 1, summary.Hosts.Unreachable)
 		assert.True(c, summary.Activations.Partial)
+		// The host that never connects is at level 1, which holds the floor there while the connected hosts reach level 2
+		assert.Equal(c, 1, summary.FeatureLevels.Floor)
+		assert.Equal(c, 1, summary.FeatureLevels.HostLevels["1"])
+		assert.Equal(c, 3, summary.FeatureLevels.HostLevels["2"])
 		assert.Positive(c, summary.Activations.Live)
 		for _, status := range []string{"pending", "active", "completed", "dead"} {
 			assert.Positive(c, summary.Jobs[status].Count, "jobs in status %s", status)

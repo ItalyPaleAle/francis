@@ -176,7 +176,7 @@ func (rt *Runtime) applyCryptoFloor(floor components.FeatureLevel) {
 	if floor >= featurelevels.PQ() {
 		rt.certHolder.SetRoots(rt.roots.Pool(floor))
 		rt.closeLegacySessions()
-		rt.peers.DropSessions()
+		rt.peers.RetireSessions()
 		rt.log.Info("Ed25519 credentials retired")
 	}
 }
@@ -184,7 +184,7 @@ func (rt *Runtime) applyCryptoFloor(floor components.FeatureLevel) {
 // closeLegacySessions closes any host sessions using protocol v1 or Ed25519 certificates
 func (rt *Runtime) closeLegacySessions() {
 	for _, c := range rt.hosts.All() {
-		if c.protocolVersion >= protocol.ProtocolVersionV2 && c.peerAlgorithm == ca.AlgorithmMLDSA87 {
+		if !c.usesLegacyCredentials() {
 			continue
 		}
 
