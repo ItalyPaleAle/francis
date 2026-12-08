@@ -9,7 +9,7 @@
 
 # Required GitHub environment (shared with the dashboard workflow):
 # - vercel: restrict "Deployment branches and tags" to main and tags matching v*
-# The OIDC policy only trusts tokens from this environment, preventing modified workflows on unmerged branches from deploying
+#   The OIDC policy only trusts tokens from this environment, preventing modified workflows on unmerged branches from deploying
 
 # To create the OIDC policy:
 #    vercel oidc-policies create --scope [TEAM_SLUG] --name [PROJECT_NAME]-deploy --issuer https://token.actions.githubusercontent.com --claim aud=https://github.com/ItalyPaleAle --claim sub=repo:ItalyPaleAle/francis:environment:vercel --claim workflow="Deploy docs" --command deploy --project [PROJECT_NAME]
@@ -34,6 +34,8 @@ on:
         type: string
         required: true
         default: preview
+
+run-name: "Deploy docs: ${{ inputs.ref }} to ${{ inputs.environment }}"
 
 permissions:
   contents: read
