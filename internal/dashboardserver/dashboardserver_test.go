@@ -3,6 +3,7 @@ package dashboardserver
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/italypaleale/francis/internal/updatecheck"
 )
 
 const (
@@ -93,6 +96,68 @@ func TestVersion(t *testing.T) {
 		page := `<html><head><meta name="francis-dashboard-mode" content="embedded" /></head></html>`
 		_, err := New(Options{Files: fstest.MapFS{"index.html": {Data: []byte(page)}}, Mode: ModeEmbedded, Version: "1.2.3"})
 		require.NoError(t, err)
+	})
+}
+
+func TestLatest(t *testing.T) {
+	release := updatecheck.Release{
+		Version:      "v1.2.0",
+		Link:         "https://github.com/ItalyPaleAle/francis/releases/tag/v1.2.0",
+		ReleaseNotes: "## Fixes\n\n- One",
+	}
+
+	newDashboard := func(t *testing.T, latest func(ctx context.Context) (updatecheck.Release, bool)) *Dashboard {
+		t.Helper()
+
+		d, err := New(Options{Files: testFiles(), Mode: ModeStandalone, LatestRelease: latest})
+		require.NoError(t, err)
+		return d
+	}
+
+	t.Run("serves the latest release", func(t *testing.T) {
+		d := newDashboard(t, func(context.Context) (updatecheck.Release, bool) { return release, true })
+
+		w := get(d, http.MethodGet, "/latest.json", "Accept", "application/json")
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+		assert.Equal(t, "no-cache", w.Header().Get("Cache-Control"))
+		assert.JSONEq(t, `{"version":"v1.2.0","link":"https://github.com/ItalyPaleAle/francis/releases/tag/v1.2.0","releaseNotes":"## Fixes\n\n- One"}`, w.Body.String())
+	})
+
+	t.Run("serves null when the latest release is unknown", func(t *testing.T) {
+		d := newDashboard(t, func(context.Context) (updatecheck.Release, bool) { return updatecheck.Release{}, false })
+
+		w := get(d, http.MethodGet, "/latest.json", "Accept", "application/json")
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "null", w.Body.String())
+	})
+
+	t.Run("serves null when update checks are off", func(t *testing.T) {
+		d := newDashboard(t, nil)
+
+		w := get(d, http.MethodGet, "/latest.json", "Accept", "application/json")
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "null", w.Body.String())
+	})
+
+	t.Run("asks for the latest release on every request", func(t *testing.T) {
+		// The checker decides how long a release stays cached, so a newer one shows up without restarting the server
+		current := release
+		d := newDashboard(t, func(context.Context) (updatecheck.Release, bool) { return current, true })
+
+		get(d, http.MethodGet, "/latest.json")
+		current.Version = "v1.3.0"
+		w := get(d, http.MethodGet, "/latest.json")
+		assert.Contains(t, w.Body.String(), `"version":"v1.3.0"`)
+	})
+
+	t.Run("answers HEAD without a body", func(t *testing.T) {
+		d := newDashboard(t, func(context.Context) (updatecheck.Release, bool) { return release, true })
+
+		w := get(d, http.MethodHead, "/latest.json")
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Empty(t, w.Body.Bytes())
+		assert.NotEqual(t, "0", w.Header().Get("Content-Length"))
 	})
 }
 

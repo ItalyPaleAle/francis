@@ -73,6 +73,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # latest-version.ts reads the latest release and its notes from the tags
+          fetch-tags: true
 
       - name: Resolve deployment target
         id: target
@@ -81,6 +83,17 @@ jobs:
           INPUT_REF: ${{ inputs.ref }}
           INPUT_ENVIRONMENT: ${{ inputs.environment }}
         run: ./scripts/vercel-deploy-target.sh
+
+      - name: Set up Node.js
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          working-directory: dashboard
+          install: false
+
+      # Sets LATEST_DOCUMENT to the JSON payload published at /latest
+      - name: Build the latest version document
+        run: |
+          node scripts/latest-version.ts --github-env LATEST_DOCUMENT
 
       - name: Check out target ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,8 +105,10 @@ jobs:
       # Installed before authenticating, so no package install script runs while the Vercel token is in the environment
       - name: Install Vercel CLI
         run: |
-          npm install --global --ignore-scripts "vercel@${VERCEL_CLI_VERSION}"
-          vercel --version
+          vercel_prefix="${RUNNER_TEMP}/vercel-cli"
+          npm install --global --prefix "$vercel_prefix" --ignore-scripts "vercel@${VERCEL_CLI_VERSION}"
+          PATH="$vercel_prefix/bin:$PATH" vercel --version
+          echo "$vercel_prefix/bin" >> "$GITHUB_PATH"
 
       # Sets VERCEL_TOKEN and VERCEL_ORG_ID for the following steps
       - name: Authenticate Vercel CLI
@@ -109,7 +124,7 @@ jobs:
           DEPLOY_REF: ${{ steps.target.outputs.ref }}
           VERCEL_ENVIRONMENT: ${{ steps.target.outputs.environment }}
         run: |
-          url=$(vercel deploy --yes --environment="${VERCEL_ENVIRONMENT}")
+          url=$(vercel deploy --yes --environment="${VERCEL_ENVIRONMENT}" --build-env "FRANCIS_LATEST=${LATEST_DOCUMENT}")
 
           echo "Deployed ${DEPLOY_REF} to ${VERCEL_ENVIRONMENT}: ${url}"
           echo "url=${url}" >> "${GITHUB_OUTPUT}"

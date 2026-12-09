@@ -191,6 +191,9 @@ management:
   # Add "https://my.gofrancis.dev" to allow the hosted dashboard
   # The dashboard the API serves itself needs no entry, and "*" allows any origin
   allowedOrigins: []
+  # Disable daily checks for new Francis releases
+  # Checks are anonymous and do not send telemetry information, however the server's access log may store your node's public IP address for a brief period
+  disableUpdateChecks: false
   tls:
     # Name of an existing kubernetes.io/tls Secret, whose certificate the management API serves over HTTPS
     # When empty the API is served over plain HTTP, and the runtime logs a warning because it listens on a non-loopback address

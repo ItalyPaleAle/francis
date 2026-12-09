@@ -76,7 +76,7 @@ The API exposes actor state and workflow inputs and outputs, so treat access to 
 
 ### Scopes
 
-Every route requires a scope (except `GET /api/v1/token`). Tokens in `readOnlyTokens` receive every scope except those ending in `:manage`, while tokens in `managementTokens` receive every scope.
+Every route requires a scope (except `GET /api/v1/token` and `GET /api/v1/version`). Tokens in `readOnlyTokens` receive every scope except those ending in `:manage`, while tokens in `managementTokens` receive every scope.
 
 | Scope | Grants | Management token required |
 | --- | --- | --- |
@@ -100,6 +100,8 @@ In addition, there are two public routes which don't require a token:
 - `GET /api/v1/openapi.yaml` returning the OpenAPI description of the API
 
 `GET /api/v1/token` accepts any valid token, without requiring a scope, and returns the scopes the token grants. Clients can use it to tell a read-only token from a management token before offering actions.
+
+`GET /api/v1/version` also accepts any valid token, and returns the version of Francis running the server that answers, such as `{"version":"1.2.3"}`. The [dashboard](/docs/dashboard#update-notifications) compares it to the latest release. Servers before v0.4.0 answer `404`.
 
 Paths outside `/api/` and `/healthz` belong to the [dashboard](/docs/dashboard).
 

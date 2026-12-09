@@ -17,6 +17,7 @@ import (
 	"github.com/italypaleale/francis/internal/buildinfo"
 	"github.com/italypaleale/francis/internal/dashboardserver"
 	"github.com/italypaleale/francis/internal/netutils"
+	"github.com/italypaleale/francis/internal/updatecheck"
 )
 
 func init() {
@@ -30,11 +31,13 @@ func runDashboard(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("dashboard", flag.ExitOnError)
 
 	var (
-		bind string
-		port int
+		bind                string
+		port                int
+		disableUpdateChecks bool
 	)
 	fs.StringVar(&bind, "bind", "127.0.0.1", "Address to listen on")
 	fs.IntVar(&port, "port", 7402, "Port to listen on")
+	fs.BoolVar(&disableUpdateChecks, "disable-update-checks", false, "Disable anonymous daily checks for new Francis releases")
 	_ = fs.Parse(args)
 
 	if port < 1 || port > 65535 {
@@ -48,7 +51,17 @@ func runDashboard(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	err := serveDashboard(ctx, files, net.JoinHostPort(bind, strconv.Itoa(port)))
+	// The dashboard tells users of an outdated cluster about the latest release, which is fetched now so it's ready when they sign in
+	var latestRelease func(ctx context.Context) (updatecheck.Release, bool)
+	if !disableUpdateChecks {
+		checker := updatecheck.New(updatecheck.Options{
+			Logger: slog.Default().With("scope", "updatecheck"),
+		})
+		checker.Start()
+		latestRelease = checker.Latest
+	}
+
+	err := serveDashboard(ctx, files, net.JoinHostPort(bind, strconv.Itoa(port)), latestRelease)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
@@ -58,11 +71,13 @@ func runDashboard(ctx context.Context, args []string) int {
 }
 
 // serveDashboard serves the dashboard in standalone mode on addr until the context is canceled
-func serveDashboard(ctx context.Context, files fs.FS, addr string) error {
+// latestRelease reports the latest release to the dashboard, and is nil when update checks are off
+func serveDashboard(ctx context.Context, files fs.FS, addr string, latestRelease func(ctx context.Context) (updatecheck.Release, bool)) error {
 	handler, err := dashboardserver.New(dashboardserver.Options{
-		Files:   files,
-		Mode:    dashboardserver.ModeStandalone,
-		Version: buildinfo.AppVersion,
+		Files:         files,
+		Mode:          dashboardserver.ModeStandalone,
+		Version:       buildinfo.AppVersion,
+		LatestRelease: latestRelease,
 	})
 	if err != nil {
 		return err

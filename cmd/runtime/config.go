@@ -82,6 +82,9 @@ type managementConfig struct {
 	// AllowedOrigins lists the browser origins that may call the API, such as a dashboard served by "francis dashboard"
 	// Add `https://my.gofrancis.dev` to allow the hosted dashboard service
 	AllowedOrigins []string `yaml:"allowedOrigins"`
+	// DisableUpdateChecks disable daily checks for new Francis releases
+	// Checks are anonymous and do not send telemetry information, however the server's access log may store your node's public IP address for a brief period
+	DisableUpdateChecks bool `yaml:"disableUpdateChecks"`
 }
 
 type managementTLSConfig struct {

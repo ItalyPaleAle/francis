@@ -51,6 +51,9 @@ func (s *Server) routes() http.Handler {
 	// Any valid token can describe itself, which is how clients learn whether they may offer actions
 	handle(api, http.MethodGet, "/token", s.handleGetToken, s.middlewareAuthenticate)
 
+	// Any valid token can learn the version of Francis, which is how the dashboard tells whether a newer release exists
+	handle(api, http.MethodGet, "/version", s.handleGetVersion, s.middlewareAuthenticate)
+
 	// Cluster
 	handle(api, http.MethodGet, "/cluster/summary", s.handleClusterSummary, s.middlewareRequireScope(ScopeClusterRead))
 	handle(api, http.MethodGet, "/cluster/ca", s.handleClusterCA, s.middlewareRequireScope(ScopeClusterRead))
@@ -183,5 +186,32 @@ func (s *Server) handleGetToken(w http.ResponseWriter, r *http.Request) *apiErro
 	}
 
 	writeJSON(w, http.StatusOK, res)
+	return nil
+}
+
+type versionJSON struct {
+	// The version of Francis, such as 1.2.3, or the name of a development build, such as canary
+	Version string `json:"version" example:"1.2.3"`
+} //	@name	Version
+
+// handleGetVersion serves GET /api/v1/version
+//
+//	@Summary		Get the version of Francis
+//	@ID				getVersion
+//	@Description	Requires a valid token, with no particular scope.
+//	@Description
+//	@Description	Returns the version of Francis running the server that answers, such as `1.2.3` for a release, or the name of a development build, such as `canary`.
+//	@Description	The dashboard compares it to the latest release to tell users of an outdated cluster about it.
+//	@Description	Added in v0.4.0: older servers answer `404`.
+//	@Tags			Meta
+//	@Security		bearerAuth
+//	@Produce		json
+//	@Success		200	{object}	versionJSON			"The version of Francis"
+//	@Failure		401	{object}	apiError			"`unauthorized`: the bearer token is missing or unknown"
+//	@Header			all	{string}	X-Request-Id		"A unique ID assigned to the request, also returned as requestId in error bodies and recorded in audit logs"
+//	@Header			401	{string}	WWW-Authenticate	"Always Bearer realm="francis-management" when the token is missing or unknown"
+//	@Router			/api/v1/version [get]
+func (s *Server) handleGetVersion(w http.ResponseWriter, r *http.Request) *apiError {
+	writeJSON(w, http.StatusOK, versionJSON{Version: s.cfg.Version})
 	return nil
 }

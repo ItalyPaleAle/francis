@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/components/sqlite"
+	"github.com/italypaleale/francis/internal/buildinfo"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/testutil"
 )
@@ -145,4 +147,60 @@ func TestHostLocalManagementAPIInvalidConfig(t *testing.T) {
 	)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "management API")
+}
+
+func TestModuleVersion(t *testing.T) {
+	// buildInfo describes an app that depends on the given modules
+	buildInfo := func(deps ...*debug.Module) *debug.BuildInfo {
+		return &debug.BuildInfo{
+			Main: debug.Module{Path: "example.com/app"},
+			Deps: append([]*debug.Module{{Path: "golang.org/x/net", Version: "v0.50.0"}}, deps...),
+		}
+	}
+
+	tests := []struct {
+		name string
+		info *debug.BuildInfo
+		want string
+	}{
+		{
+			name: "a release",
+			info: buildInfo(&debug.Module{Path: "github.com/italypaleale/francis", Version: "v1.2.3"}),
+			want: "1.2.3",
+		},
+		{
+			name: "a commit after a release",
+			info: buildInfo(&debug.Module{Path: "github.com/italypaleale/francis", Version: "v1.2.4-0.20261208100000-abcdef123456"}),
+			want: "1.2.4-0.20261208100000-abcdef123456",
+		},
+		{
+			name: "replaced with another version",
+			info: buildInfo(&debug.Module{
+				Path:    "github.com/italypaleale/francis",
+				Version: "v1.2.3",
+				Replace: &debug.Module{Path: "github.com/example/francis-fork", Version: "v1.2.5"},
+			}),
+			want: "1.2.5",
+		},
+		{
+			name: "replaced with a local directory",
+			info: buildInfo(&debug.Module{
+				Path:    "github.com/italypaleale/francis",
+				Version: "v1.2.3",
+				Replace: &debug.Module{Path: "../francis"},
+			}),
+			want: buildinfo.AppVersion,
+		},
+		{
+			name: "not a dependency",
+			info: &debug.BuildInfo{Main: debug.Module{Path: "github.com/italypaleale/francis", Version: "(devel)"}},
+			want: buildinfo.AppVersion,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, moduleVersion(tc.info))
+		})
+	}
 }

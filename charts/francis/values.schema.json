@@ -177,6 +177,10 @@
           "uniqueItems": true,
           "items": { "type": "string", "minLength": 1 }
         },
+        "disableUpdateChecks": {
+          "description": "Disable anonymous daily checks for new Francis releases.",
+          "type": "boolean"
+        },
         "tls": {
           "type": "object",
           "properties": {

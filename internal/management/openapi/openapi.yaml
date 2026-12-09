@@ -1387,6 +1387,16 @@ components:
       required:
       - scopes
       type: object
+    Version:
+      properties:
+        version:
+          description: The version of Francis, such as 1.2.3, or the name of a development
+            build, such as canary
+          example: 1.2.3
+          type: string
+      required:
+      - version
+      type: object
     Workflow:
       properties:
         conflicts:
@@ -3635,6 +3645,50 @@ paths:
       security:
       - bearerAuth: []
       summary: Describe the caller's token
+      tags:
+      - Meta
+  /api/v1/version:
+    get:
+      description: |-
+        Requires a valid token, with no particular scope.
+
+        Returns the version of Francis running the server that answers, such as `1.2.3` for a release, or the name of a development build, such as `canary`.
+        The dashboard compares it to the latest release to tell users of an outdated cluster about it.
+        Added in v0.4.0: older servers answer `404`.
+      operationId: getVersion
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Version'
+          description: The version of Francis
+          headers:
+            X-Request-Id:
+              description: A unique ID assigned to the request, also returned as requestId
+                in error bodies and recorded in audit logs
+              schema:
+                type: string
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: '`unauthorized`: the bearer token is missing or unknown'
+          headers:
+            WWW-Authenticate:
+              description: Always Bearer realm="francis-management" when the token
+                is missing or unknown
+              schema:
+                type: string
+            X-Request-Id:
+              description: A unique ID assigned to the request, also returned as requestId
+                in error bodies and recorded in audit logs
+              schema:
+                type: string
+      security:
+      - bearerAuth: []
+      summary: Get the version of Francis
       tags:
       - Meta
   /api/v1/workflows:

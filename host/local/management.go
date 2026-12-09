@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/tls"
 	"log/slog"
+	"runtime/debug"
+	"strings"
 
 	"github.com/italypaleale/francis/components"
+	"github.com/italypaleale/francis/internal/buildinfo"
 	"github.com/italypaleale/francis/internal/management"
 	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/protocol"
@@ -46,11 +49,41 @@ func (h *Host) newManagementServer(opts ManagementOptions, log *slog.Logger) (*m
 		AllowedOrigins:   opts.AllowedOrigins,
 	}
 
+	// The app is built without the build-time variables of the runtime binary, so the API reports the version of the Francis module instead
+	info, ok := debug.ReadBuildInfo()
+	if ok {
+		cfg.Version = moduleVersion(info)
+	}
+
 	return management.NewServer(management.ServerOptions{
 		Config:  cfg,
 		Backend: &managementBackend{h: h},
 		Logger:  log,
 	})
+}
+
+// francisModule is the path of the Francis module, which the app depends on
+const francisModule = "github.com/italypaleale/francis"
+
+// moduleVersion returns the version of the Francis module the app was built with, such as 1.2.3, in the format of the runtime binary's versions
+func moduleVersion(info *debug.BuildInfo) string {
+	for _, dep := range info.Deps {
+		if dep.Path != francisModule {
+			continue
+		}
+
+		version := dep.Version
+		if dep.Replace != nil {
+			version = dep.Replace.Version
+		}
+		if version == "" || version == "(devel)" {
+			break
+		}
+
+		return strings.TrimPrefix(version, "v")
+	}
+
+	return buildinfo.AppVersion
 }
 
 // managementBackend implements management.Backend for a local host

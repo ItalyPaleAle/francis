@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/italypaleale/francis/internal/updatecheck"
 )
 
 func TestServeDashboard(t *testing.T) {
@@ -28,7 +30,9 @@ func TestServeDashboard(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- serveDashboard(ctx, files, addr)
+		done <- serveDashboard(ctx, files, addr, func(context.Context) (updatecheck.Release, bool) {
+			return updatecheck.Release{Version: "v1.3.0", Link: "https://github.com/ItalyPaleAle/francis/releases/tag/v1.3.0"}, true
+		})
 	}()
 
 	// Wait for the server to accept connections
@@ -51,6 +55,18 @@ func TestServeDashboard(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, res.StatusCode)
 	assert.Contains(t, string(body), `content="standalone"`)
+
+	// The page gets the latest release from the server that serves it
+	req, err = http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/latest.json", nil)
+	require.NoError(t, err)
+	res, err = http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer res.Body.Close()
+
+	body, err = io.ReadAll(res.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, res.StatusCode)
+	assert.JSONEq(t, `{"version":"v1.3.0","link":"https://github.com/ItalyPaleAle/francis/releases/tag/v1.3.0"}`, string(body))
 
 	// Canceling the context stops the server
 	cancel()

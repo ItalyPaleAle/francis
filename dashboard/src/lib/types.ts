@@ -35,6 +35,13 @@ export interface Token {
     scopes: Scope[]
 }
 
+// The version of Francis running the server, from GET /version
+// Added in v0.4.0
+export interface Version {
+    // A release such as "1.2.3", or a development build such as "canary"
+    version: string
+}
+
 // Cluster
 
 export interface BoundedCount {

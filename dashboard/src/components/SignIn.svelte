@@ -2,6 +2,7 @@
 import { getToken, isApiError } from '$lib/api'
 import { endpoints, standalone } from '$lib/endpoints.svelte'
 import { session } from '$lib/session.svelte'
+import { updates } from '$lib/updates.svelte'
 import Button from './Button.svelte'
 import Icon from './Icon.svelte'
 import Wordmark from './Wordmark.svelte'
@@ -27,6 +28,9 @@ async function submit(event: SubmitEvent) {
     try {
         const res = await getToken(value)
         session.start(value, res.scopes)
+
+        // Signing in is connecting to the cluster, which is when the user hears of a newer release than the one it runs
+        void updates.check()
     } catch (err) {
         if (isApiError(err, 'unauthorized')) {
             error = "The server doesn't accept this token."

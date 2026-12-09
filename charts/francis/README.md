@@ -401,6 +401,7 @@ Anything else can be set through `extraEnv`, since the runtime reads the standar
 | `management.readOnlyTokens` | list | `[]` | Bearer tokens that get every scope except actions. Each must be at least 32 characters. |
 | `management.managementTokens` | list | `[]` | Bearer tokens that get every scope, including actions. Each must be at least 32 characters, and no token may also be a read-only token. |
 | `management.allowedOrigins` | list | `[]` | Browser origins allowed to call the API across origins, such as a standalone dashboard at `http://localhost:7402`, or `https://my.gofrancis.dev` for the hosted dashboard. `*` allows any origin. |
+| `management.disableUpdateChecks` | bool | `false` | Disable anonymous daily checks for new Francis releases. |
 | `management.tls.existingSecret` | string | `""` | Existing `kubernetes.io/tls` Secret to serve HTTPS from. Plain HTTP when empty. |
 | `management.service.type` | string | `ClusterIP` | Type of the management Service. |
 | `management.service.nodePort` | int | `null` | Node port, for `NodePort` and `LoadBalancer`. |

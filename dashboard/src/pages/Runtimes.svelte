@@ -157,7 +157,7 @@ function downloadBundle(bundle: string) {
                         </table>
                     </div>
 
-                    <div class="mt-4">
+                    <div class="mt-4 max-w-xl">
                         <div class="mb-2 flex items-center justify-between gap-2">
                             <h3 class="text-xs font-medium text-gray-700 dark:text-gray-300">Bundle to pin</h3>
                             <span class="inline-flex items-center gap-2">

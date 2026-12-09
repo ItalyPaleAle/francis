@@ -238,6 +238,9 @@ management:
     - {{ . | quote }}
   {{- end }}
   {{- end }}
+  {{- if .Values.management.disableUpdateChecks }}
+  disableUpdateChecks: true
+  {{- end }}
   {{- if .Values.management.tls.existingSecret }}
   tls:
     certFile: {{ printf "%s/tls.crt" (include "francis.managementTLSMountPath" .) | quote }}

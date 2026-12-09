@@ -24,6 +24,7 @@ import (
 	"github.com/italypaleale/francis/internal/providerfactory"
 	"github.com/italypaleale/francis/internal/runtime"
 	timeutils "github.com/italypaleale/francis/internal/time"
+	"github.com/italypaleale/francis/internal/updatecheck"
 )
 
 func main() {
@@ -183,6 +184,15 @@ func run(ctx context.Context, cfg *config) error {
 		mgmtCfg.Dashboard = dashboard.Files()
 		if mgmtCfg.Dashboard == nil {
 			log.Warn("This binary was built without the management dashboard, so only the management API is served")
+		}
+
+		// The dashboard tells users of an outdated cluster about the latest release, which is fetched now so it's ready when they sign in
+		if mgmtCfg.Dashboard != nil && !cfg.Management.DisableUpdateChecks {
+			checker := updatecheck.New(updatecheck.Options{
+				Logger: log.With("scope", "updatecheck"),
+			})
+			checker.Start()
+			mgmtCfg.LatestRelease = checker.Latest
 		}
 
 		opts = append(opts, runtime.WithManagement(mgmtCfg))

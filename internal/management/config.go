@@ -1,11 +1,15 @@
 package management
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net"
+
+	"github.com/italypaleale/francis/internal/buildinfo"
+	"github.com/italypaleale/francis/internal/updatecheck"
 )
 
 // DefaultBind is the listen address used when the configuration does not set one
@@ -34,12 +38,21 @@ type Config struct {
 	// AllowedOrigins lists the browser origins that may call the API, such as a dashboard served by the "francis dashboard" command
 	// Each is a scheme, host, and optional port, such as "http://localhost:7402", or "*" for any origin
 	AllowedOrigins []string
+	// Version is the version of Francis that the API reports, and that the dashboard compares to the latest release
+	// If empty, it's the version of this binary
+	Version string
+	// LatestRelease reports the latest release of Francis to the dashboard served with the API
+	// If nil, the dashboard doesn't learn of new releases
+	LatestRelease func(ctx context.Context) (updatecheck.Release, bool)
 }
 
 // Validate checks the configuration and applies defaults
 func (c *Config) Validate() error {
 	if c.Bind == "" {
 		c.Bind = DefaultBind
+	}
+	if c.Version == "" {
+		c.Version = buildinfo.AppVersion
 	}
 
 	_, _, err := net.SplitHostPort(c.Bind)

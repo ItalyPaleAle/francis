@@ -26,6 +26,7 @@ import type {
     Placement,
     Runtime,
     Token,
+    Version,
     WorkflowEvent,
     Workflows,
 } from './types'
@@ -173,6 +174,11 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
 
 export function getToken(token?: string, signal?: AbortSignal) {
     return request<Token>('/token', { token, signal })
+}
+
+// getVersion returns the version of Francis running the server, which answers 404 when it predates v0.4.0
+export function getVersion(signal?: AbortSignal) {
+    return request<Version>('/version', { signal })
 }
 
 // An endpoint that doesn't answer its check by then is reported as unreachable, since an address nothing listens on can otherwise hang for minutes

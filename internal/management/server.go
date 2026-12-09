@@ -12,7 +12,6 @@ import (
 	"k8s.io/utils/clock"
 
 	"github.com/italypaleale/francis/components"
-	"github.com/italypaleale/francis/internal/buildinfo"
 	"github.com/italypaleale/francis/internal/dashboardserver"
 	"github.com/italypaleale/francis/internal/netutils"
 )
@@ -91,9 +90,10 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	// Load the dashboard's files
 	if opts.Config.Dashboard != nil {
 		s.dashboard, err = dashboardserver.New(dashboardserver.Options{
-			Files:   opts.Config.Dashboard,
-			Mode:    dashboardserver.ModeEmbedded,
-			Version: buildinfo.AppVersion,
+			Files:         opts.Config.Dashboard,
+			Mode:          dashboardserver.ModeEmbedded,
+			Version:       opts.Config.Version,
+			LatestRelease: opts.Config.LatestRelease,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to load the management dashboard: %w", err)

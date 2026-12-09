@@ -9,6 +9,7 @@ import { session } from '$lib/session.svelte'
 import ErrorPanel from './ErrorPanel.svelte'
 import Icon from './Icon.svelte'
 import PoweredBy from './PoweredBy.svelte'
+import ReleaseNotes from './ReleaseNotes.svelte'
 import Toasts from './Toasts.svelte'
 import Wordmark from './Wordmark.svelte'
 
@@ -171,3 +172,4 @@ function signOut() {
 </div>
 
 <Toasts />
+<ReleaseNotes />

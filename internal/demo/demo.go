@@ -54,6 +54,9 @@ type Options struct {
 	HoldLease bool
 	// ManyJobs dispatches more jobs than the cluster summary counts, so it shows capped counts
 	ManyJobs bool
+	// UpdateAvailable reports an older version of Francis than the sample latest release, so the dashboard tells its users about the release
+	// Without it, the dashboard gets no latest release
+	UpdateAvailable bool
 	// Logger is the slog logger
 	// If nil, logs are discarded
 	Logger *slog.Logger
@@ -138,6 +141,8 @@ func Run(ctx context.Context, opts Options) error {
 			ManagementTokens: []string{ManagementToken},
 			Dashboard:        opts.Dashboard,
 			AllowedOrigins:   opts.AllowedOrigins,
+			Version:          demoVersion(opts),
+			LatestRelease:    demoLatestRelease(opts),
 		}),
 	)
 	if err != nil {

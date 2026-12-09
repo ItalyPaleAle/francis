@@ -5,10 +5,12 @@ import Icon from './Icon.svelte'
 interface Props {
     open: boolean
     title: string
+    // wide makes room for long content, such as release notes, which a confirmation doesn't need
+    wide?: boolean
     children: Snippet
 }
 
-let { open = $bindable(), title, children }: Props = $props()
+let { open = $bindable(), title, wide = false, children }: Props = $props()
 
 const uid = $props.id()
 
@@ -39,7 +41,7 @@ function onclick(event: MouseEvent) {
     onclose={() => (open = false)}
     {onclick}
     aria-labelledby={`${uid}-title`}
-    class="m-auto w-[calc(100%-2rem)] max-w-md rounded-xl border border-gray-200 bg-gray-0 p-0 text-gray-900 shadow-[0_8px_32px_-8px] shadow-gray-1000/25 backdrop:bg-gray-1000/40 dark:border-gray-800 dark:bg-gray-950 dark:text-gray-100 dark:backdrop:bg-gray-1000/70">
+    class={`m-auto w-[calc(100%-2rem)] ${wide ? 'max-w-2xl' : 'max-w-md'} rounded-xl border border-gray-200 bg-gray-0 p-0 text-gray-900 shadow-[0_8px_32px_-8px] shadow-gray-1000/25 backdrop:bg-gray-1000/40 dark:border-gray-800 dark:bg-gray-950 dark:text-gray-100 dark:backdrop:bg-gray-1000/70`}>
     {#if open}
         <div class="p-5">
             <div class="mb-4 flex items-start justify-between gap-4">

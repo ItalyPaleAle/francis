@@ -30,6 +30,7 @@ Pass flags with `DEMO_FLAGS`:
 - `-bind`: the address of the management API, `127.0.0.1:7401` by default
 - `-lease`: hold the cluster's exclusive-access lease, as a restore would: it evicts the hosts, which keep failing to register again, and the API refuses drains and workflow controls
 - `-many-jobs`: dispatch more than 10,000 pending jobs, so the cluster summary shows capped counts
+- `-update-available`: report an older version of Francis than a sample latest release, so signing in shows the update notification and its release notes
 - `-verbose`: enable verbose logging for the runtime and the hosts
 
 The demo allows `http://localhost:3000` and `http://localhost:7402` as origins, so it also works with `pnpm run dev:standalone` and `francis dashboard`. When the dashboard is built (`make dashboard`), the demo also serves it at `http://127.0.0.1:7401/`.

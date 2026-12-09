@@ -59,6 +59,8 @@ const configData = {
         managementTokens: [MANAGEMENT_TOKEN],
         // Only the 127.0.0.1 origins of the standalone and hosted dashboards are allowed so the standalone dashboard's localhost origin tests a refused one
         allowedOrigins: [STANDALONE_URL, HOSTED_URL],
+        // The tests answer the dashboard's requests for the latest release themselves, so nothing fetches it from gofrancis.dev
+        disableUpdateChecks: true,
     },
     log: {
         level: 'warn',
@@ -135,7 +137,15 @@ async function waitForHTTP(url, timeoutMs) {
 
 try {
     // The standalone dashboard needs nothing else
-    start('dashboard', [RUNTIME_BIN, 'dashboard', '-bind', '127.0.0.1', '-port', String(STANDALONE_PORT)])
+    start('dashboard', [
+        RUNTIME_BIN,
+        'dashboard',
+        '-bind',
+        '127.0.0.1',
+        '-port',
+        String(STANDALONE_PORT),
+        '-disable-update-checks',
+    ])
 
     // The hosted dashboard is static files, which Vite's preview server serves with the headers from vercel.json
     start('hosted', [

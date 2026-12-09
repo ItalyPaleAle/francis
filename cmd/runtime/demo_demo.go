@@ -23,14 +23,16 @@ func runDemo(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("demo", flag.ExitOnError)
 
 	var (
-		bind      string
-		holdLease bool
-		manyJobs  bool
-		verbose   bool
+		bind            string
+		holdLease       bool
+		manyJobs        bool
+		updateAvailable bool
+		verbose         bool
 	)
 	fs.StringVar(&bind, "bind", demo.DefaultManagementBind, "Address of the management API and the dashboard")
 	fs.BoolVar(&holdLease, "lease", false, "Hold the cluster's exclusive-access lease, as a restore would: it evicts the hosts, and the API refuses drains and workflow controls")
 	fs.BoolVar(&manyJobs, "many-jobs", false, "Dispatch more than 10,000 pending jobs, so the cluster summary shows capped counts")
+	fs.BoolVar(&updateAvailable, "update-available", false, "Report an older version of Francis than a sample latest release, so the dashboard tells you about the release and shows its notes")
 	fs.BoolVar(&verbose, "verbose", false, "Log what the runtime and the hosts do")
 	_ = fs.Parse(args)
 
@@ -61,9 +63,10 @@ func runDemo(ctx context.Context, args []string) int {
 			"http://localhost:7402",
 			"http://127.0.0.1:7402",
 		},
-		HoldLease: holdLease,
-		ManyJobs:  manyJobs,
-		Logger:    log,
+		HoldLease:       holdLease,
+		ManyJobs:        manyJobs,
+		UpdateAvailable: updateAvailable,
+		Logger:          log,
 		OnReady: func() {
 			fmt.Printf("The demo cluster is ready.\n\n")
 			fmt.Printf("  Dashboard and management API:  http://%s/\n", displayAddress(bind))

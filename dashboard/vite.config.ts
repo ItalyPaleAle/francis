@@ -1,10 +1,11 @@
-import { readdirSync, readFileSync, rmSync } from 'node:fs'
+import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
 import tailwindcss from '@tailwindcss/vite'
 import { defineConfig, type Plugin, type PluginOption } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import sri from 'vite-plugin-sri-gen'
+import type { LatestRelease } from './src/lib/latest'
 
 const outDir = path.resolve(import.meta.dirname, 'dist')
 
@@ -41,6 +42,46 @@ function hostedVersion(version: string): Plugin {
     }
 }
 
+// parseLatest validates the latest release document in FRANCIS_LATEST, which the Deploy dashboard workflow sets
+// Without it there is no latest release, but a production deployment on Vercel must have one
+function parseLatest(value: string | undefined): LatestRelease | null {
+    if (!value) {
+        if (process.env.VERCEL_ENV == 'production') {
+            throw new Error('FRANCIS_LATEST is not set: deploy the dashboard with the Deploy dashboard workflow')
+        }
+        return null
+    }
+
+    // Keep only the fields the dashboard knows, so the bundle never carries anything else
+    const doc: unknown = JSON.parse(value)
+    const { version, link, releaseNotes } = (doc ?? {}) as Record<string, unknown>
+    if (
+        typeof version != 'string' ||
+        !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) ||
+        typeof link != 'string' ||
+        !link.startsWith('https://') ||
+        (releaseNotes !== undefined && typeof releaseNotes != 'string')
+    ) {
+        throw new Error('FRANCIS_LATEST is not a valid latest version document')
+    }
+    return releaseNotes === undefined ? { version, link } : { version, link, releaseNotes }
+}
+
+// hostedLatest writes the latest release into src/lib/latest.json before the hosted build compiles it in, since no runtime serves the hosted build
+// It always writes the file, so a build without FRANCIS_LATEST never keeps the release of an earlier build
+function hostedLatest(latest: LatestRelease | null): Plugin {
+    return {
+        name: 'hosted-latest',
+        apply: 'build',
+        buildStart() {
+            writeFileSync(
+                path.resolve(import.meta.dirname, 'src/lib/latest.json'),
+                `${JSON.stringify(latest, null, 2)}\n`
+            )
+        },
+    }
+}
+
 // vercelHeaders returns the headers that vercel.json sets on every path of the hosted dashboard
 // The preview server sends them too, so the Playwright tests run the hosted build under the Content-Security-Policy it's deployed with
 function vercelHeaders(): Record<string, string> {
@@ -62,6 +103,8 @@ export default defineConfig(({ mode }) => {
     if (isHosted) {
         // The hosted build names the version it's built as, which matches the runtime's own default when it isn't set
         additionalPlugins.push(hostedVersion(process.env.FRANCIS_VERSION || 'canary'))
+        // The hosted build also compiles in the latest release, from the document the docs site publishes at /latest
+        additionalPlugins.push(hostedLatest(parseLatest(process.env.FRANCIS_LATEST)))
         additionalPlugins.push(
             VitePWA({
                 registerType: 'autoUpdate',
@@ -143,6 +186,11 @@ export default defineConfig(({ mode }) => {
             proxy: {
                 // Send API requests to a runtime with the management API enabled
                 '/api': {
+                    target: process.env.FRANCIS_MANAGEMENT_URL || 'http://localhost:7401',
+                    changeOrigin: true,
+                },
+                // The runtime also serves the latest release
+                '/latest.json': {
                     target: process.env.FRANCIS_MANAGEMENT_URL || 'http://localhost:7401',
                     changeOrigin: true,
                 },

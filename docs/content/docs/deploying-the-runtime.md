@@ -206,6 +206,7 @@ The `dashboard` subcommand, which serves the [standalone dashboard](/docs/dashbo
 | `management.readOnlyTokens` | Bearer tokens that get every scope except those ending in `:manage`, so they can read everything but perform no actions. |
 | `management.managementTokens` | Bearer tokens that get every scope, including actions. When the API is enabled, at least one token is required across the two lists. Every token must be at least 32 characters long, and no token may appear more than once across both lists. |
 | `management.allowedOrigins` | Browser origins allowed to call the management API, such as a [standalone dashboard](/docs/dashboard#standalone) at `http://localhost:7402`, or `https://my.gofrancis.dev` for the [hosted dashboard](/docs/dashboard#hosted). Each is a scheme, host, and optional port, matched exactly, and `"*"` allows any origin. Default empty, in which case only the dashboard served by the runtime itself can call the API from a browser. |
+| `management.disableUpdateChecks` | Disable daily checks for new Francis releases. Checks are anonymous and do not send telemetry information, however the server's access log may store your node's public IP address for a brief period. Default `false`. |
 | `management.tls.certFile` / `keyFile` | Paths to a PEM certificate chain and private key, to serve the management API over HTTPS. Set both or neither. They're loaded at startup, so restart the runtime after renewing the certificate. |
 
 Durations accept Go duration strings (e.g. `"1h"`, `"1500ms"`).

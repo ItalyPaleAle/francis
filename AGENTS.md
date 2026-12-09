@@ -77,7 +77,7 @@ A test that changes the cluster creates its own actors, instances, or hosts thro
 Its code is in `internal/demo`, and the `demo` subcommand only exists in builds with the `demo` build tag.
 If a dashboard change shows data the demo doesn't produce, extend `internal/demo` so the demo keeps covering every page.
 
-## Comments
+## Comments (all languages)
 
 - Exactly one sentence per line
 - There is NO maximum line width: never wrap a single sentence across multiple comment lines, no matter how long that sentence is
@@ -176,3 +176,5 @@ make lint
 ## Git
 
 Do not stage or unstage changes unless the user explicitly asks you to.
+
+Never use git commands to move, rename, or delete files, such as `git mv` or `git rm`, because they stage the change. Use `mv` and `rm` instead.

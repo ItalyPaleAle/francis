@@ -4,8 +4,10 @@ package dashboardserver
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -16,6 +18,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/italypaleale/francis/internal/updatecheck"
 )
 
 // Mode decides where the dashboard sends its API requests
@@ -35,7 +39,10 @@ var (
 	ErrMethodNotAllowed = errors.New("method not allowed, use GET, HEAD")
 )
 
-const indexFile = "index.html"
+const (
+	indexFile  = "index.html"
+	latestFile = "latest.json"
+)
 
 // modeMeta finds the tag in the page that tells the dashboard its mode
 // The page's Content-Security-Policy forbids inline scripts, so the mode travels in a meta tag that the server rewrites
@@ -82,11 +89,15 @@ type Options struct {
 	Mode Mode
 	// Version is the version of Francis serving the dashboard
 	Version string
+	// LatestRelease reports the latest release of Francis, which the page gets from latest.json
+	// If nil, latest.json holds null, as it does when the latest release is unknown
+	LatestRelease func(ctx context.Context) (updatecheck.Release, bool)
 }
 
 // Dashboard serves the compiled dashboard from memory
 type Dashboard struct {
-	files map[string]*file
+	files         map[string]*file
+	latestRelease func(ctx context.Context) (updatecheck.Release, bool)
 }
 
 // file is one of the dashboard's files, with its response headers prepared once
@@ -111,7 +122,8 @@ func New(opts Options) (*Dashboard, error) {
 	}
 
 	d := &Dashboard{
-		files: map[string]*file{},
+		files:         map[string]*file{},
+		latestRelease: opts.LatestRelease,
 	}
 
 	err := fs.WalkDir(opts.Files, ".", func(name string, entry fs.DirEntry, err error) error {
@@ -222,6 +234,12 @@ func (d *Dashboard) Serve(w http.ResponseWriter, r *http.Request) error {
 		name = indexFile
 	}
 
+	// The latest release changes after the server starts, so it's not one of the files loaded at startup
+	if name == latestFile {
+		d.writeLatest(w, r)
+		return nil
+	}
+
 	// Any other path is one of the dashboard's routes, which the page resolves in the browser
 	// Only navigations get the page, so a missing script, stylesheet, or image is a 404 rather than an HTML document
 	f, ok := d.files[name]
@@ -244,6 +262,31 @@ func (d *Dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, ErrMethodNotAllowed):
 		http.Error(w, err.Error(), http.StatusMethodNotAllowed)
+	}
+}
+
+// writeLatest sends the latest release, or null when it's unknown
+// Fetching it again may take a few seconds once a day, which the page waits for without blocking anything else
+func (d *Dashboard) writeLatest(w http.ResponseWriter, r *http.Request) {
+	body := []byte("null")
+	if d.latestRelease != nil {
+		rel, ok := d.latestRelease(r.Context())
+		if ok {
+			enc, err := json.Marshal(rel)
+			if err == nil {
+				body = enc
+			}
+		}
+	}
+
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
 	}
 }
 

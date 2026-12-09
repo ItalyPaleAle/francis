@@ -31,7 +31,7 @@ The runtime binary can also serve the dashboard on its own, without a configurat
 francis dashboard
 ```
 
-It listens on `127.0.0.1:7402` by default. Change it with the `-bind` and `-port` flags, for example `francis dashboard -bind 0.0.0.0 -port 8080`. The command serves plain HTTP and prints a warning when it's reachable from other machines: in that case, put it behind a TLS-terminating proxy.
+It listens on `127.0.0.1:7402` by default. Change it with the `-bind` and `-port` flags, for example `francis dashboard -bind 0.0.0.0 -port 8080`. The command serves plain HTTP and prints a warning when it's reachable from other machines: in that case, put it behind a TLS-terminating proxy. To stop it from checking for [new releases](#update-notifications), pass `-disable-update-checks`.
 
 In the standalone dashboard, add the endpoints to connect to, with the address and port of a runtime's or a local host's management API. Before it saves an endpoint, the dashboard checks that the endpoint answers and allows the dashboard's origin. The browser keeps the list in its local storage, and the dashboard asks for a token each time you connect to an endpoint. The sidebar shows the endpoint you're connected to under **Sign out**, which takes you back to the list.
 
