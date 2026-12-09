@@ -85,7 +85,7 @@ func TestLatest(t *testing.T) {
 		}, rel)
 
 		// The request names the client, but nothing about the server that sends it
-		assert.Equal(t, "Francis", s.headers.Get("User-Agent"))
+		assert.Equal(t, "Francis update checker 1.0", s.headers.Get("User-Agent"))
 		assert.Empty(t, s.headers.Get("Authorization"))
 	})
 
