@@ -58,6 +58,12 @@ export interface ClusterFeatureLevels {
     hostLevels: Record<string, number>
 }
 
+// The actor types that live hosts registered, each counted once however many hosts serve it
+export interface ClusterActorTypes {
+    total: number
+    builtIn: number
+}
+
 export interface ClusterSummary {
     topology: 'remote' | 'local'
     exclusiveLease: { owner: string; expiresAt: string } | null
@@ -65,6 +71,8 @@ export interface ClusterSummary {
     hosts: { total: number; connected: number; draining: number; unreachable: number }
     // Added in v0.4.0
     featureLevels?: ClusterFeatureLevels
+    // Added in v0.4.0
+    actorTypes?: ClusterActorTypes
     placements: number
     activations: { live: number; partial: boolean; errors: HostError[] }
     jobs: Record<string, BoundedCount>

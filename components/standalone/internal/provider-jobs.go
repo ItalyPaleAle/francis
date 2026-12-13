@@ -277,9 +277,13 @@ func (p *Provider) addInitialStateChange(changes *Changes, stateChange *ActorSta
 	}
 	changes.ActorState.Set = append(changes.ActorState.Set, *stateChange)
 
-	p.StateMu.RLock()
-	_, hasEvents := p.WorkflowEvents[stateChange.Key]
-	p.StateMu.RUnlock()
+	// When the events live only in the backing store, memory can't tell whether there are any, so they're always removed
+	hasEvents := true
+	if p.payloadsInMemory() {
+		p.StateMu.RLock()
+		_, hasEvents = p.WorkflowEvents[stateChange.Key]
+		p.StateMu.RUnlock()
+	}
 	if hasEvents {
 		changes.WorkflowEvents.Reset = append(changes.WorkflowEvents.Reset, stateChange.Key)
 	}
@@ -302,8 +306,9 @@ func (p *Provider) persistThenApplyWithState(ctx context.Context, changes *Chang
 	p.Mu.Unlock()
 
 	// The initial state replaces no live state, so any events the actor has belong to an earlier state
+	memEntry := p.memoryStateEntry(stateChange.Value)
 	p.StateMu.Lock()
-	p.ActorState[stateChange.Key] = stateChange.Value
+	p.ActorState[stateChange.Key] = memEntry
 	delete(p.WorkflowEvents, stateChange.Key)
 	p.StateMu.Unlock()
 

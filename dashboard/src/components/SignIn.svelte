@@ -92,9 +92,5 @@ async function submit(event: SubmitEvent) {
 
             <Button type="submit" variant="primary" loading={submitting} class="w-full">Sign in</Button>
         </form>
-
-        <p class="mt-6 text-xs text-gray-500 dark:text-gray-400">
-            The token stays in this tab's session storage and is gone when the tab closes.
-        </p>
     </div>
 </main>

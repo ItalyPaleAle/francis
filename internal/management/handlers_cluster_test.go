@@ -69,6 +69,7 @@ func TestClusterSummaryCounts(t *testing.T) {
 			"latest":     float64(featurelevels.Latest()),
 			"hostLevels": map[string]any{"0": float64(0), "1": float64(0), "2": float64(0)},
 		}, res["featureLevels"])
+		assert.Equal(t, map[string]any{"total": float64(0), "builtIn": float64(0)}, res["actorTypes"])
 		assert.Equal(t, map[string]any{
 			"pending":   map[string]any{"count": float64(summaryCountCap), "truncated": true},
 			"active":    map[string]any{"count": float64(3), "truncated": false},
@@ -81,6 +82,24 @@ func TestClusterSummaryCounts(t *testing.T) {
 				"completed": map[string]any{"count": float64(summaryCountCap), "truncated": true},
 			},
 		}, res["workflows"])
+	})
+
+	t.Run("counts each actor type once however many hosts serve it", func(t *testing.T) {
+		ts := newTestServer(t)
+		ts.provider.EXPECT().GetExclusiveLease(mock.Anything).Return(components.ExclusiveLeaseInfo{}, nil)
+		ts.provider.EXPECT().GetFeatureFloor(mock.Anything).Return(featurelevels.TrustPQ(), nil)
+		ts.provider.EXPECT().CountJobs(mock.Anything, mock.Anything).Return(0, nil)
+		ts.provider.EXPECT().ListStateActorTypes(mock.Anything, workflow.ActorTypePrefix).Return(nil, nil)
+
+		// Both hosts serve "cart", and the orchestrator type is built in
+		orchestrator := workflow.OrchestratorActorType("orders")
+		ts.provider.EXPECT().ListHostDetails(mock.Anything, mock.Anything).Return(components.ListHostDetailsRes{Hosts: []components.HostDetails{
+			{HostID: "h1", ActorTypes: []components.HostActorTypeDetails{{ActorType: "cart"}, {ActorType: orchestrator}}},
+			{HostID: "h2", ActorTypes: []components.HostActorTypeDetails{{ActorType: "cart"}, {ActorType: "user"}}},
+		}}, nil)
+
+		res := decodeJSON(t, ts.do(t, http.MethodGet, "/api/v1/cluster/summary", testReadOnlyToken, ""), http.StatusOK)
+		assert.Equal(t, map[string]any{"total": float64(3), "builtIn": float64(1)}, res["actorTypes"])
 	})
 
 	t.Run("a failed count fails the request", func(t *testing.T) {

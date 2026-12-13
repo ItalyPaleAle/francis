@@ -13,6 +13,7 @@ test('the overview summarizes the cluster', async ({ page }) => {
     // A new cluster starts at the latest feature level, which is 2
     const floor = page.getByText('Feature floor', { exact: true }).locator('..')
     await expect(floor.getByText('2', { exact: true })).toBeVisible()
+    await expect(floor.getByText('All features enabled')).toBeVisible()
 
     // The seeded instances show in the workflow table, linked to the filtered instance list
     const row = page.getByRole('row', { name: /checkout/ })
@@ -21,18 +22,33 @@ test('the overview summarizes the cluster', async ({ page }) => {
     await expect(heading(page)).toHaveText('checkout')
 })
 
-test('the overview leaves out the feature floor when the runtime predates feature levels', async ({ page }) => {
-    // Hosted dashboards can connect to older runtimes that omit featureLevels
+test('the overview counts the actor types and links to their list', async ({ page }) => {
+    await page.goto('/')
+    const actors = page.locator('section', { has: page.getByRole('heading', { name: 'Actors', exact: true }) })
+    const types = actors.getByText('Types', { exact: true }).locator('..')
+
+    // The seeded host serves the checkout workflow, whose actor types are built in
+    await expect(types.getByText(/^\d+ built-in$/)).toBeVisible()
+    await types.getByRole('link').click()
+    await expect(heading(page)).toHaveText('Actor types')
+})
+
+test('the overview leaves out what runtimes before v0.4.0 do not report', async ({ page }) => {
+    // Hosted dashboards can connect to older runtimes that omit featureLevels and actorTypes
     await page.route('**/api/v1/cluster/summary', async (route) => {
         const response = await route.fetch()
-        const { featureLevels, ...summary } = await response.json()
+        const { featureLevels, actorTypes, ...summary } = await response.json()
         expect(featureLevels).toBeDefined()
+        expect(actorTypes).toBeDefined()
         await route.fulfill({ response, json: summary })
     })
 
     await page.goto('/')
-    await expect(page.getByText('Runtime replicas', { exact: true })).toBeVisible()
-    await expect(page.getByText('Feature floor', { exact: true })).toBeHidden()
+    const main = page.getByRole('main')
+    await expect(main.getByText('Runtime replicas', { exact: true })).toBeVisible()
+    await expect(main.getByText('Placements', { exact: true })).toBeVisible()
+    await expect(main.getByText('Feature floor', { exact: true })).toBeHidden()
+    await expect(main.getByText('Types', { exact: true })).toBeHidden()
 })
 
 test('the overview links each job status to the filtered list', async ({ page }) => {

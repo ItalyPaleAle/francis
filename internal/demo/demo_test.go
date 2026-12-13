@@ -59,6 +59,10 @@ func TestRun(t *testing.T) {
 				Floor      int            `json:"floor"`
 				HostLevels map[string]int `json:"hostLevels"`
 			} `json:"featureLevels"`
+			ActorTypes struct {
+				Total   int `json:"total"`
+				BuiltIn int `json:"builtIn"`
+			} `json:"actorTypes"`
 			Jobs      map[string]struct{ Count int }            `json:"jobs"`
 			Workflows map[string]map[string]struct{ Count int } `json:"workflows"`
 		}
@@ -73,6 +77,9 @@ func TestRun(t *testing.T) {
 		assert.Equal(c, 1, summary.FeatureLevels.HostLevels["1"])
 		assert.Equal(c, 3, summary.FeatureLevels.HostLevels["2"])
 		assert.Positive(c, summary.Activations.Live)
+		// The hosts serve the application's actor types next to the built-in ones of the workflows
+		assert.Positive(c, summary.ActorTypes.BuiltIn)
+		assert.Greater(c, summary.ActorTypes.Total, summary.ActorTypes.BuiltIn)
 		for _, status := range []string{"pending", "active", "completed", "dead"} {
 			assert.Positive(c, summary.Jobs[status].Count, "jobs in status %s", status)
 		}

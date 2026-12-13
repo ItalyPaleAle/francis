@@ -10,6 +10,7 @@ import (
 	"github.com/italypaleale/francis/builtin/workflow"
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/featurelevels"
+	"github.com/italypaleale/francis/internal/ref"
 	"github.com/italypaleale/francis/protocol"
 )
 
@@ -50,6 +51,16 @@ type clusterFeatureLevelsJSON struct {
 	HostLevels map[string]int `json:"hostLevels"`
 } //	@name	ClusterFeatureLevels
 
+// clusterActorTypesJSON counts the actor types that live hosts registered
+//
+//	@Description	The actor types that live hosts registered, each counted once however many hosts serve it.
+type clusterActorTypesJSON struct {
+	// The number of distinct actor types
+	Total int `json:"total"`
+	// How many of them are built into Francis, such as workflow actors
+	BuiltIn int `json:"builtIn"`
+} //	@name	ClusterActorTypes
+
 type clusterActivationsJSON struct {
 	// The number of in-memory activations reported by the hosts that answered
 	Live int `json:"live"`
@@ -67,6 +78,7 @@ type clusterSummaryJSON struct {
 	Runtimes      *int                     `json:"runtimes" extensions:"x-nullable"`
 	Hosts         clusterHostsJSON         `json:"hosts"`
 	FeatureLevels clusterFeatureLevelsJSON `json:"featureLevels"`
+	ActorTypes    clusterActorTypesJSON    `json:"actorTypes"`
 	// Total placements across all hosts, from the provider
 	Placements  int                    `json:"placements"`
 	Activations clusterActivationsJSON `json:"activations"`
@@ -83,7 +95,7 @@ type clusterSummaryJSON struct {
 //	@ID				getClusterSummary
 //	@Description	Requires scope `cluster:read`.
 //	@Description
-//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, placements, live activations, jobs by status, and workflow instances by status.
+//	@Description		Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, the actor types the hosts registered, placements, live activations, jobs by status, and workflow instances by status.
 //	@Description		Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
 //	@Description		The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
 //	@Description		The counts are gathered from separate reads and are not transactionally consistent with each other.
@@ -145,7 +157,7 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 		res.Runtimes = &n
 	}
 
-	// Count hosts by state and placements from the provider
+	// Count hosts by state, actor types and placements from the provider
 	hosts, err := s.listAllHosts(ctx)
 	if err != nil {
 		return s.fail(r, "failed to list hosts", err)
@@ -153,6 +165,7 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 
 	reach := s.backend.HostReachability(ctx, hosts)
 	reachable := make([]components.HostDetails, 0, len(hosts))
+	actorTypes := map[string]struct{}{}
 	res.Hosts.Total = len(hosts)
 	for _, h := range hosts {
 		item := newHost(h, reach[h.HostID])
@@ -168,6 +181,19 @@ func (s *Server) handleClusterSummary(w http.ResponseWriter, r *http.Request) *a
 		res.FeatureLevels.HostLevels[strconv.Itoa(item.FeatureLevel)]++
 		if item.State != HostStateUnreachable {
 			reachable = append(reachable, h)
+		}
+
+		// A type served by several hosts is counted once
+		for _, t := range h.ActorTypes {
+			_, seen := actorTypes[t.ActorType]
+			if seen {
+				continue
+			}
+			actorTypes[t.ActorType] = struct{}{}
+			res.ActorTypes.Total++
+			if ref.IsBuiltInActorType(t.ActorType) {
+				res.ActorTypes.BuiltIn++
+			}
 		}
 	}
 

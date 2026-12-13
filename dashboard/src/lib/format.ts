@@ -1,4 +1,4 @@
-import type { BoundedCount, Capacity, Retention, RetentionPolicy } from './types'
+import type { BoundedCount, Capacity, ClusterFeatureLevels, Retention, RetentionPolicy } from './types'
 
 const numberFormat = new Intl.NumberFormat()
 const dateTimeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
@@ -20,6 +20,20 @@ export function formatHostsBelowLevel(hostLevels: Record<string, number>, level:
         .sort(([a], [b]) => a - b)
         .map(([l, n], i) => `${formatCount(n)}${i === 0 ? (n === 1 ? ' host' : ' hosts') : ''} at level ${l}`)
         .join(', ')
+}
+
+// formatFeatureFloor says whether the cluster runs every feature the runtime knows, and if not, which hosts hold the floor back
+export function formatFeatureFloor(levels: ClusterFeatureLevels): string {
+    if (levels.floor >= levels.latest) {
+        return 'All features enabled'
+    }
+
+    // The floor is the lowest level across hosts and runtime replicas, so with no host below the latest level a replica holds it back
+    const below = formatHostsBelowLevel(levels.hostLevels, levels.latest)
+    if (!below) {
+        return `Level ${levels.latest} isn't enabled yet`
+    }
+    return `Level ${levels.latest} waits on ${below}`
 }
 
 export function formatCount(n: number): string {

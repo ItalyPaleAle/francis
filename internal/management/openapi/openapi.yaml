@@ -401,6 +401,20 @@ components:
       - live
       - partial
       type: object
+    ClusterActorTypes:
+      description: The actor types that live hosts registered, each counted once however
+        many hosts serve it.
+      properties:
+        builtIn:
+          description: How many of them are built into Francis, such as workflow actors
+          type: integer
+        total:
+          description: The number of distinct actor types
+          type: integer
+      required:
+      - builtIn
+      - total
+      type: object
     ClusterCA:
       description: The root certificates of the cluster CA, which remote hosts pin
         with `remote.WithPinnedCA` to trust the runtimes on their first connection.
@@ -469,6 +483,8 @@ components:
       properties:
         activations:
           $ref: '#/components/schemas/ClusterActivations'
+        actorTypes:
+          $ref: '#/components/schemas/ClusterActorTypes'
         exclusiveLease:
           allOf:
           - $ref: '#/components/schemas/ExclusiveLease'
@@ -514,6 +530,7 @@ components:
           type: object
       required:
       - activations
+      - actorTypes
       - exclusiveLease
       - featureLevels
       - hosts
@@ -2433,7 +2450,7 @@ paths:
       description: |-
         Requires scope `cluster:read`.
 
-        Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, placements, live activations, jobs by status, and workflow instances by status.
+        Summarizes the cluster: topology, exclusive-access lease, runtime replicas, hosts by state, the feature floor and hosts by feature level, the actor types the hosts registered, placements, live activations, jobs by status, and workflow instances by status.
         Job and workflow instance counts stop at 10,000 per bucket (`truncated: true` then means the real count is at least `count`).
         The live activation count is collected from the hosts that are not unreachable; when some host could not be queried, `activations.partial` is `true` and `activations.live` is a lower bound.
         The counts are gathered from separate reads and are not transactionally consistent with each other.

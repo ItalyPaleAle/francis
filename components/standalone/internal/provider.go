@@ -37,6 +37,9 @@ type Provider struct {
 	// Persistence hook
 	PersistHook PersistHook
 
+	// payloads reads the data of actor state and workflow events from the backing store, and is nil when the core keeps them in memory
+	payloads PayloadStore
+
 	// In-memory data
 	Hosts              map[string]*Host            // host_id -> host
 	HostsByAddress     map[string]string           // address -> host_id
@@ -46,8 +49,11 @@ type Provider struct {
 	AlarmsByID         map[string]*Alarm           // alarm_id -> alarm
 	TerminalJobs       map[string]*TerminalJob     // job_id -> dead job
 	ConsumedJoinTokens map[string]time.Time        // join_token -> expires_at
-	ActorState         map[ActorKey]*StateEntry    // actor_type/actor_id -> state
+	// ActorState holds the state of each actor
+	// When the provider has a PayloadStore, the entries hold no data, which is read from the backing store instead
+	ActorState map[ActorKey]*StateEntry // actor_type/actor_id -> state
 	// WorkflowEvents holds each actor's workflow events sorted by sequence number, and belongs to the StateMu domain because it lives and dies with the actor's state
+	// It stays empty when the provider has a PayloadStore, which reads the events from the backing store instead
 	// A slice stored here is never modified within its length: an append writes past it or into a new slice, so a snapshot taken under the read lock stays valid after the lock is released
 	WorkflowEvents map[ActorKey][]components.WorkflowEvent
 
@@ -85,6 +91,10 @@ type ProviderOptions struct {
 
 	// PersistHook is called after each mutation to persist changes.
 	PersistHook PersistHook
+
+	// PayloadStore reads the data of actor state and workflow events back from the backing store the PersistHook writes to
+	// When it's set, the core doesn't keep that data in memory, and reads it through the store instead
+	PayloadStore PayloadStore
 }
 
 // NewProvider creates a new internal provider.
@@ -114,6 +124,7 @@ func NewProvider(log *slog.Logger, opts ProviderOptions, providerConfig componen
 		Clock:           opts.Clock,
 		CleanupInterval: cleanupInterval,
 		PersistHook:     persistHook,
+		payloads:        opts.PayloadStore,
 
 		Hosts:              make(map[string]*Host),
 		HostsByAddress:     make(map[string]string),

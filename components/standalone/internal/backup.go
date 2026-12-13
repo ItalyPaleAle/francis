@@ -15,7 +15,11 @@ const restoreBatchSize = 1000
 
 // Backup writes a consistent snapshot of all persistent data to w
 // Holding Mu.RLock and StateMu.RLock together while snapshotting prevents concurrent turns from producing torn state-and-alarm snapshots, while keeping stream I/O outside both locks
-func (p *Provider) Backup(_ context.Context, w io.Writer) error {
+func (p *Provider) Backup(ctx context.Context, w io.Writer) error {
+	if !p.payloadsInMemory() {
+		return p.backupFromStore(ctx, w)
+	}
+
 	p.Mu.RLock()
 	p.StateMu.RLock()
 	now := p.Clock.Now()
@@ -57,6 +61,68 @@ func (p *Provider) Backup(_ context.Context, w io.Writer) error {
 	}
 
 	return nil
+}
+
+// backupFromStore writes a consistent snapshot of all persistent data to w, streaming the actor state and workflow events from the backing store rather than collecting them in memory first
+func (p *Provider) backupFromStore(ctx context.Context, w io.Writer) error {
+	// Open the snapshot of the backing store together with the one of the alarms and terminal jobs in memory
+	snap, now, alarmRecs, terminalJobRecs, err := p.openBackupSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	defer snap.Close(ctx)
+
+	// Write the header, which records the format version
+	bw, err := backup.NewWriter(w, now)
+	if err != nil {
+		return err
+	}
+
+	// Stream state, then alarms, then terminal jobs, then workflow events, matching the format's section ordering
+	err = snap.WriteStates(ctx, now, bw)
+	if err != nil {
+		return fmt.Errorf("failed to write actor state: %w", err)
+	}
+	for _, rec := range alarmRecs {
+		err = bw.WriteAlarm(rec)
+		if err != nil {
+			return err
+		}
+	}
+	for _, rec := range terminalJobRecs {
+		err = bw.WriteTerminalJob(rec)
+		if err != nil {
+			return err
+		}
+	}
+	err = snap.WriteWorkflowEvents(ctx, now, bw)
+	if err != nil {
+		return fmt.Errorf("failed to write workflow events: %w", err)
+	}
+
+	return nil
+}
+
+// openBackupSnapshot opens a snapshot of the backing store, and collects the alarms and terminal jobs from memory as of the same moment
+// Holding both write mutexes keeps every writer out, and no writer can be between persisting a change and applying it in memory, so the backing store and memory agree
+// The mutexes are released before the backup is streamed, so writers wait only for the snapshot to open
+func (p *Provider) openBackupSnapshot(ctx context.Context) (PayloadSnapshot, time.Time, []*backup.AlarmRecord, []*backup.TerminalJobRecord, error) {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.stateWriteMu.Lock()
+	defer p.stateWriteMu.Unlock()
+
+	snap, err := p.payloads.BeginPayloadSnapshot(ctx)
+	if err != nil {
+		return nil, time.Time{}, nil, nil, fmt.Errorf("failed to open a snapshot of the backing store: %w", err)
+	}
+
+	p.Mu.RLock()
+	now := p.Clock.Now()
+	alarmRecs, terminalJobRecs := p.snapshotAlarmAndTerminalJobRecordsLocked(now)
+	p.Mu.RUnlock()
+
+	return snap, now, alarmRecs, terminalJobRecs, nil
 }
 
 // snapshotStateRecordsLocked collects non-expired actor state and matching workflow events while StateMu is read-locked
@@ -258,7 +324,7 @@ func (p *Provider) Restore(ctx context.Context, r io.Reader) error {
 				Expiration:     rec.State.Expiration,
 				WorkflowLabels: rec.State.WorkflowLabels,
 			}
-			newActorState[key] = entry
+			newActorState[key] = p.memoryStateEntry(entry)
 			stateSets = append(stateSets, ActorStateChange{Key: key, Value: entry})
 			if hasTx && len(stateSets) >= restoreBatchSize {
 				err = flushStateBatch()
@@ -305,9 +371,12 @@ func (p *Provider) Restore(ctx context.Context, r io.Reader) error {
 			if !hasState {
 				continue
 			}
+			// The history is kept in memory only when the backing store can't serve it
 			event := components.WorkflowEvent{Seq: ev.Seq, Time: ev.Time, Kind: ev.Kind, Data: ev.Data}
-			existing := newWorkflowEvents[key]
-			newWorkflowEvents[key] = mergeSortedEvents(existing, newWorkflowEventsFromSlice(existing, []components.WorkflowEvent{event}))
+			if p.payloadsInMemory() {
+				existing := newWorkflowEvents[key]
+				newWorkflowEvents[key] = mergeSortedEvents(existing, newWorkflowEventsFromSlice(existing, []components.WorkflowEvent{event}))
+			}
 
 			if len(eventSets) > 0 && eventSets[len(eventSets)-1].Key == key {
 				last := &eventSets[len(eventSets)-1]

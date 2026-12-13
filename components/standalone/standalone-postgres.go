@@ -31,6 +31,7 @@ import (
 var postgresMigrations embed.FS
 
 // StandalonePostgresBacked keeps working data in memory and persists changes to PostgreSQL
+// The data of actor state and workflow events is kept only in PostgreSQL, and read from there when needed
 // Persisted state survives process restarts
 type StandalonePostgresBacked struct {
 	*internal.Provider
@@ -142,12 +143,13 @@ func NewStandalonePostgresBacked(log *slog.Logger, opts StandalonePostgresOption
 		s.ownsDB = true
 	}
 
-	// Create the core provider with this as the persistence hook
+	// Create the core provider with this as the persistence hook, reading the data of actor state and workflow events back from PostgreSQL
 	p, err := internal.NewProvider(log, internal.ProviderOptions{
 		ProviderOptions: opts.ProviderOptions,
 		Clock:           opts.Clock,
 		CleanupInterval: opts.CleanupInterval,
 		PersistHook:     s,
+		PayloadStore:    &postgresPayloadStore{s: s},
 	}, providerConfig)
 	if err != nil {
 		if s.ownsDB {
@@ -181,7 +183,7 @@ func (s *StandalonePostgresBacked) Init(ctx context.Context) error {
 		return fmt.Errorf("failed to run migrations: %w", err)
 	}
 
-	// Load all data from DB into memory
+	// Load the working data from DB into memory
 	err = s.loadFromDB(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load data from database: %w", err)
@@ -350,16 +352,10 @@ func (s *StandalonePostgresBacked) loadFromDB(ctx context.Context) error {
 		return fmt.Errorf("failed to load dead jobs: %w", err)
 	}
 
-	// Load actor state
+	// Load the metadata of actor state, leaving the data and the workflow events in the database
 	err = s.loadActorState(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("failed to load actor state: %w", err)
-	}
-
-	// Load workflow events
-	err = s.loadWorkflowEvents(ctx, tx)
-	if err != nil {
-		return fmt.Errorf("failed to load workflow events: %w", err)
 	}
 
 	// Load consumed join tokens
@@ -605,11 +601,12 @@ func (s *StandalonePostgresBacked) loadTerminalJobs(ctx context.Context, tx pgx.
 	return nil
 }
 
+// loadActorState loads the metadata of every actor state, without its data, which the core reads from the database when needed
 func (s *StandalonePostgresBacked) loadActorState(ctx context.Context, tx pgx.Tx) error {
 	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-	rows, err := tx.Query(queryCtx, "SELECT actor_type, actor_id, actor_state_data, actor_state_expiration_time, workflow_labels FROM "+s.tablePrefix+"actor_state")
+	rows, err := tx.Query(queryCtx, "SELECT actor_type, actor_id, actor_state_expiration_time, workflow_labels FROM "+s.tablePrefix+"actor_state")
 	if err != nil {
 		return err
 	}
@@ -618,58 +615,22 @@ func (s *StandalonePostgresBacked) loadActorState(ctx context.Context, tx pgx.Tx
 	for rows.Next() {
 		var (
 			actorType, actorID string
-			data               []byte
 			exp                *time.Time
 			labels             sql.NullString
 		)
 
-		err = rows.Scan(&actorType, &actorID, &data, &exp, &labels)
+		err = rows.Scan(&actorType, &actorID, &exp, &labels)
 		if err != nil {
 			return err
 		}
 
 		entry := &internal.StateEntry{
-			Data:           data,
 			Expiration:     exp,
 			WorkflowLabels: decodeWorkflowLabels(labels),
 		}
 
 		key := internal.NewActorKey(actorType, actorID)
 		s.ActorState[key] = entry
-	}
-
-	err = rows.Err()
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (s *StandalonePostgresBacked) loadWorkflowEvents(ctx context.Context, tx pgx.Tx) error {
-	queryCtx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	// Rows are read in sequence order, so each actor's history is appended already sorted
-	// #nosec G202 -- the only concatenated value is the static table prefix, not user input
-	rows, err := tx.Query(queryCtx, "SELECT actor_type, actor_id, event_seq, event_time, event_kind, event_data FROM "+s.tablePrefix+"workflow_events ORDER BY actor_type, actor_id, event_seq")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var (
-			actorType, actorID string
-			ev                 components.WorkflowEvent
-		)
-
-		err = rows.Scan(&actorType, &actorID, &ev.Seq, &ev.Time, &ev.Kind, &ev.Data)
-		if err != nil {
-			return err
-		}
-
-		key := internal.NewActorKey(actorType, actorID)
-		s.WorkflowEvents[key] = append(s.WorkflowEvents[key], ev)
 	}
 
 	err = rows.Err()

@@ -19,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	clocktesting "k8s.io/utils/clock/testing"
 	_ "modernc.org/sqlite"
@@ -739,7 +740,7 @@ func (p *StandaloneSQLiteBacked) clearData() {
 }
 
 func (p *StandaloneSQLiteBacked) clearDatabase(ctx context.Context) error {
-	tables := []string{"alarms", "active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state"}
+	tables := []string{"alarms", "active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state", "workflow_events"}
 	for _, table := range tables {
 		//nolint:gosec
 		_, err := p.db.ExecContext(ctx, "DELETE FROM "+p.tablePrefix+table)
@@ -855,20 +856,26 @@ func (p *StandaloneSQLiteBacked) SetMaxHosts(n int) {
 }
 
 // GetAllActorState returns all stored actor state
+// The data is read from the database, since the provider doesn't keep it in memory
 func (p *StandaloneSQLiteBacked) GetAllActorState(ctx context.Context) (comptesting.ActorStateSpecCollection, error) {
-	p.Mu.RLock()
-	defer p.Mu.RUnlock()
+	//nolint:gosec
+	rows, err := p.db.QueryContext(ctx, "SELECT actor_type, actor_id, actor_state_data FROM "+p.tablePrefix+"actor_state")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 
-	result := make(comptesting.ActorStateSpecCollection, 0, len(p.ActorState))
-	for key, state := range p.ActorState {
-		result = append(result, comptesting.ActorStateSpec{
-			ActorType: key.ActorType,
-			ActorID:   key.ActorID,
-			Data:      state.Data,
-		})
+	result := make(comptesting.ActorStateSpecCollection, 0)
+	for rows.Next() {
+		var spec comptesting.ActorStateSpec
+		err = rows.Scan(&spec.ActorType, &spec.ActorID, &spec.Data)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, spec)
 	}
 
-	return result, nil
+	return result, rows.Err()
 }
 
 // GetAllHosts returns all stored hosts, host actor types, active actors, and alarms
@@ -959,7 +966,7 @@ func (p *StandalonePostgresBacked) clearData() {
 }
 
 func (p *StandalonePostgresBacked) clearDatabase(ctx context.Context) error {
-	tables := []string{"alarms", "active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state"}
+	tables := []string{"alarms", "active_actors", "host_actor_types", "hosts", "consumed_join_tokens", "actor_state", "workflow_events"}
 	for _, table := range tables {
 		//nolint:gosec
 		_, err := p.db.Exec(ctx, "DELETE FROM "+p.tablePrefix+table)
@@ -1075,20 +1082,26 @@ func (p *StandalonePostgresBacked) SetMaxHosts(n int) {
 }
 
 // GetAllActorState returns all stored actor state
+// The data is read from the database, since the provider doesn't keep it in memory
 func (p *StandalonePostgresBacked) GetAllActorState(ctx context.Context) (comptesting.ActorStateSpecCollection, error) {
-	p.Mu.RLock()
-	defer p.Mu.RUnlock()
+	//nolint:gosec
+	rows, err := p.db.Query(ctx, "SELECT actor_type, actor_id, actor_state_data FROM "+p.tablePrefix+"actor_state")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 
-	result := make(comptesting.ActorStateSpecCollection, 0, len(p.ActorState))
-	for key, state := range p.ActorState {
-		result = append(result, comptesting.ActorStateSpec{
-			ActorType: key.ActorType,
-			ActorID:   key.ActorID,
-			Data:      state.Data,
-		})
+	result := make(comptesting.ActorStateSpecCollection, 0)
+	for rows.Next() {
+		var spec comptesting.ActorStateSpec
+		err = rows.Scan(&spec.ActorType, &spec.ActorID, &spec.Data)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, spec)
 	}
 
-	return result, nil
+	return result, rows.Err()
 }
 
 // GetAllHosts returns all stored hosts, host actor types, active actors, and alarms
@@ -2264,6 +2277,163 @@ func TestStandalonePostgresWorkflowEventPersistence(t *testing.T) {
 	}
 
 	testWorkflowEventPersistence(t, p.Provider, reload, countStored)
+}
+
+func TestStandaloneSQLitePayloadsKeptInDatabase(t *testing.T) {
+	p := initSQLiteTestProvider(t)
+
+	// A new provider over the same (single-connection) in-memory database loads what the first one persisted
+	reload := func(t *testing.T) *internal.Provider {
+		t.Helper()
+		p2, err := NewStandaloneSQLiteBacked(slog.New(slog.DiscardHandler), StandaloneSQLiteOptions{
+			DB:    p.db,
+			Clock: p.Clock,
+		}, comptesting.GetProviderConfig())
+		require.NoError(t, err)
+		err = p2.Init(t.Context())
+		require.NoError(t, err)
+		return p2.Provider
+	}
+
+	testPayloadsKeptInDatabase(t, p.Provider, reload)
+}
+
+func TestStandalonePostgresPayloadsKeptInDatabase(t *testing.T) {
+	p := initPostgresTestProvider(t)
+
+	// A new provider over the same database and schema loads what the first one persisted
+	reload := func(t *testing.T) *internal.Provider {
+		t.Helper()
+		p2, err := NewStandalonePostgresBacked(slog.New(slog.DiscardHandler), StandalonePostgresOptions{
+			DB:    p.db,
+			Clock: p.Clock,
+		}, comptesting.GetProviderConfig())
+		require.NoError(t, err)
+		err = p2.Init(t.Context())
+		require.NoError(t, err)
+		return p2.Provider
+	}
+
+	testPayloadsKeptInDatabase(t, p.Provider, reload)
+}
+
+func TestStandaloneMemoryKeepsPayloadsInMemory(t *testing.T) {
+	p := initTestProvider(t)
+	key := internal.NewActorKey("PayloadActor", "set")
+
+	// Without a database, the data and the events have nowhere to live but memory
+	err := p.SetState(t.Context(), ref.NewActorRef(key.ActorType, key.ActorID), []byte("state"), components.SetStateOpts{
+		AppendEvents: []components.WorkflowEvent{{Seq: 1, Kind: "k", Data: []byte("event")}},
+	})
+	require.NoError(t, err)
+
+	p.StateMu.RLock()
+	defer p.StateMu.RUnlock()
+	require.Contains(t, p.ActorState, key)
+	assert.Equal(t, []byte("state"), p.ActorState[key].Data)
+	assert.Len(t, p.WorkflowEvents[key], 1)
+}
+
+// testPayloadsKeptInDatabase verifies that a provider with a database keeps the data of actor state and workflow events only there, on every path that stores state, while still returning them
+func testPayloadsKeptInDatabase(t *testing.T, p *internal.Provider, reload func(t *testing.T) *internal.Provider) {
+	const actorType = "PayloadActor"
+	ctx := t.Context()
+	events := []components.WorkflowEvent{
+		{Seq: 1, Time: time.UnixMilli(p.Clock.Now().UnixMilli()), Kind: "started", Data: []byte("event-1")},
+		{Seq: 2, Time: time.UnixMilli(p.Clock.Now().UnixMilli()), Kind: "completed", Data: []byte("event-2")},
+	}
+
+	// requireNoPayloadsInMemory asserts the provider knows the actor has state, but holds neither its data nor any workflow event
+	requireNoPayloadsInMemory := func(t *testing.T, prov *internal.Provider, actorID string) {
+		t.Helper()
+		prov.StateMu.RLock()
+		defer prov.StateMu.RUnlock()
+		key := internal.NewActorKey(actorType, actorID)
+		require.Contains(t, prov.ActorState, key)
+		assert.Nil(t, prov.ActorState[key].Data)
+		assert.Empty(t, prov.WorkflowEvents)
+	}
+
+	// requireState asserts the provider returns the actor's data, both on its own and in a listing that includes data
+	requireState := func(t *testing.T, prov *internal.Provider, actorID string, expect []byte) {
+		t.Helper()
+		data, err := prov.GetState(ctx, ref.NewActorRef(actorType, actorID))
+		require.NoError(t, err)
+		assert.Equal(t, expect, data)
+
+		res, err := prov.ListStates(ctx, components.ListStatesReq{ActorType: actorType, IncludeData: true})
+		require.NoError(t, err)
+		listed := make(map[string][]byte, len(res.States))
+		for _, st := range res.States {
+			listed[st.ActorID] = st.Data
+		}
+		assert.Equal(t, expect, listed[actorID])
+	}
+
+	// requireEvents asserts the provider returns the actor's workflow events, comparing times as instants
+	requireEvents := func(t *testing.T, prov *internal.Provider, actorID string) {
+		t.Helper()
+		res, err := prov.ListWorkflowEvents(ctx, components.ListWorkflowEventsReq{ActorType: actorType, ActorID: actorID})
+		require.NoError(t, err)
+		require.Len(t, res.Events, len(events))
+		for i, ev := range res.Events {
+			assert.Equal(t, events[i].Seq, ev.Seq)
+			assert.Equal(t, events[i].Kind, ev.Kind)
+			assert.Equal(t, events[i].Data, ev.Data)
+			assert.Equal(t, events[i].Time.UnixMilli(), ev.Time.UnixMilli())
+		}
+	}
+
+	t.Run("set state", func(t *testing.T) {
+		err := p.SetState(ctx, ref.NewActorRef(actorType, "set"), []byte("state-set"), components.SetStateOpts{AppendEvents: events})
+		require.NoError(t, err)
+
+		requireState(t, p, "set", []byte("state-set"))
+		requireEvents(t, p, "set")
+		requireNoPayloadsInMemory(t, p, "set")
+	})
+
+	t.Run("initial state of a job", func(t *testing.T) {
+		_, created, _, err := p.DispatchJob(ctx, ref.NewAlarmRef(actorType, "initial", "start"), components.SetAlarmReq{
+			DueTime:      p.Clock.Now().Add(time.Hour),
+			Kind:         components.AlarmKindJob,
+			JobMethod:    "start",
+			InitialState: &components.InitialState{Data: []byte("state-initial")},
+		})
+		require.NoError(t, err)
+		require.True(t, created)
+
+		requireState(t, p, "initial", []byte("state-initial"))
+		requireNoPayloadsInMemory(t, p, "initial")
+	})
+
+	t.Run("restore", func(t *testing.T) {
+		var buf bytes.Buffer
+		err := p.Backup(ctx, &buf)
+		require.NoError(t, err)
+
+		// Change the state after the backup, so the restore has something to bring back
+		err = p.SetState(ctx, ref.NewActorRef(actorType, "set"), []byte("changed"), components.SetStateOpts{})
+		require.NoError(t, err)
+		err = p.Restore(ctx, &buf)
+		require.NoError(t, err)
+
+		requireState(t, p, "set", []byte("state-set"))
+		requireState(t, p, "initial", []byte("state-initial"))
+		requireEvents(t, p, "set")
+		requireNoPayloadsInMemory(t, p, "set")
+		requireNoPayloadsInMemory(t, p, "initial")
+	})
+
+	t.Run("reload", func(t *testing.T) {
+		p2 := reload(t)
+
+		requireState(t, p2, "set", []byte("state-set"))
+		requireState(t, p2, "initial", []byte("state-initial"))
+		requireEvents(t, p2, "set")
+		requireNoPayloadsInMemory(t, p2, "set")
+		requireNoPayloadsInMemory(t, p2, "initial")
+	})
 }
 
 // testWorkflowEventPersistence verifies that workflow events and job retention survive a reload from the database, and that every path removing state removes the persisted events too

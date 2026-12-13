@@ -15,20 +15,22 @@ import (
 func (p *Provider) GetState(ctx context.Context, r ref.ActorRef) ([]byte, error) {
 	key := NewActorKey(r.ActorType, r.ActorID)
 
+	// The metadata in memory tells whether the actor has live state, without a round trip to the backing store
 	p.StateMu.RLock()
-	defer p.StateMu.RUnlock()
-
 	state, ok := p.ActorState[key]
-	if !ok {
+	live := ok && !state.IsExpired(p.Clock.Now())
+	p.StateMu.RUnlock()
+	if !live {
 		return nil, components.ErrNoState
 	}
 
-	// Check expiration
-	if state.IsExpired(p.Clock.Now()) {
-		return nil, components.ErrNoState
+	// Entries are replaced rather than modified, so the data of the one read under the lock stays valid
+	if p.payloadsInMemory() {
+		return state.Data, nil
 	}
 
-	return state.Data, nil
+	// Writes reach the backing store before memory, so the data read here is never older than the metadata that showed the state as live
+	return p.payloads.GetStateData(ctx, key)
 }
 
 func (p *Provider) SetState(ctx context.Context, r ref.ActorRef, data []byte, opts components.SetStateOpts) error {
@@ -54,22 +56,27 @@ func (p *Provider) SetState(ctx context.Context, r ref.ActorRef, data []byte, op
 
 	// Merge the appended workflow events into the actor's history, recording the ones that are new in the change set
 	// Reading the current history under the read lock is enough, since stateWriteMu keeps any other writer out until this one has applied
+	// When the history lives only in the backing store it isn't read at all, and the store ignores the events it already has
 	var (
 		events        []components.WorkflowEvent
 		eventsChanged bool
 	)
 	if len(opts.AppendEvents) > 0 {
-		p.StateMu.RLock()
-		current := p.WorkflowEvents[key]
-		p.StateMu.RUnlock()
+		var current []components.WorkflowEvent
+		if p.payloadsInMemory() {
+			p.StateMu.RLock()
+			current = p.WorkflowEvents[key]
+			p.StateMu.RUnlock()
+		}
 
 		events, eventsChanged = mergeWorkflowEvents(key, current, opts.AppendEvents, changes)
 	}
 
 	// Persist first, then apply in memory
+	memEntry := p.memoryStateEntry(entry)
 	return p.persistThenApply(ctx, &p.StateMu, changes, func() {
-		p.ActorState[key] = entry
-		if eventsChanged {
+		p.ActorState[key] = memEntry
+		if eventsChanged && p.payloadsInMemory() {
 			if len(events) > 0 {
 				p.WorkflowEvents[key] = events
 			} else {
@@ -158,6 +165,39 @@ func compareEventSeq(ev components.WorkflowEvent, seq int64) int {
 }
 
 func (p *Provider) ListStates(ctx context.Context, req components.ListStatesReq) (components.ListStatesRes, error) {
+	// Select the page from the metadata in memory, which includes the data only when it's kept in memory too
+	res := p.listStatesFromMemory(req)
+	if !req.IncludeData || p.payloadsInMemory() || len(res.States) == 0 {
+		return res, nil
+	}
+
+	// Read the data of the whole page from the backing store at once, outside of the lock
+	actorIDs := make([]string, len(res.States))
+	for i, st := range res.States {
+		actorIDs[i] = st.ActorID
+	}
+	data, err := p.payloads.GetStatesData(ctx, req.ActorType, actorIDs)
+	if err != nil {
+		return components.ListStatesRes{}, err
+	}
+
+	// An actor whose state was deleted after the page was selected is left out, as if the listing had happened after the deletion
+	states := res.States[:0]
+	for _, st := range res.States {
+		d, ok := data[st.ActorID]
+		if !ok {
+			continue
+		}
+		st.Data = d
+		states = append(states, st)
+	}
+	res.States = states
+
+	return res, nil
+}
+
+// listStatesFromMemory selects a page of ListStates from the entries in memory, including their data only when the core keeps it in memory
+func (p *Provider) listStatesFromMemory(req components.ListStatesReq) components.ListStatesRes {
 	limit := req.EffectiveLimit()
 	now := p.Clock.Now()
 
@@ -216,12 +256,12 @@ func (p *Provider) ListStates(ctx context.Context, req components.ListStatesReq)
 		}
 
 		// The data is cloned because the entry stays live in the map, where a concurrent SetState could otherwise hand the caller a shared slice
-		if req.IncludeData {
+		if req.IncludeData && p.payloadsInMemory() {
 			res.States[i].Data = bytes.Clone(state.Data)
 		}
 	}
 
-	return res, nil
+	return res
 }
 
 func (p *Provider) CountStates(_ context.Context, req components.CountStatesReq) (int, error) {
@@ -316,6 +356,10 @@ func (p *Provider) ListWorkflowEvents(ctx context.Context, req components.ListWo
 	limit := components.EffectiveListLimit(req.Limit)
 	key := NewActorKey(req.ActorType, req.ActorID)
 
+	if !p.payloadsInMemory() {
+		return p.listWorkflowEventsFromStore(ctx, key, req.AfterSeq, limit)
+	}
+
 	p.StateMu.RLock()
 	defer p.StateMu.RUnlock()
 
@@ -347,4 +391,30 @@ func (p *Provider) ListWorkflowEvents(ctx context.Context, req components.ListWo
 	}
 
 	return res, nil
+}
+
+// listWorkflowEventsFromStore reads a page of an actor's workflow events from the backing store, which is where they live when the provider has a PayloadStore
+func (p *Provider) listWorkflowEventsFromStore(ctx context.Context, key ActorKey, afterSeq int64, limit int) (components.ListWorkflowEventsRes, error) {
+	// Events are only visible while the state they belong to is live
+	p.StateMu.RLock()
+	state, ok := p.ActorState[key]
+	live := ok && !state.IsExpired(p.Clock.Now())
+	p.StateMu.RUnlock()
+	if !live {
+		return components.ListWorkflowEventsRes{Events: []components.WorkflowEvent{}}, nil
+	}
+
+	// Deleting the state deletes its events in the same transaction, so a deletion racing with this read can only make the page empty
+	events, hasMore, err := p.payloads.ListWorkflowEvents(ctx, key, afterSeq, limit)
+	if err != nil {
+		return components.ListWorkflowEventsRes{}, err
+	}
+	if events == nil {
+		events = []components.WorkflowEvent{}
+	}
+
+	return components.ListWorkflowEventsRes{
+		Events:  events,
+		HasMore: hasMore,
+	}, nil
 }

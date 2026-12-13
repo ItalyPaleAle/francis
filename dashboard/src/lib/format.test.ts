@@ -3,6 +3,7 @@ import {
     formatBounded,
     formatCapacity,
     formatDuration,
+    formatFeatureFloor,
     formatHostsBelowLevel,
     formatJobRetention,
     formatRelative,
@@ -72,6 +73,26 @@ describe('formatHostsBelowLevel', () => {
 
     it('is empty when every host is at the level', () => {
         expect(formatHostsBelowLevel({ '0': 0, '1': 0, '2': 4 }, 2)).toBe('')
+    })
+})
+
+describe('formatFeatureFloor', () => {
+    it('says every feature is enabled once the floor reaches the latest level', () => {
+        expect(formatFeatureFloor({ floor: 2, latest: 2, hostLevels: { '0': 0, '1': 0, '2': 3 } })).toBe(
+            'All features enabled'
+        )
+    })
+
+    it('names the hosts that hold the floor below the latest level', () => {
+        expect(formatFeatureFloor({ floor: 1, latest: 2, hostLevels: { '0': 0, '1': 1, '2': 3 } })).toBe(
+            'Level 2 waits on 1 host at level 1'
+        )
+    })
+
+    it('still says the latest level is off when no host holds it back', () => {
+        expect(formatFeatureFloor({ floor: 1, latest: 2, hostLevels: { '0': 0, '1': 0, '2': 3 } })).toBe(
+            "Level 2 isn't enabled yet"
+        )
     })
 })
 
