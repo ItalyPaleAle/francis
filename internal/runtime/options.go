@@ -19,6 +19,11 @@ const defaultWorkloadCertTTL = time.Hour
 // RuntimeOption configures a Runtime
 type RuntimeOption func(*runtimeOptions)
 
+// WithClock sets the clock used by the runtime so tests can advance scheduled work explicitly
+func WithClock(c clock.WithTicker) RuntimeOption {
+	return func(o *runtimeOptions) { o.clock = c }
+}
+
 // newRuntimeOptions returns a runtimeOptions pre-populated with default values
 func newRuntimeOptions() *runtimeOptions {
 	return &runtimeOptions{

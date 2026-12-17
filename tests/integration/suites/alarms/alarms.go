@@ -4,6 +4,7 @@
 package alarms
 
 import (
+	"context"
 	"strconv"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ const (
 	// stabilizeWindow is how long a count must hold steady to count as settled
 	// At a 250ms poll it spans four poll cycles, enough to catch an unexpected re-fire while keeping the many settleAlarm calls cheap
 	stabilizeWindow = pollInterval * 4
+	fastAlarmFires  = 8
 )
 
 // matrix is the representative set of topology/provider combinations the alarm scenarios run against
@@ -60,7 +62,31 @@ type alarms struct {
 	kind    cluster.Kind
 	variant provider.Variant
 
-	cluster *cluster.Cluster
+	cluster          *cluster.Cluster
+	fastAlarmReached chan struct{}
+	fastAlarmRelease chan struct{}
+}
+
+// heldAlarmProbe keeps the last observed fast-alarm invocation in flight while the test deletes its lease
+type heldAlarmProbe struct {
+	*shared.ProbeActor
+
+	fires   int
+	reached chan<- struct{}
+	release <-chan struct{}
+}
+
+func (p *heldAlarmProbe) Alarm(ctx context.Context, name string, data actor.Envelope) error {
+	err := p.ProbeActor.Alarm(ctx, name, data)
+	p.fires++
+	if p.fires == fastAlarmFires {
+		close(p.reached)
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+		}
+	}
+	return err
 }
 
 func (s *alarms) Name() string {
@@ -68,20 +94,38 @@ func (s *alarms) Name() string {
 }
 
 func (s *alarms) Setup(t *testing.T) []framework.Option {
+	// Park the target alarm before it can contend with its own deletion by persisting and re-enqueuing the next occurrence
+	s.fastAlarmReached = make(chan struct{})
+	s.fastAlarmRelease = make(chan struct{})
+	reached, release := s.fastAlarmReached, s.fastAlarmRelease
+	probe := shared.ProbeReg(
+		actorcore.WithIdleTimeout(time.Minute),
+		actorcore.WithMaxAttempts(maxAttempts),
+		actorcore.WithInitialRetryDelay(initialRetryDelay),
+	)
+	probe.Factory = func(id string, svc *actor.Service) actor.Actor {
+		a := shared.NewProbeActor(id, svc)
+		if id == s.fastAlarmActorID() {
+			return &heldAlarmProbe{ProbeActor: a, reached: reached, release: release}
+		}
+		return a
+	}
+
+	// Use the same probe for all other alarm scenarios
 	s.cluster = cluster.New(t, cluster.Options{
-		Kind:    s.kind,
-		Variant: s.variant,
-		Hosts:   1,
-		Actors: []frameworkhost.ActorReg{shared.ProbeReg(
-			actorcore.WithIdleTimeout(time.Minute),
-			actorcore.WithMaxAttempts(maxAttempts),
-			actorcore.WithInitialRetryDelay(initialRetryDelay),
-		)},
+		Kind:               s.kind,
+		Variant:            s.variant,
+		Hosts:              1,
+		Actors:             []frameworkhost.ActorReg{probe},
 		AlarmsPollInterval: pollInterval,
 	})
 	return []framework.Option{
 		framework.WithProcesses(s.cluster.Processes()...),
 	}
+}
+
+func (s *alarms) fastAlarmActorID() string {
+	return "repeat-fast-" + string(s.kind) + "-" + string(s.variant)
 }
 
 func (s *alarms) Run(t *testing.T) {
@@ -139,8 +183,8 @@ func (s *alarms) Run(t *testing.T) {
 	// This exercises the kept-lease fast path: when the next occurrence is within one poll interval the lease is preserved and the alarm is re-enqueued in memory, rather than waiting for the next fetch
 	// A broken kept-lease path falls back to lease renewal (every AlarmsLeaseDuration-10s, i.e. ~10s here), so it could not reach this many fires within the window below
 	t.Run("sub-poll interval keeps firing on the kept lease", func(t *testing.T) {
-		// The probe observer's fire counts are process-global, so a per-scenario actor ID keeps this count isolated from the same scenario on other variants
-		actorID := "repeat-fast-" + string(s.kind) + "-" + string(s.variant)
+		defer close(s.fastAlarmRelease)
+		actorID := s.fastAlarmActorID()
 
 		// 100ms interval under a 250ms poll keeps the lease, so the alarm must re-arm from memory each time
 		err := svc.SetAlarm(ctx, shared.ProbeActorType, actorID, "a", actor.AlarmProperties{
@@ -150,9 +194,11 @@ func (s *alarms) Run(t *testing.T) {
 		require.NoError(t, err)
 
 		// Reaching this many fires in well under the ~10s renewal cadence is only possible if the kept lease re-fires the alarm in memory
-		require.Eventually(t, func() bool {
-			return shared.ProbeObserver.AlarmCount(actorID) >= 8
-		}, 7*time.Second, eventuallyTick, "a sub-poll repeating alarm should fire rapidly on its kept lease")
+		select {
+		case <-s.fastAlarmReached:
+		case <-time.After(7 * time.Second):
+			t.Fatal("a sub-poll repeating alarm should fire at least eight times on its kept lease")
+		}
 
 		// Stop further executions so the count cannot keep growing into later subtests
 		err = svc.DeleteAlarm(ctx, shared.ProbeActorType, actorID, "a")
@@ -165,16 +211,25 @@ func (s *alarms) Run(t *testing.T) {
 
 		// The fire count is process-global, so measure this run's executions against a baseline
 		before := shared.ProbeObserver.AlarmCount(actorID)
+		now := time.Now()
+		ttl := now.Add(8 * time.Second)
 		err := svc.SetAlarm(ctx, shared.ProbeActorType, actorID, "a", actor.AlarmProperties{
-			DueTime:  time.Now(),
+			DueTime:  now,
 			Interval: shared.ISOInterval(400 * time.Millisecond),
-			TTL:      time.Now().Add(2 * time.Second),
+			TTL:      ttl,
 		})
 		require.NoError(t, err)
 
-		// settleAlarm returns only once the count stops changing, which a TTL-bounded alarm does but an unbounded repeating one would not
-		got := settleAlarm(t, actorID)
-		assert.GreaterOrEqual(t, got-before, 2, "the alarm should fire several times before its TTL deadline")
+		// Confirm that the alarm repeats before testing expiry, so a pause during startup cannot masquerade as quiescence
+		require.Eventually(t, func() bool {
+			return shared.ProbeObserver.AlarmCount(actorID)-before >= 2
+		}, time.Until(ttl), eventuallyTick, "the alarm should fire several times before its TTL deadline")
+
+		// Observe beyond the actual TTL and verify that expiry removed the alarm from the provider
+		time.Sleep(time.Until(ttl))
+		settleAlarm(t, actorID)
+		err = svc.DeleteAlarm(ctx, shared.ProbeActorType, actorID, "a")
+		require.ErrorIs(t, err, actor.ErrAlarmNotFound, "the expired alarm should already have been removed")
 	})
 
 	// Re-setting an alarm replaces its schedule and data, so an edit can bring a far-future alarm forward

@@ -121,8 +121,8 @@ type ProbeActor struct {
 	client  actor.Client[ProbeState]
 }
 
-// NewProbeActor is the actor.Factory for ProbeActor
-func NewProbeActor(actorID string, service *actor.Service) actor.Actor {
+// NewProbeActor constructs a probe for the given actor ID
+func NewProbeActor(actorID string, service *actor.Service) *ProbeActor {
 	return &ProbeActor{
 		actorID: actorID,
 		service: service,
@@ -326,9 +326,11 @@ func (a *ProbeActor) InvokeStream(_ context.Context, method string, _ string, bo
 // ProbeReg returns the registration for the probe actor with the given options
 func ProbeReg(opts ...actorcore.RegisterActorOption) frameworkhost.ActorReg {
 	return frameworkhost.ActorReg{
-		Type:    ProbeActorType,
-		Factory: NewProbeActor,
-		Opts:    opts,
+		Type: ProbeActorType,
+		Factory: func(id string, svc *actor.Service) actor.Actor {
+			return NewProbeActor(id, svc)
+		},
+		Opts: opts,
 	}
 }
 

@@ -14,6 +14,11 @@ import (
 
 type HostOption func(*newHostOptions)
 
+// WithClock sets the clock used by the host so tests can advance scheduled work explicitly
+func WithClock(c clock.WithTicker) HostOption {
+	return func(o *newHostOptions) { o.clock = c }
+}
+
 // WithAddress sets the address where the host can be reached at
 func WithAddress(addr string) HostOption {
 	return func(o *newHostOptions) { o.Address = addr }
