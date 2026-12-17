@@ -59,8 +59,9 @@ func (b *sqliteBackend) Run(t *testing.T) {
 	b.dir = dir
 
 	// A generous busy_timeout lets concurrent hosts wait out each other's write locks
+	// WAL with synchronous=NORMAL keeps the on-disk restart coverage and avoids flushing the WAL on every commit in these tests
 	path := filepath.Join(b.dir, "it.db")
-	b.connStr = "file:" + path + "?_pragma=busy_timeout(15000)"
+	b.connStr = "file:" + path + "?_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)"
 	b.stalled = make(map[int]*sql.Conn)
 
 	// Run the schema migrations once, before any host or runtime starts

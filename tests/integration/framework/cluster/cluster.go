@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/clock"
 
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/host/local"
@@ -55,6 +56,8 @@ type Options struct {
 	// On the local topology it is applied to each host, and on the remote topology to the runtime that owns alarm execution, so the same value speeds up either topology
 	// Zero leaves the component default in place
 	AlarmsPollInterval time.Duration
+	// Clock overrides the clock of the local host or remote runtime that schedules alarm and job delivery
+	Clock clock.WithTicker
 	// BootstrapJWT, when set, makes the remote topology authenticate joining hosts with a JWT instead of the shared host PSK
 	// It only applies to the remote topology, where hosts bootstrap against a runtime (the local topology self-issues from the runtime PSK and ignores it)
 	BootstrapJWT *clustersecret.JWTBootstrap
@@ -138,6 +141,9 @@ func (c *Cluster) buildLocal(t *testing.T, opts Options) {
 
 	// A local host owns its own copy of everything the runtime owns on the remote topology, so alarm polling and every timeout override are applied per host
 	var hostExtra []local.HostOption
+	if opts.Clock != nil {
+		hostExtra = append(hostExtra, local.WithClock(opts.Clock))
+	}
 	if opts.AlarmsPollInterval > 0 {
 		hostExtra = append(hostExtra, local.WithAlarmsPollInterval(opts.AlarmsPollInterval))
 	}
@@ -225,6 +231,9 @@ func (c *Cluster) buildRemote(t *testing.T, opts Options) {
 
 	// On the remote topology the runtime owns alarm polling and host health tracking, so those overrides are applied there instead of on the hosts
 	var runtimeExtra []runtimepkg.RuntimeOption
+	if opts.Clock != nil {
+		runtimeExtra = append(runtimeExtra, runtimepkg.WithClock(opts.Clock))
+	}
 	if opts.AlarmsPollInterval > 0 {
 		runtimeExtra = append(runtimeExtra, runtimepkg.WithAlarmsPollInterval(opts.AlarmsPollInterval))
 	}

@@ -90,8 +90,10 @@ func (s *jobs) Setup(t *testing.T) []framework.Option {
 				actorcore.WithInitialRetryDelay(initialRetryDelay),
 			),
 			{
-				Type:    retainedProbeActorType,
-				Factory: shared.NewProbeActor,
+				Type: retainedProbeActorType,
+				Factory: func(id string, svc *actor.Service) actor.Actor {
+					return shared.NewProbeActor(id, svc)
+				},
 				Opts: []actorcore.RegisterActorOption{
 					actorcore.WithIdleTimeout(time.Minute),
 					actorcore.WithMaxAttempts(maxAttempts),

@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/clock"
+	clocktesting "k8s.io/utils/clock/testing"
 
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/internal/actorcore"
@@ -28,8 +30,6 @@ const (
 	futureJobDelay            = 4 * time.Second
 	futureJobObservation      = futureJobDelay + time.Second
 	redispatchJobWait         = 2 * time.Second
-	canceledJobDelay          = time.Second
-	canceledJobObservation    = 2 * time.Second
 )
 
 // Register immediate job leasing for both runtime topologies and every distinct provider implementation
@@ -52,8 +52,9 @@ func (s *immediateJobs) Name() string {
 	return "jobs/immediate/" + string(s.kind) + "/" + string(s.variant)
 }
 
-func (s *immediateJobs) Setup(t *testing.T) []framework.Option {
-	s.cluster = cluster.New(t, cluster.Options{
+func (s *immediateJobs) newCluster(t *testing.T, clk clock.WithTicker) *cluster.Cluster {
+	t.Helper()
+	return cluster.New(t, cluster.Options{
 		Kind:    s.kind,
 		Variant: s.variant,
 		Hosts:   1,
@@ -61,7 +62,12 @@ func (s *immediateJobs) Setup(t *testing.T) []framework.Option {
 			shared.ProbeReg(actorcore.WithIdleTimeout(time.Minute)),
 		},
 		AlarmsPollInterval: immediateJobPollInterval,
+		Clock:              clk,
 	})
+}
+
+func (s *immediateJobs) Setup(t *testing.T) []framework.Option {
+	s.cluster = s.newCluster(t, nil)
 	return []framework.Option{
 		framework.WithProcesses(s.cluster.Processes()...),
 	}
@@ -130,14 +136,40 @@ func (s *immediateJobs) Run(t *testing.T) {
 
 	// Cancelling a pre-leased job invalidates the queued lease before it can execute
 	t.Run("cancel pre-leased job", func(t *testing.T) {
+		ctx := t.Context()
+		clk := clocktesting.NewFakeClock(time.Now())
+		c := s.newCluster(t, clk)
+		framework.Run(t, framework.WithProcesses(c.Processes()...))
+		svc := c.Service(0)
+
+		// Confirm the job was pre-leased while the scheduler clock is held before its due time
 		actorID := "cancel-preleased-" + string(s.kind) + "-" + string(s.variant)
-		jobID, _, err := svc.Dispatch(ctx, shared.ProbeActorType, actorID, "process", nil, actor.WithJobDelay(canceledJobDelay))
+		before := shared.ProbeObserver.JobCount(actorID)
+		due := time.Now().Add(immediateJobDelay)
+		jobID, _, err := svc.Dispatch(ctx, shared.ProbeActorType, actorID, "process", nil, actor.WithJobDueTime(due))
 		require.NoError(t, err)
-		err = svc.DeleteJob(ctx, shared.ProbeActorType, actorID, jobID)
+		job, err := svc.GetJob(ctx, jobID)
+		require.NoError(t, err)
+		require.Equal(t, actor.JobStatusActive, job.Status, "the job must already be leased")
+
+		// A live-only delete cannot succeed by deleting a terminal job record
+		err = svc.DeleteJob(ctx, shared.ProbeActorType, actorID, jobID, actor.WithLiveJobsOnly())
 		require.NoError(t, err)
 
+		// A second pre-leased job proves the scheduler resumed when its clock crossed both due times
+		controlID := actorID + "-control"
+		controlBefore := shared.ProbeObserver.JobCount(controlID)
+		controlDue := time.Now().Add(immediateJobDelay)
+		_, _, err = svc.Dispatch(ctx, shared.ProbeActorType, controlID, "process", nil, actor.WithJobDueTime(controlDue))
+		require.NoError(t, err)
+		clk.SetTime(controlDue)
+		require.Eventually(t, func() bool {
+			return shared.ProbeObserver.JobCount(controlID) > controlBefore
+		}, immediateJobTimeout, immediateJobTick, "the uncanceled job should execute after the clock advances")
+
+		// Allow any dispatch already launched by the scheduler to reach the actor
 		assert.Never(t, func() bool {
-			return shared.ProbeObserver.JobCount(actorID) > 0
-		}, canceledJobObservation, immediateJobTick, "a canceled pre-leased job must not execute")
+			return shared.ProbeObserver.JobCount(actorID) > before
+		}, immediateJobTimeout, immediateJobTick, "a canceled pre-leased job must not execute")
 	})
 }
