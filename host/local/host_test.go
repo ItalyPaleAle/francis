@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/italypaleale/francis/featurelevels"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/italypaleale/francis/components"
 	"github.com/italypaleale/francis/host"
+	"github.com/italypaleale/francis/internal/actorcore"
 	components_mocks "github.com/italypaleale/francis/internal/mocks/components"
 	"github.com/italypaleale/francis/internal/testutil"
 	"github.com/italypaleale/francis/internal/tls/ca"
@@ -532,6 +534,73 @@ func TestRunHealthChecks(t *testing.T) {
 		err := <-errCh
 		require.ErrorIs(t, err, context.Canceled)
 		provider.AssertExpectations(t)
+	})
+}
+
+func TestRegister(t *testing.T) {
+	const deadline = 20 * time.Second
+
+	// run registers a host whose provider answers with result, which receives the time since the first attempt
+	run := func(t *testing.T, result func(elapsed time.Duration) error) (components.RegisterHostRes, time.Duration, error) {
+		t.Helper()
+
+		start := time.Now()
+		provider := components_mocks.NewMockActorProvider(t)
+		provider.On("HealthCheckPolicy").Return(components.NewHealthCheckPolicy(deadline))
+		provider.
+			On("RegisterHost", mock.MatchedBy(testutil.MatchContextInterface), components.RegisterHostReq{Address: "10.0.0.1:1414", ActorTypes: []components.ActorHostType{}}).
+			Return(func(context.Context, components.RegisterHostReq) (components.RegisterHostRes, error) {
+				err := result(time.Since(start))
+				if err != nil {
+					return components.RegisterHostRes{}, err
+				}
+				return components.RegisterHostRes{HostID: "new-host"}, nil
+			})
+
+		host := &Host{
+			address:                "10.0.0.1:1414",
+			core:                   &actorcore.Manager{},
+			actorProvider:          provider,
+			logSource:              slog.New(slog.DiscardHandler),
+			providerRequestTimeout: 5 * time.Second,
+		}
+		res, err := host.register(t.Context())
+		return res, time.Since(start), err
+	}
+
+	t.Run("waits for the registration of a crashed host to expire", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// The host crashed right after a health check, so its registration lives for the whole deadline
+			res, elapsed, err := run(t, func(elapsed time.Duration) error {
+				if elapsed <= deadline {
+					return components.ErrHostAlreadyRegistered
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "new-host", res.HostID)
+			assert.LessOrEqual(t, elapsed, deadline+registerRetryInterval)
+		})
+	})
+
+	t.Run("fails if a live host keeps the address", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, elapsed, err := run(t, func(time.Duration) error {
+				return components.ErrHostAlreadyRegistered
+			})
+			require.ErrorIs(t, err, components.ErrHostAlreadyRegistered)
+			assert.LessOrEqual(t, elapsed, deadline+registerRetryInterval)
+		})
+	})
+
+	t.Run("fails right away on any other error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, elapsed, err := run(t, func(time.Duration) error {
+				return components.ErrClusterFull
+			})
+			require.ErrorIs(t, err, components.ErrClusterFull)
+			assert.Zero(t, elapsed)
+		})
 	})
 }
 
