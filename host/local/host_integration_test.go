@@ -279,3 +279,71 @@ func TestLocalHostJoinsClusterAtLatestFloor(t *testing.T) {
 	assert.Equal(t, featurelevels.Latest(), host.featureLevel())
 	assert.Equal(t, featurelevels.Latest(), host.floor.Get())
 }
+
+// TestHostLocalStoppedPeerReplacesCachedPlacement checks that a host that cached a placement on a peer which then stopped re-places the actor right away
+// Before the stopped peer kept answering, the call waited for the QUIC handshake timeout of 5 seconds on an address that no longer answered
+func TestHostLocalStoppedPeerReplacesCachedPlacement(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "shared.db")
+	newSharedHost := func() *Host {
+		host, err := NewHost(
+			WithAddress(localFreeUDPAddr(t)),
+			WithSQLiteProvider(sqlite.SQLiteProviderOptions{ConnectionString: dbPath}),
+			WithRuntimePSKs(localTestRuntimePSK),
+			WithLogger(slog.New(slog.DiscardHandler)))
+		require.NoError(t, err)
+		err = host.RegisterActor("S", func(actorID string, service *actor.Service) actor.Actor {
+			return smokeActor{}
+		})
+		require.NoError(t, err)
+		return host
+	}
+
+	// Start host B alone, so the actor is placed on it
+	hostB := newSharedHost()
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+	errChB := make(chan error, 1)
+	go func() {
+		errChB <- hostB.Run(ctxB)
+	}()
+	select {
+	case <-hostB.Ready():
+	case runErr := <-errChB:
+		t.Fatalf("host stopped before becoming ready: %v", runErr)
+	case <-time.After(15 * time.Second):
+		t.Fatal("host did not register")
+	}
+	_, err := hostB.Service().Invoke(t.Context(), "S", "x", "echo", "b")
+	require.NoError(t, err)
+
+	// Host A invokes the actor through host B, which caches the placement
+	hostA := newSharedHost()
+	runLocalHost(t, hostA)
+	_, err = hostA.Service().Invoke(t.Context(), "S", "x", "echo", "a")
+	require.NoError(t, err)
+
+	// Stop host B and wait until it unregistered
+	hostBID := hostB.HostID()
+	cancelB()
+	require.Eventually(t, func() bool {
+		return hostB.HostID() == ""
+	}, 10*time.Second, 10*time.Millisecond, "host B did not unregister")
+
+	// Host A must still hold the cached placement on host B, or the call below would not exercise it
+	cached, ok := hostA.placementCache.Get(ref.NewActorRef("S", "x").String())
+	require.True(t, ok, "host A no longer caches the placement")
+	require.Equal(t, hostBID, cached.HostID)
+
+	// The call must re-place the actor on host A without waiting for a timeout
+	start := time.Now()
+	_, err = hostA.Service().Invoke(t.Context(), "S", "x", "echo", "a")
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 2*time.Second)
+
+	select {
+	case err = <-errChB:
+		require.NoError(t, err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("host B did not stop")
+	}
+}

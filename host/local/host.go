@@ -442,7 +442,13 @@ func (h *Host) Run(parentCtx context.Context) error {
 	// Throughout that window it rejects new invocations with a retry-later error, and it can still write the reply to an administrative drain
 	// Registered before the unregister and halt defers, so it runs after both (LIFO)
 	stopPeer, watchPeer := runDetached(parentCtx, "peer server", h.peerServer.Run)
-	defer stopPeer()
+	defer func() {
+		// Hosts that invoked this one may keep its placements cached for up to placementCacheMaxTTL
+		// Until those entries expire, keep answering their invocations with a host mismatch, which makes them re-resolve right away instead of timing out on an address that no longer answers
+		// The cap keeps a wall clock that jumped backwards from stretching the wait
+		time.Sleep(min(time.Until(h.peerServer.LastInvocation().Add(placementCacheMaxTTL)), placementCacheMaxTTL))
+		stopPeer()
+	}()
 
 	// Upon returning, we unregister the host so it can be removed cleanly
 	// If the application crashes and this code isn't executed, eventually the host will be removed for not sending health checks periodically

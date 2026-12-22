@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/italypaleale/go-kit/utils"
@@ -77,6 +78,8 @@ type ServerConfig struct {
 // Server accepts host-to-host actor invocations over WebTransport
 type Server struct {
 	cfg ServerConfig
+	// lastInvocation is when an invocation for this host last arrived, in Unix nanoseconds
+	lastInvocation atomic.Int64
 }
 
 // NewServer returns a Server with defaults filled in
@@ -150,6 +153,11 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// LastInvocation returns when an invocation for this host last arrived, or the Unix epoch if none did
+func (s *Server) LastInvocation() time.Time {
+	return time.Unix(0, s.lastInvocation.Load())
 }
 
 // serveSession dispatches each stream of a peer session as an independent invocation
@@ -273,6 +281,9 @@ func (s *Server) handleStream(ctx context.Context, stream *webtransport.Stream, 
 			return
 		}
 	}
+
+	// The caller resolved this host's placement just before invoking it, so it may keep using that placement for a while
+	s.lastInvocation.Store(time.Now().UnixNano())
 
 	// Reject a new invocation while the host is draining, so the caller re-resolves to the actor's next placement
 	// In-flight invocations that started before draining keep running on their own goroutines and finish normally
