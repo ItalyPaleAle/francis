@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cenkalti/backoff/v5"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/italypaleale/go-kit/utils"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"

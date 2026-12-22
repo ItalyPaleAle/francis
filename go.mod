@@ -12,7 +12,7 @@ tool (
 require (
 	github.com/alphadose/haxmap v1.4.1
 	github.com/brunoga/deep v1.3.1
-	github.com/cenkalti/backoff/v5 v5.0.3
+	github.com/cenkalti/backoff/v7 v7.0.3
 	github.com/italypaleale/go-kit v1.9.2
 	github.com/italypaleale/go-sql-utils v0.3.15
 	github.com/jackc/pgerrcode v0.0.0-20250907135507-afb5586c32a6
@@ -42,7 +42,6 @@ require (
 require (
 	github.com/KyleBanks/depth v1.2.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
-	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/cpuguy83/go-md2man/v2 v2.0.6 // indirect

@@ -15,6 +15,7 @@ import (
 	"github.com/italypaleale/francis/internal/featurelevel"
 	"github.com/italypaleale/francis/internal/peer"
 
+	"github.com/cenkalti/backoff/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -298,6 +299,7 @@ func TestRunHealthChecks(t *testing.T) {
 			require.Error(t, err)
 			require.ErrorContains(t, err, "failed to perform health check")
 			require.ErrorIs(t, err, components.ErrHostUnregistered)
+			require.ErrorIs(t, err, backoff.ErrPermanent)
 		case <-time.After(2 * time.Second):
 			t.Fatal("runHealthChecks did not return within expected time")
 		}
@@ -379,7 +381,8 @@ func TestRunHealthChecks(t *testing.T) {
 		case err := <-errCh:
 			require.Error(t, err)
 			require.ErrorContains(t, err, "failed to perform health check")
-			require.ErrorContains(t, err, "persistent error")
+			require.ErrorIs(t, err, persistentError)
+			require.ErrorIs(t, err, backoff.ErrExhausted)
 		case <-time.After(5 * time.Second):
 			t.Fatal("runHealthChecks did not return within expected time")
 		}
