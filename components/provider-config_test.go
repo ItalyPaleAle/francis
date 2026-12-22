@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cenkalti/backoff/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -64,7 +63,6 @@ func TestHealthCheckPolicy(t *testing.T) {
 		assert.Equal(t, 10*time.Second, policy.Interval())
 		assert.Equal(t, 10*time.Second, policy.Budget())
 		assert.Equal(t, 2500*time.Millisecond, policy.AttemptTimeout())
-		assert.Equal(t, 3, policy.MaxAttempts())
 		assertPolicyFitsBudget(t, policy, []time.Duration{10 * time.Second / 12, 2 * (10 * time.Second / 12)})
 	})
 
@@ -73,7 +71,6 @@ func TestHealthCheckPolicy(t *testing.T) {
 
 		assert.Equal(t, 110*time.Second, policy.Interval())
 		assert.Equal(t, 10*time.Second, policy.Budget())
-		assert.Equal(t, 3, policy.MaxAttempts())
 		assertPolicyFitsBudget(t, policy, []time.Duration{10 * time.Second / 12, 2 * (10 * time.Second / 12)})
 	})
 
@@ -97,22 +94,21 @@ func TestHealthCheckPolicy(t *testing.T) {
 	})
 }
 
+// assertPolicyFitsBudget verifies that three attempts that all time out use up the budget, and that the delay stays at its maximum afterwards
 func assertPolicyFitsBudget(t *testing.T, policy *HealthCheckPolicy, wantDelays []time.Duration) {
 	t.Helper()
 
-	var totalDelay time.Duration
+	total := 3 * policy.AttemptTimeout()
 	for attempt, wantDelay := range wantDelays {
 		delay := policy.NextRetryDelay()
 		assert.Equal(t, wantDelay, delay, "retry delay after attempt %d", attempt+1)
-		totalDelay += delay
-	}
-
-	assert.Equal(t, backoff.Stop, policy.NextRetryDelay())
-	assert.Equal(t, policy.MaxAttempts(), policy.Attempts())
-	total := totalDelay
-	for range policy.MaxAttempts() {
-		total += policy.AttemptTimeout()
+		total += delay
 	}
 	assert.LessOrEqual(t, total, policy.Budget())
 	assert.Less(t, policy.Budget()-total, 5*time.Nanosecond)
+
+	maxDelay := wantDelays[len(wantDelays)-1]
+	for range 10 {
+		assert.Equal(t, maxDelay, policy.NextRetryDelay())
+	}
 }

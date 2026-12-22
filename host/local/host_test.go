@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/italypaleale/francis/featurelevels"
@@ -19,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/clock"
 	clocktesting "k8s.io/utils/clock/testing"
 
 	"github.com/italypaleale/francis/components"
@@ -311,92 +313,67 @@ func TestRunHealthChecks(t *testing.T) {
 		provider.AssertExpectations(t)
 	})
 
-	t.Run("health check fails after max retries", func(t *testing.T) {
-		clock := clocktesting.NewFakeClock(time.Now())
-
-		// Create logger
-		logBuf := &testutil.ConcurrentBuffer{}
-		log := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{
-			Level: slog.LevelDebug,
-		}))
-
-		// Create a mocked actor provider
-		provider := components_mocks.NewMockActorProvider(t)
-		healthCheckInterval := 10 * time.Second
-		policy := components.NewHealthCheckPolicy(20 * time.Second)
-		provider.
-			On("HealthCheckPolicy").
-			Return(policy).
-			Maybe()
-
-		// Create a minimal host for testing
-		host := &Host{
-			floor:                  featurelevel.NewFloor(),
-			recordedLevel:          featurelevels.TrustPQ(),
-			actorProvider:          provider,
-			log:                    log,
-			clock:                  clock,
-			hostID:                 "test-host-retry",
-			providerRequestTimeout: 5 * time.Second,
-		}
-
-		// Set up expectations: all calls fail with temporary error (will exhaust retries)
-		// The first attempt is not flagged as a retry, while every attempt after it is, so the provider can check whether an earlier attempt landed before writing again
+	t.Run("health check keeps retrying until the budget is spent", func(t *testing.T) {
+		// Every attempt during the outage fails right away, like a database proxy that refuses connections while its database is down
 		persistentError := errors.New("persistent error")
-		provider.
-			On("UpdateActorHost",
-				mock.MatchedBy(testutil.MatchContextInterface),
-				"test-host-retry",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: false, ReturnFeatureFloor: true},
-			).
-			Return(components.UpdateActorHostRes{}, persistentError).
-			Once()
-		provider.
-			On("UpdateActorHost",
-				mock.MatchedBy(testutil.MatchContextInterface),
-				"test-host-retry",
-				components.UpdateActorHostReq{UpdateLastHealthCheck: true, Retry: true, ReturnFeatureFloor: true},
-			).
-			Return(components.UpdateActorHostRes{}, persistentError) // Return error always
+		run := func(t *testing.T, outage time.Duration) (firstAttempt time.Time, recovered bool, errCh chan error) {
+			t.Helper()
 
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
+			provider := components_mocks.NewMockActorProvider(t)
+			policy := components.NewHealthCheckPolicy(20 * time.Second)
+			provider.On("HealthCheckPolicy").Return(policy)
+			firstAttempt = time.Now().Add(policy.Interval())
 
-		// Start runHealthChecks in a goroutine
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- host.runHealthChecks(ctx)
-		}()
+			// Only the first attempt is not flagged as a retry, so the provider can check whether an earlier attempt landed before writing again
+			provider.
+				On("UpdateActorHost", mock.MatchedBy(testutil.MatchContextInterface), "test-host-retry", mock.Anything).
+				Return(func(_ context.Context, _ string, req components.UpdateActorHostReq) (components.UpdateActorHostRes, error) {
+					assert.Equal(t, time.Now().After(firstAttempt), req.Retry)
+					if time.Since(firstAttempt) < outage {
+						return components.UpdateActorHostRes{}, persistentError
+					}
+					recovered = true
+					return components.UpdateActorHostRes{}, nil
+				})
 
-		// Wait for the method to start
-		assert.Eventually(t, func() bool {
-			return strings.Contains(logBuf.String(), "Starting background health checks")
-		}, time.Second, 10*time.Millisecond)
+			host := &Host{
+				floor:         featurelevel.NewFloor(),
+				recordedLevel: featurelevels.TrustPQ(),
+				actorProvider: provider,
+				log:           slog.New(slog.DiscardHandler),
+				clock:         clock.RealClock{},
+				hostID:        "test-host-retry",
+			}
+			errCh = make(chan error, 1)
+			go func() {
+				errCh <- host.runHealthChecks(t.Context())
+			}()
 
-		// Advance time to trigger first health check (which will exhaust retries and fail)
-		clock.Step(healthCheckInterval)
-
-		// Wait for the function to return with error after retries are exhausted
-		select {
-		case err := <-errCh:
-			require.Error(t, err)
-			require.ErrorContains(t, err, "failed to perform health check")
-			require.ErrorIs(t, err, persistentError)
-			require.ErrorIs(t, err, backoff.ErrExhausted)
-		case <-time.After(5 * time.Second):
-			t.Fatal("runHealthChecks did not return within expected time")
+			// Stop right before the next health check would begin
+			time.Sleep(policy.Interval() + policy.Budget() - time.Nanosecond)
+			synctest.Wait()
+			return firstAttempt, recovered, errCh
 		}
 
-		// Verify retry warnings appeared in logs
-		logContent := logBuf.String()
-		assert.Contains(t, logContent, "Health check error, will retry")
-		assert.Contains(t, logContent, "Health check failed")
+		t.Run("survives an outage shorter than the budget", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, recovered, errCh := run(t, 7*time.Second)
+				assert.True(t, recovered)
+				assert.Empty(t, errCh, "the host should still be running")
+			})
+		})
 
-		// Assert the expected first attempt and retry calls were made
-		provider.AssertExpectations(t)
+		t.Run("gives up when the budget is spent", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				firstAttempt, _, errCh := run(t, time.Hour)
+				assert.Empty(t, errCh, "the host should use the whole budget")
 
-		// The policy allows one initial attempt followed by the remaining attempts marked as retries
-		provider.AssertNumberOfCalls(t, "UpdateActorHost", policy.MaxAttempts())
+				err := <-errCh
+				require.ErrorIs(t, err, persistentError)
+				require.ErrorContains(t, err, "failed to perform health check")
+				assert.Equal(t, 10*time.Second, time.Since(firstAttempt), "the host should stop before its registration can expire")
+			})
+		})
 	})
 
 	t.Run("context cancellation during health check", func(t *testing.T) {
