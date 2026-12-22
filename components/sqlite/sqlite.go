@@ -439,7 +439,8 @@ func getInPlaceholders(vals []string, appendArgs []any, startAppend int) string 
 	case 0:
 		return ""
 	case 1:
-		appendArgs[startAppend] = vals[0]
+		// The caller guarantees appendArgs has room for the single value, which gosec cannot see
+		appendArgs[startAppend] = vals[0] //nolint:gosec
 		return "?"
 	default:
 		b := strings.Builder{}
