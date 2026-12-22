@@ -1244,3 +1244,52 @@ func TestPostgresFeatureFloorRace(t *testing.T) {
 		assert.GreaterOrEqual(t, found, 3)
 	})
 }
+
+// TestPostgresFetchAlarmsWritesNothingWhenIdle verifies that a poll that finds no alarm to lease does not write
+// Every host polls continuously, so a poll that wrote anything would generate write-ahead log on an idle cluster
+func TestPostgresFetchAlarmsWritesNothingWhenIdle(t *testing.T) {
+	p, _ := initTestProvider(t, true)
+	ctx := t.Context()
+
+	// Register a healthy host that serves one actor type
+	host, err := p.RegisterHost(ctx, components.RegisterHostReq{
+		Address: "192.168.1.1:8080",
+		ActorTypes: []components.ActorHostType{
+			{ActorType: "Served", IdleTimeout: 5 * time.Minute},
+		},
+	})
+	require.NoError(t, err)
+
+	// Store an alarm that is not due yet, and a due one of an actor type the host does not serve
+	_, err = p.SetAlarm(ctx, ref.NewAlarmRef("Served", "a1", "later"), components.SetAlarmReq{
+		DueTime: p.Now().Add(time.Hour),
+	})
+	require.NoError(t, err)
+	_, err = p.SetAlarm(ctx, ref.NewAlarmRef("NotServed", "a1", "due"), components.SetAlarmReq{
+		DueTime: p.Now().Add(-time.Minute),
+	})
+	require.NoError(t, err)
+
+	// Poll inside a transaction, so the transaction can report whether the poll made it write
+	tx, err := p.db.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	hostUUIDs, err := hostIDsToUUIDs([]string{host.HostID})
+	require.NoError(t, err)
+	var leased int
+	err = tx.
+		QueryRow(ctx,
+			`SELECT count(*) FROM `+p.tablePrefix+`fetch_and_lease_upcoming_alarms_v1($1, $2, $3, $4, $5)`,
+			hostUUIDs, p.cfg.HostHealthCheckDeadline, p.cfg.AlarmsFetchAheadInterval, p.cfg.AlarmsLeaseDuration, p.cfg.AlarmsFetchAheadBatchSize,
+		).
+		Scan(&leased)
+	require.NoError(t, err)
+	assert.Zero(t, leased)
+
+	// Postgres assigns a transaction ID only once the transaction writes, and creating a temporary table writes to the system catalogs
+	var wrote bool
+	err = tx.QueryRow(ctx, `SELECT pg_current_xact_id_if_assigned() IS NOT NULL`).Scan(&wrote)
+	require.NoError(t, err)
+	assert.False(t, wrote, "a poll that leased nothing must not write")
+}
