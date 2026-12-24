@@ -1022,7 +1022,7 @@ func (rc *runtimeClient) maybeConvert(ctx context.Context, session *webtransport
 	_ = session.CloseWithError(0, "converting to ML-DSA-87")
 }
 
-// runHealthChecks sends periodic health checks and closes the session after the retry policy is exhausted
+// runHealthChecks sends periodic health checks and closes the session once the retry budget is spent
 // convertCtx is canceled once the session starts draining or shutting down, so conversion never closes a draining session
 func (rc *runtimeClient) runHealthChecks(ctx context.Context, convertCtx context.Context, session *webtransport.Session, deadline time.Duration) {
 	// A missing deadline can only come from an incompatible runtime, so retain a safe fallback while reconnecting
@@ -1035,7 +1035,7 @@ func (rc *runtimeClient) runHealthChecks(ctx context.Context, convertCtx context
 	t := rc.cfg.clock.NewTicker(policy.Interval())
 	defer t.Stop()
 
-	// Run one bounded attempt sequence on each scheduled health check
+	// Run one attempt sequence on each scheduled health check, which keeps retrying until the budget is spent
 	for {
 		select {
 		case <-t.C():
@@ -1046,8 +1046,9 @@ func (rc *runtimeClient) runHealthChecks(ctx context.Context, convertCtx context
 					rc.cfg.log.WarnContext(ctx, "Health check error, will retry", slog.Any("error", err))
 				}),
 			}
-			_, err := backoff.Retry(ctx, func() (struct{}, error) {
-				reqCtx, cancel := context.WithTimeout(ctx, policy.AttemptTimeout())
+			budgetCtx, budgetCancel := context.WithTimeout(ctx, policy.Budget())
+			_, err := backoff.Retry(budgetCtx, func() (struct{}, error) {
+				reqCtx, cancel := context.WithTimeout(budgetCtx, policy.AttemptTimeout())
 				defer cancel()
 
 				var resp protocol.HealthCheckResponse
@@ -1063,6 +1064,7 @@ func (rc *runtimeClient) runHealthChecks(ctx context.Context, convertCtx context
 				}
 				return struct{}{}, rErr
 			}, retryOpts...)
+			budgetCancel()
 
 			if err == nil {
 				rc.noteHealthCheck()
@@ -1072,7 +1074,7 @@ func (rc *runtimeClient) runHealthChecks(ctx context.Context, convertCtx context
 				continue
 			}
 
-			// Exhausting the policy means this session cannot be trusted to remain registered
+			// Spending the budget means this session cannot be trusted to remain registered
 			if ctx.Err() == nil {
 				if isProtocolErrorCode(err, protocol.ErrCodeHostUnregistered) {
 					rc.markRegistrationExpired()

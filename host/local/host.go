@@ -723,7 +723,7 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 	t := h.clock.NewTicker(policy.Interval())
 	defer t.Stop()
 
-	// Let the policy own retry exhaustion so its attempt counter and exponential delays stay together
+	// Let the policy own the delays so its attempt counter stays in sync with them
 	retryOpts := []backoff.RetryOption{
 		backoff.WithBackOff(policy),
 		backoff.WithNotify(func(err error, _ time.Duration) {
@@ -731,7 +731,7 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 		}),
 	}
 
-	// Run one bounded attempt sequence on each scheduled health check
+	// Run one attempt sequence on each scheduled health check, which keeps retrying until the budget is spent
 	for {
 		select {
 		case <-t.C():
@@ -748,8 +748,9 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 
 			h.log.DebugContext(parentCtx, "Sending health check to the provider")
 			var res components.UpdateActorHostRes
-			res, err = backoff.Retry(parentCtx, func() (components.UpdateActorHostRes, error) {
-				ctx, cancel := context.WithTimeout(parentCtx, policy.AttemptTimeout())
+			budgetCtx, budgetCancel := context.WithTimeout(parentCtx, policy.Budget())
+			res, err = backoff.Retry(budgetCtx, func() (components.UpdateActorHostRes, error) {
+				ctx, cancel := context.WithTimeout(budgetCtx, policy.AttemptTimeout())
 				defer cancel()
 				req.Retry = policy.Attempts() > 0
 				r, rErr := h.actorProvider.UpdateActorHost(ctx, h.HostID(), req)
@@ -763,6 +764,7 @@ func (h *Host) runHealthChecks(parentCtx context.Context) error {
 					return r, nil
 				}
 			}, retryOpts...)
+			budgetCancel()
 			if err != nil {
 				h.registrationLost.Store(true)
 				h.setHostID("")
