@@ -56,6 +56,9 @@ const (
 	defaultAlarmsFetchAheadBatch    = 25
 )
 
+// registerRetryInterval is the time between two attempts to register while an earlier registration still holds the address
+const registerRetryInterval = 2 * time.Second
+
 type (
 	// SQLiteProviderOptions re-exports provider options
 	SQLiteProviderOptions = sqlite.SQLiteProviderOptions
@@ -387,14 +390,8 @@ func (h *Host) Run(parentCtx context.Context) error {
 	}
 
 	// Register the host
-	registerCtx, registerCancel := context.WithTimeout(parentCtx, h.providerRequestTimeout)
 	h.recordedLevel = h.featureLevel()
-	res, err := h.actorProvider.RegisterHost(registerCtx, components.RegisterHostReq{
-		Address:      h.address,
-		ActorTypes:   h.core.RegisteredActorTypes(),
-		FeatureLevel: h.recordedLevel,
-	})
-	registerCancel()
+	res, err := h.register(ctx)
 	if errors.Is(err, components.ErrFeatureLevelBelowFloor) && h.forceLegacyCrypto {
 		return fmt.Errorf("failed to register actor host: %w: %w", errForceLegacyCrypto, err)
 	} else if err != nil {
@@ -536,6 +533,33 @@ func (h *Host) Run(parentCtx context.Context) error {
 		return errors.Join(host.ErrAdministrativeDrain, err)
 	}
 	return err
+}
+
+// register registers the host, and waits for an earlier registration at the same address to expire
+// A host that restarts after a crash finds the registration it left behind, which can't be told apart from a live host's until it misses the health check deadline
+func (h *Host) register(ctx context.Context) (components.RegisterHostRes, error) {
+	// Whoever still holds the address after the deadline keeps sending health checks, so it's a live host
+	maxWait := h.actorProvider.HealthCheckPolicy().Deadline() + registerRetryInterval
+
+	return backoff.Retry(ctx, func() (components.RegisterHostRes, error) {
+		registerCtx, cancel := context.WithTimeout(ctx, h.providerRequestTimeout)
+		defer cancel()
+		res, err := h.actorProvider.RegisterHost(registerCtx, components.RegisterHostReq{
+			Address:      h.address,
+			ActorTypes:   h.core.RegisteredActorTypes(),
+			FeatureLevel: h.recordedLevel,
+		})
+		if err != nil && !errors.Is(err, components.ErrHostAlreadyRegistered) {
+			return res, backoff.Permanent(err)
+		}
+		return res, err
+	},
+		backoff.WithBackOff(backoff.NewConstantBackOff(registerRetryInterval)),
+		backoff.WithMaxElapsedTime(maxWait),
+		backoff.WithNotify(func(err error, _ time.Duration) {
+			h.logSource.WarnContext(ctx, "Address is still registered, waiting for the registration to expire", slog.String("address", h.address), slog.Any("error", err))
+		}),
+	)
 }
 
 // issueSelfCert generates a fresh key pair and signs this host's workload certificate from the primary CA of the algorithm the current floor calls for, installing it in the holder
