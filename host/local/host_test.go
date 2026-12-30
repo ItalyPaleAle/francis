@@ -682,3 +682,50 @@ func issueLeaf(t *testing.T, signer *ca.CA) *x509.Certificate {
 	require.NoError(t, err)
 	return leaf
 }
+
+func TestNewHostAlarmsPollInterval(t *testing.T) {
+	psk := []byte("0123456789abcdef0123456789abcdef")
+
+	tests := []struct {
+		name string
+		give time.Duration
+		want time.Duration
+	}{
+		{
+			name: "unset falls back to default",
+			give: 0,
+			want: defaultAlarmsPollInterval,
+		},
+		{
+			name: "below minimum falls back to default",
+			give: 50 * time.Millisecond,
+			want: defaultAlarmsPollInterval,
+		},
+		{
+			name: "minimum 100ms is preserved",
+			give: 100 * time.Millisecond,
+			want: 100 * time.Millisecond,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []HostOption{
+				WithAddress("127.0.0.1:1414"),
+				WithStandaloneMemoryProvider(StandaloneMemoryProviderOptions{CleanupInterval: -1}),
+				WithRuntimePSKs(psk),
+			}
+			if tc.give != 0 {
+				opts = append(opts, WithAlarmsPollInterval(tc.give))
+			}
+
+			h, err := NewHost(opts...)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_ = h.actorProvider.Close()
+			})
+
+			assert.Equal(t, tc.want, h.alarmsPollInterval)
+		})
+	}
+}

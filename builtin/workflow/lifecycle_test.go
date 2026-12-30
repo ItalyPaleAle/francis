@@ -3,6 +3,8 @@ package workflow_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,20 +19,30 @@ import (
 
 // TestPurgeTerminatedSweepsPastRetention verifies the sweep removes terminated instances whose retention has elapsed and leaves the rest alone
 func TestPurgeTerminatedSweepsPastRetention(t *testing.T) {
-	// An instance only outlives its retention by twice it, so the sweep has to land inside that window for every instance, the one that finished first included
-	// What decides whether it can is the spread between the first and last completion, which is why the instances run concurrently and the retention is not shorter still
+	// A terminated journal is written with a TTL of twice its retention, so each completed instance must be swept between one and two retentions after its own completion
 	const (
-		sweepRetention = 5 * time.Second
+		sweepRetention = 10 * time.Second
 		sweepInstances = 3
 	)
 
 	wf, err := workflow.New("sweepable",
-		// A short retention is what lets the sweep have something to do rather than waiting out a default
-		workflow.WithRetention(workflow.RetentionPolicy{Completed: sweepRetention}),
-		// Without a budget for every instance the host runs their steps one at a time, and the spread that opens up is what puts the first completion past its retention window
-		workflow.WithConcurrency(sweepInstances),
+		// Keep failed instances for an hour so one can sit alongside the short-lived completed instances without expiring
+		workflow.WithRetention(workflow.RetentionPolicy{
+			Completed: sweepRetention,
+			Failed:    time.Hour,
+		}),
+		// Give every concurrent instance its own execution slot so worker queueing does not serialize them
+		workflow.WithConcurrency(sweepInstances+1),
 		workflow.WithSteps(
 			workflow.Step("done", workflow.WithRun(func(ctx context.Context, tk workflow.Task) (any, error) {
+				var mode string
+				dErr := tk.DecodeInput(&mode)
+				if dErr != nil {
+					return nil, errors.Join(actor.ErrJobPermanentFailure, dErr)
+				}
+				if mode == "keep" {
+					return nil, errors.Join(actor.ErrJobPermanentFailure, errors.New("keep"))
+				}
 				return "ok", nil
 			})),
 		),
@@ -40,40 +52,104 @@ func TestPurgeTerminatedSweepsPastRetention(t *testing.T) {
 	host := startHost(t, wf)
 	svc := wf.Service(host.Service())
 
-	// The instances are started together so they terminate close to each other, which is what keeps the whole set inside one retention window on a slow host
-	ids := make([]string, sweepInstances)
-	var wg sync.WaitGroup
-	for i := range ids {
-		wg.Go(func() {
-			id, _, sErr := svc.Start(t.Context(), nil)
-			assert.NoError(t, sErr)
-			ids[i] = id
-		})
-	}
-	wg.Wait()
+	// Terminate one failed instance up front so every sweep sees a terminated record whose retention has not elapsed
+	keepID, _, err := svc.Start(t.Context(), "keep")
+	require.NoError(t, err)
+	awaitStatus(t, svc, keepID, workflow.StatusFailed)
 
-	var last time.Time
+	// Start the completing instances concurrently so the sweep covers multiple terminated journals
+	type startResult struct {
+		id  string
+		err error
+	}
+	starts := make(chan startResult, sweepInstances)
+	for range sweepInstances {
+		go func() {
+			id, _, sErr := svc.Start(t.Context(), nil)
+			starts <- startResult{id: id, err: sErr}
+		}()
+	}
+	ids := make([]string, sweepInstances)
+	for i := range ids {
+		res := <-starts
+		require.NoError(t, res.err)
+		require.NotEmpty(t, res.id)
+		ids[i] = res.id
+	}
+
+	// Watch each instance independently so a slow completion cannot push an earlier one past its two-retention TTL backstop
+	type completionResult struct {
+		id     string
+		status workflow.InstanceStatus
+		err    error
+	}
+	completions := make(chan completionResult, len(ids))
+	watchCtx, cancelWatchers := context.WithCancel(t.Context())
+	defer cancelWatchers()
 	for _, id := range ids {
-		require.NotEmpty(t, id)
-		status := awaitStatus(t, svc, id, workflow.StatusCompleted)
-		require.False(t, status.CompletedAt.IsZero(), "a completed instance records when it completed")
-		if status.CompletedAt.After(last) {
-			last = status.CompletedAt
+		go func(instanceID string) {
+			deadline := time.Now().Add(20 * time.Second)
+			var last workflow.InstanceStatus
+			for time.Now().Before(deadline) {
+				status, gErr := svc.GetStatus(watchCtx, instanceID)
+				if gErr == nil {
+					last = status
+					if status.Status == workflow.StatusCompleted {
+						completions <- completionResult{id: instanceID, status: status}
+						return
+					}
+				}
+				select {
+				case <-watchCtx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			completions <- completionResult{
+				id:  instanceID,
+				err: fmt.Errorf("instance %s did not reach %q, last status was %q", instanceID, workflow.StatusCompleted, last.Status),
+			}
+		}(id)
+	}
+
+	// Schedule a sweep shortly after each observed completion crosses its retention window
+	completed := 0
+	sweepTimes := make([]time.Time, 0, len(ids))
+	removed := 0
+	for completed < len(ids) || len(sweepTimes) > 0 {
+		var sweepDue <-chan time.Time
+		if len(sweepTimes) > 0 {
+			wait := max(time.Until(sweepTimes[0]), time.Duration(0))
+			sweepDue = time.After(wait)
+		}
+
+		select {
+		case result := <-completions:
+			require.NoError(t, result.err)
+			require.False(t, result.status.CompletedAt.IsZero(), "a completed instance records when it completed")
+			sweepTimes = append(sweepTimes, result.status.CompletedAt.Add(sweepRetention+250*time.Millisecond))
+			slices.SortFunc(sweepTimes, func(a time.Time, b time.Time) int { return a.Compare(b) })
+			completed++
+		case <-sweepDue:
+			n, pErr := svc.PurgeTerminated(t.Context())
+			require.NoError(t, pErr)
+			removed += n
+			sweepTimes = sweepTimes[1:]
 		}
 	}
-
-	// Waiting from the last termination is what makes every instance eligible, however far apart the host got to them
-	time.Sleep(time.Until(last.Add(sweepRetention + 250*time.Millisecond)))
-
-	removed, err := svc.PurgeTerminated(t.Context())
-	require.NoError(t, err)
 	assert.Equal(t, sweepInstances, removed)
 
+	// Confirm the expired instances are gone while the failed instance within its retention window remains
+	for _, id := range ids {
+		_, err = svc.GetStatus(t.Context(), id)
+		require.ErrorIs(t, err, workflow.ErrInstanceNotFound)
+	}
 	page, err := svc.List(t.Context(), &workflow.ListOptions{Limit: 50})
 	require.NoError(t, err)
-	assert.Empty(t, page.Instances)
+	require.Len(t, page.Instances, 1)
+	assert.Equal(t, keepID, page.Instances[0].InstanceID)
 
-	// Sweeping again finds nothing left, so it is safe to run on a schedule
+	// Sweeping again removes nothing while the remaining instance is still within retention
 	removed, err = svc.PurgeTerminated(t.Context())
 	require.NoError(t, err)
 	assert.Zero(t, removed)

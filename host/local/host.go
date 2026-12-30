@@ -196,7 +196,7 @@ func newHost(options *newHostOptions) (h *Host, err error) {
 	if options.HostHealthCheckDeadline < time.Second {
 		options.HostHealthCheckDeadline = defaultHostHealthCheckDeadline
 	}
-	if options.AlarmsPollInterval <= 100*time.Millisecond {
+	if options.AlarmsPollInterval < 100*time.Millisecond {
 		options.AlarmsPollInterval = defaultAlarmsPollInterval
 	}
 	if options.AlarmsLeaseDuration < time.Second {
