@@ -23,4 +23,5 @@ Follow `AGENTS.md`, at the root of the repository. It covers code style, comment
 ## Branch and commit message
 
 - Base patches on `main`.
-- Write the subject as `fix: <summary>`, in the imperative mood, in lowercase, and without a trailing period.
+- Use Conventional Commits in the imperative mood with a lowercase summary and no trailing period, using `fix(sec): <summary>` for security fixes.
+- When a commit makes multiple user-visible changes, list them in the body as a numbered list, one line each, without trailing periods, and end with `**Breaking**:` if user-facing compatibility changes.
