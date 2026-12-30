@@ -1,6 +1,6 @@
 # How we would like patches made
 
-Follow `AGENTS.md`, at the root of the repository. It covers code style, comments, tests, and the generated files, docs, and Helm chart that must change along with the code. The rules below only add what is specific to security patches.
+Follow `AGENTS.md`, at the root of the repository. It covers code style, comments, tests, commit messages, and the generated files, docs, and Helm chart that must change along with the code. The rules below only add what is specific to security patches.
 
 ## Size and scope of a fix
 
@@ -23,5 +23,4 @@ Follow `AGENTS.md`, at the root of the repository. It covers code style, comment
 ## Branch and commit message
 
 - Base patches on `main`.
-- Use Conventional Commits in the imperative mood with a lowercase summary and no trailing period, using `fix(sec): <summary>` for security fixes.
-- When a commit makes multiple user-visible changes, list them in the body as a numbered list, one line each, without trailing periods, and end with `**Breaking**:` if user-facing compatibility changes.
+- Write the commit message as `AGENTS.md` describes, with the `fix(sec):` prefix.
