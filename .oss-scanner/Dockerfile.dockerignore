@@ -1,2 +1,2 @@
-# BuildKit uses this file instead of the root .dockerignore when building .oss-scanner/Dockerfile
-# The root .dockerignore strips docs/, examples/, and .git for minimal release packaging, whereas the scanner image keeps the full checkout at /src
+# BuildKit uses this file instead of the root .dockerignore when it builds .oss-scanner/Dockerfile
+# It has no patterns on purpose, so the image keeps the full checkout, including .git, docs, and examples

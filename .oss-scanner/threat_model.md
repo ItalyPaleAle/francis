@@ -11,7 +11,7 @@ Core security invariants (`docs/content/docs/security.md`, `docs/content/docs/ma
 - **Monotonic feature-level floor (`featurelevels/`, `internal/featurelevel`)**: live cluster members coordinate migration from Level 0 (`Ed25519`), to Level 1 (trusts `ML-DSA-87` and requires hybrid PQ key exchange `SecP384r1MLKEM1024` or `X25519MLKEM768`), to Level 2 (presents and accepts only `ML-DSA-87` certificates and `SecP384r1MLKEM1024` key exchange, dropping `Ed25519` roots and closing `Ed25519` sessions). The cluster floor only increases.
 - **Host bootstrap (`internal/bootstrapauth`, `internal/channelbind`)**: in the remote topology, joining workers prove authorization before receiving a short-lived workload mTLS certificate (`workloadCertTTL`, default `1h`) via either `psk` (channel-bound HMAC-SHA256 challenge-response using `hostPSK`) or `jwt` (OIDC/JWKS token validation of `issuer`, `audience`, expiry, and optional `allowedSubjects`, bound to the TLS session by a signature under the host's workload key). Workers verify the runtime from the first connection using `remote.WithPinnedCA`.
 - **mTLS everywhere after bootstrap**: all host-to-runtime, runtime-to-runtime peer forwarding (`internal/peer`), and host-to-host invocation traffic requires a valid mTLS certificate chain to the cluster CA, carrying MessagePack-encoded protocol frames (`protocol/`, `internal/wireconv`) over multiplexed WebTransport streams (`internal/wt`).
-- **Optional management REST API (`internal/management`)**: disabled by default (`management.enabled: false`); when enabled, binds to `127.0.0.1:7401` by default and authenticates requests via `Authorization: Bearer <token>` (`readOnlyTokens` and `managementTokens`, each at least 32 characters) with per-route scope checks and `management.allowedOrigins` CORS enforcement.
+- **Optional management REST API (`internal/management`)**: disabled by default (`management.enabled: false`); when enabled, binds to `127.0.0.1:7401` by default and authenticates requests via `Authorization: Bearer <token>` (`readOnlyTokens` and `managementTokens`, each at least 32 characters) with per-route scope checks and `management.allowedOrigins` CORS enforcement. In the local topology, any host can serve the same API with `local.WithManagementAPI`.
 
 Treat all of the following as attacker-controlled entry points:
 
@@ -20,10 +20,10 @@ Treat all of the following as attacker-controlled entry points:
    - Pre-authentication QUIC/TLS handshakes (`unauthHandshakeLimiter` in `internal/runtime`), bootstrap registration streams (`psk` challenge-responses, `jwt` bearer tokens, channel-binding proofs), X.509/ML-DSA-87/Ed25519 certificate verification, and feature-level negotiation.
 2. **Compromised or rogue cluster host / peer over WebTransport**:
    - Malformed, oversized, or out-of-sequence MessagePack requests and responses in `protocol/` (`envelope.go`, `host_runtime.go`, `runtime_host.go`, `host_host.go`, `management.go`, `transport.go`) and `internal/wireconv`.
-   - Identity spoofing across streams or sessions (`HostID`, `SessionID`, superseded session rejection, runtime replica ID / membership lease collisions), unauthorized placement claims, alarm lease hijacking, or built-in actor key manipulation (`internal/builtinkey`, `internal/builtinactor`, `builtin/*`).
-3. **HTTP clients and browsers reaching the management REST API and dashboard (`internal/management`, `internal/dashboardserver`, `dashboard/`, `clusteradmin`)**:
-   - Public routes when management is enabled: `GET /healthz`, `GET /api/v1/openapi.yaml`, and static SPA routes (`/`).
-   - Authenticated `/api/v1/*` routes: bearer token verification, separation between `readOnlyTokens` (read scopes only) and `managementTokens` (`actors:manage`, `hosts:manage`, `workflows:manage`), redaction of workflow inputs/outputs and workflow-owned actor states unless `workflows:data:read` (and `actors:state:read` for actor state) is granted, path-segment decoding (percent-encoded actor IDs and `|` in child workflow instance IDs), and cross-replica forwarding of management requests over `internal/peer`.
+   - Identity spoofing across streams or sessions (`HostID`, `SessionID`, superseded session rejection, runtime replica ID / membership lease collisions), removing placements that belong to another host, and using a host certificate where a runtime certificate is required (`internal/tls/ca`, `internal/runtime`).
+3. **HTTP clients and browsers reaching the management REST API and dashboard (`internal/management`, `internal/dashboardserver`, `dashboard/`)**:
+   - Public routes when management is enabled: `GET /healthz`, `GET /api/v1/openapi.yaml`, and the dashboard's files and routes (`/`), including `/latest.json`.
+   - Authenticated `/api/v1/*` routes: bearer token verification, separation between `readOnlyTokens` (every read scope, including `actors:state:read` and `workflows:data:read`) and `managementTokens` (those plus `actors:manage`, `hosts:manage`, and `workflows:manage`), audit logging, path-segment decoding (percent-encoded actor IDs and `|` in child workflow instance IDs), and cross-replica forwarding of management requests over `internal/peer`.
    - Browser security in `dashboard/` and `internal/dashboardserver`: CORS enforcement against `management.allowedOrigins`, meta-tag rewriting in `dashboard/index.html`, MessagePack state decoding in `dashboard/src/lib/msgpack.ts`, and DOM/HTML rendering of actor IDs, workflow inputs/outputs/errors, and host metadata.
 4. **Outbound fetches, backups, and storage boundaries**:
    - JWKS HTTP fetches in `internal/bootstrapauth` and release update checks in `internal/updatecheck`.
@@ -37,9 +37,9 @@ Most important, in priority order:
 
 1. **Cluster cryptography, mTLS, bootstrap, and feature-floor state machine**: `internal/cryptopolicy`, `internal/tls/ca`, `internal/tls/certholder`, `internal/hosttls`, `internal/legacycrypto`, `internal/featurelevel`, `featurelevels`, `internal/bootstrapauth`, `internal/channelbind`.
 2. **Runtime server, host transports, peer forwarding, and wire protocol**: `internal/runtime`, `host/local`, `host/remote`, `internal/peer`, `internal/wt`, `protocol`, `internal/wireconv`.
-3. **Management REST API, dashboard server, and SPA client**: `internal/management`, `internal/dashboardserver`, `dashboard/src/`, `clusteradmin`.
+3. **Management REST API, dashboard server, and SPA client**: `internal/management`, `internal/dashboardserver`, `dashboard/src/`.
 4. **Storage providers, actor core, and durable workflow engine**: `components/` (`postgres`, `sqlite`, `standalone`), `internal/actorcore`, `builtin/workflow`, `internal/builtinkey`, `internal/builtinactor`, `internal/locker`.
-5. **CLI subcommands and backup/restore**: `cmd/runtime` (`backup`, `restore`, `dashboard`, `healthcheck`, `print-ca`, `version`) and `internal/backup`.
+5. **CLI subcommands, backup/restore, and exclusive access to the cluster**: `cmd/runtime` (`backup`, `restore`, `dashboard`, `healthcheck`, `print-ca`, `version`), `internal/backup`, and `clusteradmin`.
 
 Lower priority, still in scope: `builtin/cronjob`, `builtin/ratelimit`, `builtin/signal`, `builtin/taskpool`, `actor`, `internal/netutils`, `internal/updatecheck`, `internal/utils`.
 
@@ -52,30 +52,35 @@ Out of scope:
 
 ## How to exercise it
 
-The scanner image places the full checkout at `/src` with Go `1.27.5`, Node `24.24`, pinned `pnpm`, `golangci-lint`, prebuilt `/src/.bin/francis` on `PATH` (subcommands: `backup`, `restore`, `dashboard`, `healthcheck`, `print-ca`, `version`), the built dashboard in `/src/dashboard/dist`, warmed Go module and test caches, and offline Go environment variables (`GOWORK=off`, `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`). Keep `/src/.oss-scanner/` out of any proposed patch.
+The scanner image has the full checkout at `/src`, the prebuilt runtime `/src/.bin/francis` on `PATH`, the built dashboard in `/src/dashboard/dist`, PostgreSQL, and every tool and dependency that the commands below need offline.
 
-**Important build note (`GOWORK=off`)**: `go.work` at the repository root includes `./docs` (Hugo site module, also excluded by the root `.dockerignore`) and `./tests/e2e` (Kubernetes Kind harness). Always keep `GOWORK=off` set (it is already exported in the container environment) when running `go build`, `go test`, or `golangci-lint` inside the image.
+`GOWORK=off` is set in the image. Keep it set: `go.work` also includes the docs site and `tests/e2e`, whose dependencies are not in the image.
 
 - **Go unit tests** (`-tags unit` is required):
   ```sh
-  GOWORK=off go test -tags unit ./...
-  GOWORK=off CGO_ENABLED=1 go test -race -tags unit ./internal/runtime/... ./internal/bootstrapauth/... ./internal/management/... ./protocol/...
+  make test
+  CGO_ENABLED=1 go test -race -tags unit ./internal/runtime/... ./internal/bootstrapauth/... ./internal/management/... ./protocol/...
   ```
-- **In-process multi-host integration tests** (spins up real `host/local`, `host/remote`, and `internal/runtime` clusters over loopback WebTransport/QUIC against in-memory and SQLite providers offline; PostgreSQL variants automatically skip when `TEST_POSTGRES_CONNSTRING` is unset):
+- **In-process multi-host integration tests**, which run real `host/local`, `host/remote`, and `internal/runtime` clusters over loopback WebTransport (the full suite takes about 8 minutes, so run a subset while investigating):
   ```sh
-  GOWORK=off go test -tags integration -count=1 -timeout 15m ./tests/integration/...
-  GOWORK=off go test -tags integration -count=1 -run 'TestIntegration/crosshost/remote/' ./tests/integration/...
+  make test-integration
+  go test -tags integration -count=1 -run 'TestIntegration/crosshost/remote/' ./tests/integration/...
+  ```
+- **PostgreSQL**: tests that need a server are skipped unless these variables are set, so start the one in the image first:
+  ```sh
+  service postgresql start
+  export TEST_POSTGRES_CONNSTRING="postgres://actors:actors@localhost:5432/actors"
+  export TEST_STANDALONE_POSTGRES_CONNSTRING="$TEST_POSTGRES_CONNSTRING"
   ```
 - **Dashboard static checks and unit tests**:
   ```sh
-  cd /src/dashboard && pnpm run check:ci && pnpm run svelte-check && pnpm run test
+  make dashboard-check
   ```
-- **Go linter**:
+- **Rebuilding the runtime binary**, which embeds the dashboard, so build that first if you changed it:
   ```sh
-  GOWORK=off make lint
+  make dashboard
+  CGO_ENABLED=0 go build -o /src/.bin/francis ./cmd/runtime
   ```
-- **Rebuilding the runtime binary**:
-  If you modify `dashboard/src/`, run `cd /src/dashboard && pnpm run build` first (preserving `dashboard/dist/.gitkeep`), then rebuild with `GOWORK=off CGO_ENABLED=0 go build -o /src/.bin/francis ./cmd/runtime`.
 
 ## How you rate severity
 
@@ -87,8 +92,8 @@ Evaluate every finding against the documented security model in `docs/content/do
   - Downgrade of a cluster or properly pinned host (`remote.WithPinnedCA` without legacy Ed25519 pins at Level 2) from feature level 2 (`ML-DSA-87` + `SecP384r1MLKEM1024`) to `Ed25519` or classical-only key exchange.
   - Authentication bypass on the management REST API allowing unauthenticated access to protected `/api/v1/*` endpoints when `management.enabled: true`.
 - **High**:
-  - Authorization or scope bypass on the management REST API (for example a `readOnlyTokens` token performing `:manage` mutations, or reading actor state or unredacted workflow inputs/outputs without `actors:state:read` / `workflows:data:read`), CORS allowlist bypass on `management.allowedOrigins`, or XSS in `dashboard/` from actor/workflow/host data that exposes management bearer tokens in the browser.
-  - Host or session impersonation (`HostID` / `SessionID` / replica membership spoofing) or cross-actor state/placement boundary violation by a worker outside its authorized identity.
+  - Authorization or scope bypass on the management REST API (for example a `readOnlyTokens` token performing an action that requires a `:manage` scope), CORS allowlist bypass on `management.allowedOrigins`, or XSS in `dashboard/` from actor/workflow/host data that exposes management bearer tokens in the browser.
+  - Host, session, or runtime impersonation by an authenticated worker: obtaining a certificate for another host ID or for a runtime, using a host certificate to reach the runtime-to-runtime endpoint, or acting on another host's session or registration.
   - Unauthenticated panic/crash of the runtime or peer listener, or pre-auth resource/connection exhaustion that bypasses `unauthHandshakeLimiter` and takes down a node with small requests.
 - **Medium**:
   - Panics, deadlocks, or resource exhaustion triggerable only by an already-authenticated cluster host, a valid management token holder, or under non-default configuration.
@@ -103,5 +108,7 @@ When a finding sits between two severity levels, pick the lower one and explain 
 - **`remote.WithUnsafeNoPinnedCA()`**: trusting the runtime certificate on first connection when `WithUnsafeNoPinnedCA()` is used is explicitly documented as unsafe and meant solely for local development (`docs/content/docs/security.md`).
 - **Retaining Ed25519 roots in `WithPinnedCA` on restart after reaching feature level 2**: `docs/content/docs/security.md` ("After the switch") documents that operators must remove Ed25519 roots from `WithPinnedCA` once the cluster reaches Level 2, and the runtime logs a warning if a host still pins one.
 - **Plain-HTTP management API when `management.tls` is not configured**: the management API is off by default, binds to `127.0.0.1:7401` by default, and logs a warning at startup if bound to a non-loopback address without TLS (`docs/content/docs/management-api.md`).
+- **What an authenticated host can do**: every host with a valid workload certificate is a trusted member of the cluster. It can invoke any actor, and read and write the state, alarms, and jobs of any actor, including built-in ones and those placed on other hosts: Francis has no authorization per host or per actor type. In the local topology, hosts also hold `runtimePSKs` and access the database directly, and they serve each other's management requests (`docs/content/docs/topologies.md`, `docs/content/docs/management-api.md`).
+- **Read-only tokens reading actor state and workflow inputs/outputs**: `readOnlyTokens` receive every scope except those ending in `:manage`, so they can read all data by design (`docs/content/docs/management-api.md`).
 - **Possession of `runtimePSKs`**: `runtimePSKs` derive the cluster CA by design; anyone holding a current runtime PSK is trusted as a cluster issuer (`docs/content/docs/security.md`).
 - **Application actor bugs and demo mode**: panics or unsafe deserialization inside user-supplied `actor.Actor` implementations, `examples/`, or `-tags demo` (`internal/demo`) are out of scope unless caused by a flaw in Francis itself.

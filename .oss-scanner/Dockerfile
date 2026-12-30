@@ -1,6 +1,6 @@
 # Anthropic OSS Scanner build image for github.com/italypaleale/francis
-# Network access is available only during docker build, so all Go, Node, and pnpm dependencies are fetched here
-# GOWORK=off is set because go.work includes ./docs (excluded by the root .dockerignore) and ./tests/e2e (Kind/Kubernetes E2E harness)
+# Network access is available only during docker build, so everything the scan needs is fetched here
+# GOWORK=off keeps the dependencies of the docs site and the Kubernetes E2E tests, which are out of scope, out of the image
 # See threat_model.md next to this file for architecture, scope, and offline test commands
 
 FROM golang:1.27.5-trixie AS go-toolchain
@@ -15,9 +15,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
     GOCACHE=/go/cache \
     PATH="/src/.bin:/go/bin:/usr/local/go/bin:${PATH}"
 
+# PostgreSQL is here because its provider's tests are skipped without a server to connect to
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential ca-certificates curl git make pkg-config python3 \
+      build-essential ca-certificates curl git make pkg-config postgresql python3 \
     && rm -rf /var/lib/apt/lists/*
+
+# Create the database that the tests use in CI
+RUN service postgresql start \
+    && su postgres -c "psql -v ON_ERROR_STOP=1 -c \"CREATE ROLE actors LOGIN PASSWORD 'actors'\" -c 'CREATE DATABASE actors OWNER actors'" \
+    && service postgresql stop
 
 # Scanner contract: put the repository checkout at /src
 COPY . /src
@@ -36,14 +42,9 @@ RUN (set -eu; \
     || echo "WARNING: failed to install golangci-lint"
 
 # Build the management dashboard first because dashboard/dashboard.go embeds dashboard/dist
-# Preserve dashboard/dist/.gitkeep so the working tree remains clean
-RUN cd /src/dashboard \
-    && pnpm install --frozen-lockfile \
-    && pnpm run build \
-    && touch /src/dashboard/dist/.gitkeep
+RUN make dashboard
 
-# Download all Go module and tool dependencies with GOWORK=off, then compile the runtime binary with debug symbols preserved
-# Do not pass -tags demo or strip symbol tables with -s -w
+# Download all Go module and tool dependencies, then compile the runtime binary with its debug symbols
 RUN go mod download \
     && mkdir -p /src/.bin \
     && CGO_ENABLED=0 go build -o /src/.bin/francis ./cmd/runtime
@@ -59,6 +60,10 @@ ENV GOPROXY=off \
     GOSUMDB=off \
     GOTOOLCHAIN=local
 
-# Run cheap unit tests non-fatally to verify the built environment
-RUN (timeout 900 go test -tags unit -count=1 -timeout 10m ./... || echo "WARNING: Go unit tests reported failures") \
-    && (cd /src/dashboard && timeout 300 pnpm run test || echo "WARNING: dashboard unit tests reported failures")
+# Run the unit tests non-fatally to verify the built environment, including those that need PostgreSQL
+RUN service postgresql start \
+    && export TEST_POSTGRES_CONNSTRING="postgres://actors:actors@localhost:5432/actors" \
+    && export TEST_STANDALONE_POSTGRES_CONNSTRING="${TEST_POSTGRES_CONNSTRING}" \
+    && (timeout 900 go test -tags unit -count=1 -timeout 10m ./... || echo "WARNING: Go unit tests reported failures") \
+    && (cd /src/dashboard && timeout 300 pnpm run test || echo "WARNING: dashboard unit tests reported failures") \
+    && service postgresql stop
