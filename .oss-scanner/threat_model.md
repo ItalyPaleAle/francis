@@ -3,10 +3,12 @@
 ## What this project does and where untrusted input enters
 
 Francis (`github.com/italypaleale/francis`) is a distributed virtual actor framework and durable workflow engine for Go, paired with a standalone control-plane runtime binary (`cmd/runtime`, built as `francis`), an optional management REST API (`internal/management`), and a Svelte 5 management dashboard (`dashboard/`, served by `internal/dashboardserver`). Applications run in one of two topologies (`docs/content/docs/topologies.md`):
+
 - **Local topology (`host/local`)**: each application process embeds a storage provider (`components/postgres`, `components/sqlite`, or `components/standalone`) and communicates directly with peer hosts over WebTransport/HTTP/3 (QUIC over UDP).
 - **Remote topology (`cmd/runtime` + `host/remote`)**: stateless worker hosts connect over WebTransport/HTTP/3 to one or more `francis` runtime replicas that own the storage provider, manage actor placements, state, and alarm leases, and mint short-lived workload certificates.
 
 Core security invariants (`docs/content/docs/security.md`, `docs/content/docs/management-api.md`):
+
 - **Cluster CA and post-quantum credentials**: every cluster derives its CA roots deterministically from `runtimePSKs` (index 0 is the primary signing key; additional keys allow rolling rotation). Each PSK derives both a post-quantum **ML-DSA-87** root and a legacy **Ed25519** root (`internal/cryptopolicy`, `internal/tls/ca`, `internal/tls/certholder`, `internal/hosttls`, `internal/legacycrypto`).
 - **Monotonic feature-level floor (`featurelevels/`, `internal/featurelevel`)**: live cluster members coordinate migration from Level 0 (`Ed25519`), to Level 1 (trusts `ML-DSA-87` and requires hybrid PQ key exchange `SecP384r1MLKEM1024` or `X25519MLKEM768`), to Level 2 (presents and accepts only `ML-DSA-87` certificates and `SecP384r1MLKEM1024` key exchange, dropping `Ed25519` roots and closing `Ed25519` sessions). The cluster floor only increases.
 - **Host bootstrap (`internal/bootstrapauth`, `internal/channelbind`)**: in the remote topology, joining workers prove authorization before receiving a short-lived workload mTLS certificate (`workloadCertTTL`, default `1h`) via either `psk` (channel-bound HMAC-SHA256 challenge-response using `hostPSK`) or `jwt` (OIDC/JWKS token validation of `issuer`, `audience`, expiry, and optional `allowedSubjects`, bound to the TLS session by a signature under the host's workload key). Workers verify the runtime from the first connection using `remote.WithPinnedCA`.
@@ -44,6 +46,7 @@ Most important, in priority order:
 Lower priority, still in scope: `builtin/cronjob`, `builtin/ratelimit`, `builtin/signal`, `builtin/taskpool`, `actor`, `internal/netutils`, `internal/updatecheck`, `internal/utils`.
 
 Out of scope:
+
 - `examples/` and `docs/`
 - `internal/mocks/` (generated test mocks)
 - `internal/demo/` and `cmd/runtime/demo_demo.go` (compiled only under `-tags demo` for local UI demos)

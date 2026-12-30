@@ -3,9 +3,9 @@
 # GOWORK=off keeps the dependencies of the docs site and the Kubernetes E2E tests, which are out of scope, out of the image
 # See threat_model.md next to this file for architecture, scope, and offline test commands
 
-FROM golang:1.27.5-trixie AS go-toolchain
+FROM golang:1.27-trixie AS go-toolchain
 
-FROM node:24.24-trixie
+FROM node:24-trixie
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 
 RUN install -d -m 1777 /go /go/bin /go/cache
