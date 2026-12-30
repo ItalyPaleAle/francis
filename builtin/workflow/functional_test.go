@@ -37,9 +37,15 @@ func testLogger() *slog.Logger {
 func startHost(t *testing.T, wfs ...*workflow.Workflow) *local.Host {
 	t.Helper()
 
+	// Use a generous busy_timeout and synchronous=NORMAL so concurrent workflow turns on slow CI disks do not stall or trigger SQLITE_BUSY retries
+	connStr := "file:" + filepath.Join(t.TempDir(), "test.db") + "?_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)"
+
 	host, err := local.NewHost(
 		local.WithAddress(testutil.FreeUDPAddr(t)),
-		local.WithSQLiteProvider(sqlite.SQLiteProviderOptions{ConnectionString: filepath.Join(t.TempDir(), "test.db")}),
+		local.WithSQLiteProvider(sqlite.SQLiteProviderOptions{
+			ConnectionString: connStr,
+			CleanupInterval:  -1,
+		}),
 		local.WithRuntimePSKs(testRuntimePSK),
 		// Poll frequently so a dispatched task starts without waiting a full default interval
 		local.WithAlarmsPollInterval(100*time.Millisecond),
