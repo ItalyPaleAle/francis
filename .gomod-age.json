@@ -6,8 +6,24 @@
   ],
   "allow": [
     {
+      "module": "github.com/cenkalti/backoff/v7",
+      "version": "v7.1.5"
+    },
+    {
+      "module": "github.com/jwx-go/jwkfetch/v4",
+      "version": "v4.1.0"
+    },
+    {
       "module": "github.com/lestrrat-go/jwx/v4",
-      "version": "v4.7.2"
+      "version": "v4.10.0"
+    },
+    {
+      "module": "github.com/lestrrat-go/httprc/v3",
+      "version": "v3.1.0"
+    },
+    {
+      "module": "github.com/jackc/pgx/v5",
+      "version": "v5.14.1"
     }
   ]
 }
